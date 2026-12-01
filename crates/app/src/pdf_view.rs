@@ -151,9 +151,16 @@ pub struct PdfView {
     focus: FocusHandle,
     /// One page fills the view, for a talk.
     presenting: bool,
+    /// One fitted page at a time while writing a deck, which turns with the
+    /// cursor. Unlike a talk it keeps links, selection and the marks.
+    slide_view: bool,
     present_page: usize,
     /// Zoom and fit from before the talk.
     before_present: (f32, bool),
+    /// Zoom and fit from before the slide view.
+    before_slide_view: (f32, bool),
+    /// Where the page of a slide starts in the view, and its zoom.
+    slide_place: (f32, f32),
     slide_scroll: f32,
     slide_turned_at: Option<Instant>,
 }
@@ -194,8 +201,11 @@ impl PdfView {
             forward: Vec::new(),
             focus: cx.focus_handle(),
             presenting: false,
+            slide_view: false,
             present_page: 0,
             before_present: (1.0, true),
+            before_slide_view: (1.0, true),
+            slide_place: (0.0, 0.0),
             slide_scroll: 0.0,
             slide_turned_at: None,
         };
@@ -276,8 +286,17 @@ impl PdfView {
         (self.zoom * 100.0).round() as u32
     }
 
+    /// Whether one page fills the view, in a talk or the slide view.
+    fn one_page(&self) -> bool {
+        self.presenting || self.slide_view
+    }
+
+    pub fn is_slide_view(&self) -> bool {
+        self.slide_view
+    }
+
     pub fn current_page(&self) -> usize {
-        if self.presenting {
+        if self.one_page() {
             return self.present_page;
         }
         let Some(bounds) = self.bounds else {
@@ -295,7 +314,10 @@ impl PdfView {
     }
 
     pub fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        if page < self.pages.len() {
+        if page < self.pages.len() && self.one_page() {
+            self.present_page = page;
+            cx.notify();
+        } else if page < self.pages.len() {
             self.scroll_animation = None;
             self.scroll.y = px(self.page_top(page) - PAGE_GAP);
             cx.notify();
@@ -330,11 +352,32 @@ impl PdfView {
             self.press = None;
             self.hovered_link = None;
             self.slide_scroll = 0.0;
-        } else {
+        } else if !self.slide_view {
             (self.zoom, self.fit_width) = self.before_present;
             self.pending_scroll = Some(ScrollRequest { page: self.present_page, y: 0.0, placement: Placement::Top(PAGE_GAP) });
         }
         self.presenting = on;
+        self.scroll_animation = None;
+        self.zoomed_at = Some(Instant::now());
+        self.schedule_settle(cx);
+        cx.notify();
+    }
+
+    /// Shows one fitted page at a time, for writing a deck. Leaving goes back
+    /// to scrolling at the zoom from before, at the slide on screen.
+    pub fn set_slide_view(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on == self.slide_view {
+            return;
+        }
+        if on {
+            self.present_page = self.current_page();
+            self.before_slide_view = (self.zoom, self.fit_width);
+            self.slide_scroll = 0.0;
+        } else if !self.presenting {
+            (self.zoom, self.fit_width) = self.before_slide_view;
+            self.pending_scroll = Some(ScrollRequest { page: self.present_page, y: 0.0, placement: Placement::Top(PAGE_GAP) });
+        }
+        self.slide_view = on;
         self.scroll_animation = None;
         self.zoomed_at = Some(Instant::now());
         self.schedule_settle(cx);
@@ -494,7 +537,7 @@ impl PdfView {
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(theme::code_line_height()));
-        if self.presenting {
+        if self.one_page() {
             if self.slide_turned_at.is_some_and(|at| at.elapsed() < SLIDE_PAUSE) {
                 return;
             }
@@ -539,6 +582,15 @@ impl PdfView {
             return None;
         }
         let bounds = self.bounds?;
+        if self.slide_view {
+            let page = self.present_page.min(self.pages.len().checked_sub(1)?);
+            let (left, top) = self.slide_place;
+            let x = (f32::from(position.x - bounds.left()) - left) / self.zoom;
+            let y = (f32::from(position.y - bounds.top()) - top) / self.zoom;
+            let (width, height) = self.pages[page];
+            let inside = x >= 0.0 && x <= width && y >= 0.0 && y <= height;
+            return Some(PagePoint { page, x, y, inside });
+        }
         let content_x = f32::from(position.x - bounds.left() + self.scroll.x);
         let content_y = f32::from(position.y - bounds.top() + self.scroll.y);
         let (page, top) = self.page_near(content_y)?;
@@ -673,6 +725,9 @@ impl PdfView {
     }
 
     fn view_position(&self) -> Option<ViewPosition> {
+        if self.one_page() {
+            return (!self.pages.is_empty()).then_some(ViewPosition { page: self.present_page, y: 0.0 });
+        }
         let content_y = f32::from(self.scroll.y);
         let (page, top) = self.page_near(content_y)?;
         Some(ViewPosition { page, y: (content_y - top) / self.zoom })
@@ -758,7 +813,7 @@ impl PdfView {
         if self.pages.is_empty() {
             return PaintList { pages: Vec::new(), selection: Vec::new(), hovered_link: None, highlight: None, marked: Vec::new() };
         }
-        if self.presenting {
+        if self.one_page() {
             return self.prepare_slide(bounds, window);
         }
         if self.fit_width {
@@ -793,35 +848,11 @@ impl PdfView {
                 bounds.left() + px(self.page_left(page, bounds.size.width)) - self.scroll.x,
                 bounds.top() + px(top) - self.scroll.y,
             );
-            if self.marked_pages.binary_search(&page).is_ok() {
-                let edge = MARK_EDGE.min(height);
-                marked.push(Bounds::new(point(origin.x, origin.y + px(height - edge)), size(px(width), px(edge))));
-            }
             paint.push((
                 Bounds::new(origin, size(px(width), px(height))),
                 self.images.get(&page).map(|image| image.image.clone()),
             ));
-            if let Some(selection) = &self.selection
-                && let Some(content) = self.content.get(&page)
-            {
-                let rects = self.selection_rects.entry(page).or_insert_with(|| {
-                    selection
-                        .range_on(page, content.chars.len())
-                        .map_or_else(Box::default, |range| pdf_text::selection_rects(&content.chars, range))
-                });
-                selection_bounds.extend(rects.iter().map(|rect| rect_bounds(rect, origin, self.zoom)));
-            }
-            if let Some((_, link)) = self.hovered_link.filter(|(link_page, _)| *link_page == page) {
-                let rect = self.content.get(&page).and_then(|content| content.links.get(link));
-                hovered_link = rect.map(|link| rect_bounds(&link.rect, origin, self.zoom));
-            }
-            if let Some(location) = self.highlight.filter(|location| location.page == page) {
-                let left = location.x * self.zoom;
-                highlight = Some(Bounds::new(
-                    point(origin.x + px(left), origin.y + px(location.y * self.zoom)),
-                    size(px((location.width * self.zoom).min(width - left)), px(location.height * self.zoom)),
-                ));
-            }
+            self.decorate(page, origin, &mut selection_bounds, &mut hovered_link, &mut highlight, &mut marked);
         }
 
         let first = visible.first().copied().unwrap_or(0);
@@ -831,19 +862,66 @@ impl PdfView {
     }
 
     fn prepare_slide(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> PaintList {
+        // A link, a step back or the cursor asked for a page: it becomes the slide.
+        if let Some(request) = self.pending_scroll.take() {
+            self.present_page = request.page;
+        }
+        self.scroll_animation = None;
         let page = self.present_page.min(self.pages.len() - 1);
         self.present_page = page;
         let viewport = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         let (zoom, left, top) = fit_page(self.pages[page], viewport);
         self.zoom = zoom;
+        self.slide_place = (left, top);
         let (width, height) = self.pages[page];
-        let slide = Bounds::new(
-            point(bounds.left() + px(left), bounds.top() + px(top)),
-            size(px(width * zoom), px(height * zoom)),
-        );
+        let origin = point(bounds.left() + px(left), bounds.top() + px(top));
+        let slide = Bounds::new(origin, size(px(width * zoom), px(height * zoom)));
         let image = self.images.get(&page).map(|image| image.image.clone());
+        let (mut selection, mut hovered_link, mut highlight, mut marked) = (Vec::new(), None, None, Vec::new());
+        if !self.presenting {
+            self.decorate(page, origin, &mut selection, &mut hovered_link, &mut highlight, &mut marked);
+        }
         self.keep_near(page, page, window.scale_factor());
-        PaintList { pages: vec![(slide, image)], selection: Vec::new(), hovered_link: None, highlight: None, marked: Vec::new() }
+        PaintList { pages: vec![(slide, image)], selection, hovered_link, highlight, marked }
+    }
+
+    /// The selection, the link under the pointer, the flash and the mark of a
+    /// page whose top left corner is at `origin`.
+    fn decorate(
+        &mut self,
+        page: usize,
+        origin: gpui::Point<Pixels>,
+        selection_bounds: &mut Vec<Bounds<Pixels>>,
+        hovered_link: &mut Option<Bounds<Pixels>>,
+        highlight: &mut Option<Bounds<Pixels>>,
+        marked: &mut Vec<Bounds<Pixels>>,
+    ) {
+        let (width, height) = (self.pages[page].0 * self.zoom, self.pages[page].1 * self.zoom);
+        if self.marked_pages.binary_search(&page).is_ok() {
+            let edge = MARK_EDGE.min(height);
+            marked.push(Bounds::new(point(origin.x, origin.y + px(height - edge)), size(px(width), px(edge))));
+        }
+        if let Some(selection) = &self.selection
+            && let Some(content) = self.content.get(&page)
+        {
+            let rects = self.selection_rects.entry(page).or_insert_with(|| {
+                selection
+                    .range_on(page, content.chars.len())
+                    .map_or_else(Box::default, |range| pdf_text::selection_rects(&content.chars, range))
+            });
+            selection_bounds.extend(rects.iter().map(|rect| rect_bounds(rect, origin, self.zoom)));
+        }
+        if let Some((_, link)) = self.hovered_link.filter(|(link_page, _)| *link_page == page) {
+            let rect = self.content.get(&page).and_then(|content| content.links.get(link));
+            *hovered_link = rect.map(|link| rect_bounds(&link.rect, origin, self.zoom));
+        }
+        if let Some(location) = self.highlight.filter(|location| location.page == page) {
+            let left = location.x * self.zoom;
+            *highlight = Some(Bounds::new(
+                point(origin.x + px(left), origin.y + px(location.y * self.zoom)),
+                size(px((location.width * self.zoom).min(width - left)), px(location.height * self.zoom)),
+            ));
+        }
     }
 
     /// Lets go of pages far from `first..=last` and asks for the ones in it.
@@ -972,13 +1050,15 @@ impl Render for PdfView {
         let has_pages = !self.pages.is_empty();
         let over_link = self.hovered_link.is_some();
         let presenting = self.presenting;
+        // The keys that turn slides in a talk turn them in the slide view too.
+        let one_page = self.one_page();
         div()
             .id("pdf")
             .relative()
             .size_full()
             .overflow_hidden()
             .track_focus(&self.focus)
-            .key_context(if presenting { "PdfView Presentation" } else { "PdfView" })
+            .key_context(if one_page { "PdfView Presentation" } else { "PdfView" })
             .when(has_pages && !over_link && !presenting, |element| element.cursor_text())
             .when(over_link, |element| element.cursor_pointer())
             .on_action(cx.listener(|this, _: &actions::Copy, _, cx| this.copy_selection(cx)))

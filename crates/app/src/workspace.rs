@@ -27,7 +27,7 @@ use gpui::{
     EntityId, PromptLevel, Subscription, Task, WeakEntity, Window, anchored, black, canvas, deferred, div, fill, img, point, prelude::*, px, size, uniform_list, svg,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use synctex::SyncTex;
+use synctex::{PdfLocation, SyncTex};
 
 use crate::{
     actions::*,
@@ -581,6 +581,10 @@ pub struct Workspace {
     /// Set while the PDF on screen holds only the frame being written. `last_pdf`
     /// stays the whole deck, for exports and add-ons.
     frame_preview: Option<FramePreview>,
+    /// Whether the PDF on screen is a slide deck, which shows one slide at a time.
+    pdf_is_deck: bool,
+    /// Set when decks scroll like other documents, for this session.
+    scroll_decks: bool,
     /// The line whose frame the queued build is for, if it builds a frame.
     queued_frame: Option<usize>,
     settings: Settings,
@@ -896,6 +900,8 @@ impl Workspace {
             last_main: None,
             pdf_main: None,
             frame_preview: None,
+            pdf_is_deck: false,
+            scroll_decks: false,
             queued_frame: None,
             settings,
             settings_path,
@@ -2577,7 +2583,15 @@ impl Workspace {
             .into(),
         );
         self.last_build_succeeded = outcome.success;
-        self.diagnostics = outcome.diagnostics;
+        let mut diagnostics = outcome.diagnostics;
+        // A frame build knows only its frame. What the deck said about the others stays.
+        if let (Some(frame), Some(main)) = (&outcome.frame, &self.last_main) {
+            let lines = frame.lines.first + 1..=frame.lines.last + 1;
+            diagnostics.extend(std::mem::take(&mut self.diagnostics).into_iter().filter(|diagnostic| {
+                diagnostic.file.as_ref() == Some(main) && diagnostic.line.is_some_and(|line| !lines.contains(&line))
+            }));
+        }
+        self.diagnostics = diagnostics;
         self.diagnostics.sort_by_key(|diagnostic| diagnostic.severity != Severity::Error);
         self.problems = problems::problems(&self.diagnostics);
         self.error_cursor = None;
@@ -2617,6 +2631,7 @@ impl Workspace {
                 PreviewState::Empty
             }
         };
+        self.update_slide_view(cx);
         if outcome.synctex.is_none() {
             self.pdf.update(cx, |pdf, cx| pdf.mark_pages(Vec::new(), cx));
         }
@@ -2971,8 +2986,12 @@ impl Workspace {
             }
             return;
         }
-        let path = self.active_view().and_then(|view| view.read(cx).path.clone());
-        let location = path.and_then(|path| self.synctex.as_ref()?.forward(&path, line + 1));
+        let Some(view) = self.active_view() else {
+            return;
+        };
+        let view = view.read(cx);
+        let location = view.path.as_ref().and_then(|path| self.synctex.as_ref()?.forward(path, line + 1));
+        let location = location.map(|location| self.full_slide(view, line, location, cx));
         match location {
             Some(location) => self.pdf.update(cx, |view, cx| view.reveal(location, cx)),
             None if report => self.set_status("This line has no position in the PDF.", cx),
@@ -3038,8 +3057,47 @@ impl Workspace {
         let line = view.state.buffer().offset_to_line(view.state.selections().primary().head);
         let location = view.path.as_ref().and_then(|path| self.synctex.as_ref()?.forward(path, line + 1));
         if let Some(location) = location {
+            let location = self.full_slide(view, line, location, cx);
             self.pdf.update(cx, |pdf, cx| pdf.follow(location, cx));
         }
+    }
+
+    /// In the slide view, the last page of the Beamer frame that holds `line`:
+    /// the slide with all its overlays shown, rather than the step SyncTeX found.
+    fn full_slide(&self, view: &EditorView, line: usize, location: PdfLocation, cx: &App) -> PdfLocation {
+        if !self.pdf.read(cx).is_slide_view() {
+            return location;
+        }
+        let (Some(path), Some(synctex)) = (view.path.as_deref(), &self.synctex) else {
+            return location;
+        };
+        let frame = build::frame_in(&view.state.buffer().to_string(), line);
+        let last = frame.and_then(|frame| synctex.pages(path, frame.first + 1..=frame.last + 1).into_iter().max());
+        match last {
+            Some(page) if page > location.page => PdfLocation { page, ..location },
+            _ => location,
+        }
+    }
+
+    /// One slide at a time for a deck, unless decks scroll in this session.
+    fn update_slide_view(&mut self, cx: &mut Context<Self>) {
+        let deck = self.pdf_main.as_ref().is_some_and(|main| {
+            let open = self.documents.iter().map(|document| document.view.read(cx)).find(|view| view.path.as_ref() == Some(main));
+            let text = open.map(|view| view.state.buffer().to_string()).or_else(|| std::fs::read_to_string(main).ok());
+            text.is_some_and(|text| build::is_deck(main, &text))
+        });
+        self.pdf_is_deck = deck;
+        let on = deck && !self.scroll_decks;
+        self.pdf.update(cx, |pdf, cx| pdf.set_slide_view(on, cx));
+    }
+
+    fn toggle_slide_view(&mut self, cx: &mut Context<Self>) {
+        self.scroll_decks = !self.scroll_decks;
+        self.update_slide_view(cx);
+        if !self.scroll_decks {
+            self.follow_cursor(cx);
+        }
+        cx.notify();
     }
 
     fn toggle_auto_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7065,6 +7123,7 @@ impl Workspace {
             String::new()
         };
         let zoom_label = format!("{}%", pdf.zoom_percent());
+        let slide_view = pdf.is_slide_view();
         div()
             .flex()
             .flex_none()
@@ -7180,12 +7239,25 @@ impl Workspace {
                         });
                     }))
                     .child(div().px(px(4.)).child(page_label))
-                    .child(self.icon_button("zoom-out", "minus", cx, |this, _, cx| {
-                        this.pdf.update(cx, |view, cx| view.zoom_by(1. / ZOOM_STEP, cx));
-                    }))
-                    .child(self.icon_button("zoom-in", "plus", cx, |this, _, cx| {
-                        this.pdf.update(cx, |view, cx| view.zoom_by(ZOOM_STEP, cx));
-                    }))
+                    // A deck shows one slide at a time, or scrolls like a paper.
+                    .when(self.pdf_is_deck, |element| {
+                        element.child(
+                            div()
+                                .rounded(px(4.))
+                                .when(slide_view, |element| element.bg(theme::color(theme::palette().accent_soft)))
+                                .child(self.icon_button("slide-view", "slide", cx, |this, _, cx| this.toggle_slide_view(cx))),
+                        )
+                    })
+                    // A slide always fits the panel.
+                    .when(!slide_view, |element| {
+                        element
+                            .child(self.icon_button("zoom-out", "minus", cx, |this, _, cx| {
+                                this.pdf.update(cx, |view, cx| view.zoom_by(1. / ZOOM_STEP, cx));
+                            }))
+                            .child(self.icon_button("zoom-in", "plus", cx, |this, _, cx| {
+                                this.pdf.update(cx, |view, cx| view.zoom_by(ZOOM_STEP, cx));
+                            }))
+                    })
                     .child(
                         div()
                             .id("zoom-fit")

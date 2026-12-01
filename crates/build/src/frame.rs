@@ -84,6 +84,20 @@ pub fn is_beamer(text: &str) -> bool {
     })
 }
 
+/// Whether a main file is a slide deck: a Beamer document, or Typst with a
+/// presentation page.
+pub fn is_deck(path: &Path, text: &str) -> bool {
+    if path.extension().is_some_and(|extension| extension == "typ") {
+        return text.lines().map(|line| line.split("//").next().unwrap_or_default()).any(|line| {
+            line.find("paper").is_some_and(|at| {
+                let rest = line[at + "paper".len()..].trim_start();
+                rest.strip_prefix(':').is_some_and(|rest| rest.trim_start().starts_with("\"presentation-"))
+            })
+        });
+    }
+    is_beamer(text)
+}
+
 /// The frame of a Beamer document that holds `line`.
 pub fn frame_at(text: &str, line: usize) -> Option<FrameLines> {
     if !is_beamer(text) {
@@ -382,6 +396,16 @@ mod tests {
         assert_eq!(fixed("\\begin{frame}<2-> [<+->] {T}").as_deref(), Some("\\begin{frame}<2-> [<+->] [fragile]{T}"));
         assert_eq!(fixed("\\begin{frame}[t, fragile]{T}"), None);
         assert_eq!(fragile_edit("\\begin{frame}", 1), None);
+    }
+
+    #[test]
+    fn decks_are_beamer_or_typst_presentation_pages() {
+        assert!(is_deck(Path::new("talk.tex"), DECK));
+        assert!(!is_deck(Path::new("paper.tex"), &DECK.replace("beamer", "article")));
+        assert!(is_deck(Path::new("talk.typ"), "#set page(paper: \"presentation-16-9\")\n= Hi\n"));
+        assert!(is_deck(Path::new("talk.typ"), "#set page(\n  paper:\"presentation-4-3\",\n)\n"));
+        assert!(!is_deck(Path::new("paper.typ"), "#set page(paper: \"a4\")\n"));
+        assert!(!is_deck(Path::new("paper.typ"), "// #set page(paper: \"presentation-16-9\")\n"));
     }
 
     #[test]

@@ -17,7 +17,7 @@ icons!(
     "chevron-up", "close", "contrast", "dots", "download", "file", "file-bib", "file-default",
     "file-markdown", "file-md", "file-plus", "file-tex", "file-toml", "file-txt", "file-typ", "folder",
     "folder-plus", "git-branch", "help", "home", "image", "layout", "link", "log", "math", "minus",
-    "outline", "pencil", "people", "plus", "position", "puzzle", "quote", "redo", "refresh", "settings", "sigma", "table", "undo", "upload", "vim",
+    "outline", "pencil", "people", "plus", "position", "puzzle", "quote", "redo", "refresh", "settings", "sigma", "slide", "table", "undo", "upload", "vim",
     "check-circle", "code", "grid", "list", "play", "wrench", "paperclip", "binder-clip",
 );
 
