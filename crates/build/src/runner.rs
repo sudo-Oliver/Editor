@@ -213,6 +213,12 @@ async fn build(
     }
 
     let is_latex = matches!(request.engine, Engine::PdfLatex | Engine::LuaLatex);
+    // TeX fails on such a frame with a puzzle, or never ends for `lstlisting`.
+    let fragile = if request.engine == Engine::Typst { Vec::new() } else { frame::fragile_problems(&request.main) };
+    if !fragile.is_empty() {
+        let pdf = output_directory.join(format!("{stem}.pdf"));
+        return Some(BuildOutcome { last_good_pdf: pdf.is_file().then_some(pdf), diagnostics: fragile, ..failure(String::new(), started) });
+    }
     // A frame alone needs the deck's last state, for its references and numbers.
     if let Some(line) = request.frame
         && is_latex
@@ -1331,6 +1337,25 @@ mod direct_latex {
         assert_eq!(full.len(), 1, "{:?}", outcome.diagnostics);
         assert_eq!(full[0].line, Some(6));
         assert_eq!(explain::explain(full[0]).unwrap().title, "The slide is too full");
+    }
+
+    /// `lstlisting` in a frame without [fragile] would keep TeX busy forever.
+    #[test]
+    #[ignore]
+    fn code_on_a_slide_without_fragile_is_named_before_tex_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().canonicalize().unwrap().join("main.tex");
+        std::fs::write(&main, "\\documentclass{beamer}\n\\usepackage{listings}\n\\begin{document}\n\\begin{frame}{Code}\n\\begin{lstlisting}\nx = {1}\n\\end{lstlisting}\n\\end{frame}\n\\end{document}\n").unwrap();
+        let started = Instant::now();
+        let outcome = compile(&BuildManager::new(), &main);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!outcome.success);
+        assert_eq!(outcome.diagnostics.len(), 1, "{:?}", outcome.diagnostics);
+        assert_eq!(outcome.diagnostics[0].line, Some(4));
+        assert_eq!(explain::explain(&outcome.diagnostics[0]).unwrap().title, "Code on a slide needs [fragile]");
+        let fixed = std::fs::read_to_string(&main).unwrap().replace("{frame}{Code}", "{frame}[fragile]{Code}");
+        std::fs::write(&main, fixed).unwrap();
+        assert!(compile(&BuildManager::new(), &main).success);
     }
 
     fn synctex_inputs(path: &Path) -> String {

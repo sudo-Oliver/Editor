@@ -22,6 +22,9 @@ pub enum Fix {
     InstallLatexPackage(String),
     /// Updates the packages of MacTeX, for a package that is too old.
     UpdateLatex,
+    /// Adds `[fragile]` to the Beamer frame whose `\begin{frame}` starts at
+    /// this byte, which verbatim code needs.
+    AddFragile(usize),
 }
 
 impl Fix {
@@ -32,6 +35,7 @@ impl Fix {
             Self::InstallTool(tool) => format!("Install {tool}…"),
             Self::InstallLatexPackage(package) => format!("Install {package}"),
             Self::UpdateLatex => "Update LaTeX packages…".to_string(),
+            Self::AddFragile(_) => "Add [fragile]".to_string(),
         }
     }
 }

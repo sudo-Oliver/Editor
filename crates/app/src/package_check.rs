@@ -70,6 +70,7 @@ pub fn hints(main: &Path, sources: &[(PathBuf, String)], has_own_style_files: bo
                 })
             }
         })
+        .chain(fragile_hints(&project, sources))
         .collect();
     let mut packages = project.packages.clone();
     packages.sort();
@@ -80,6 +81,23 @@ pub fn hints(main: &Path, sources: &[(PathBuf, String)], has_own_style_files: bo
 }
 
 /// The edit that `fix` makes in `text`, or `None` when the file has no place for it.
+/// Frames of a Beamer project that show verbatim code without `[fragile]`,
+/// marked at their `\begin{frame}` and at the code.
+fn fragile_hints<'a>(project: &ProjectUsage, sources: &'a [(PathBuf, String)]) -> impl Iterator<Item = PackageHint> + 'a {
+    let beamer = project.classes.iter().any(|class| class == "beamer");
+    sources.iter().filter(move |_| beamer).flat_map(|(path, text)| {
+        build::frames_needing_fragile(text).into_iter().flat_map(move |(frame, code)| {
+            let fix = Fix::AddFragile(frame.start);
+            std::iter::once(frame).chain(code).map(move |range| PackageHint {
+                path: path.clone(),
+                range,
+                message: "Verbatim code on a slide needs [fragile] on its frame".to_string(),
+                fix: fix.clone(),
+            })
+        })
+    })
+}
+
 pub fn edit_for(fix: &Fix, text: &str) -> Option<(Range<usize>, String)> {
     let usage = latex_usage(text);
     match fix {
@@ -91,6 +109,7 @@ pub fn edit_for(fix: &Fix, text: &str) -> Option<(Range<usize>, String)> {
             Some((offset..offset, line))
         }
         Fix::RemovePackage(package) => Some((usage.package_removal(text, package)?, String::new())),
+        Fix::AddFragile(begin) => build::fragile_edit(text, *begin),
         Fix::InstallTool(_) | Fix::InstallLatexPackage(_) | Fix::UpdateLatex => None,
     }
 }
@@ -166,6 +185,22 @@ mod tests {
         assert_eq!(found[0].path, Path::new("part.tex"));
         assert_eq!(&part[found[0].range.clone()], "\\toprule");
         assert_eq!(found[0].fix, Fix::AddPackage("booktabs".to_string()));
+    }
+
+    #[test]
+    fn code_on_a_slide_in_any_file_asks_for_fragile() {
+        let main = "\\documentclass{beamer}\n\\begin{document}\n\\input{part}\n\\end{document}\n";
+        let part = "\\begin{frame}[t]{Code}\n\\begin{verbatim}\nx\n\\end{verbatim}\n\\end{frame}\n";
+        let sources = files(&[("main.tex", main), ("part.tex", part)]);
+        let found = hints(Path::new("main.tex"), &sources, false).hints;
+        let marked: Vec<&str> = found.iter().map(|hint| &part[hint.range.clone()]).collect();
+        assert_eq!(marked, ["\\begin{frame}", "\\begin{verbatim}"]);
+        assert!(found.iter().all(|hint| hint.fix == Fix::AddFragile(0) && hint.path == Path::new("part.tex")));
+        let (range, text) = edit_for(&Fix::AddFragile(0), part).unwrap();
+        assert_eq!((range, text.as_str()), (14..14, "fragile,"));
+        // Outside of Beamer, verbatim needs nothing.
+        let article = files(&[("main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{part}\n\\end{document}\n"), ("part.tex", part)]);
+        assert!(hints(Path::new("main.tex"), &article, false).hints.iter().all(|hint| !matches!(hint.fix, Fix::AddFragile(_))));
     }
 
     #[test]

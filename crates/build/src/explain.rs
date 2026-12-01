@@ -211,6 +211,18 @@ fn explain_latex(message: &str, context: Option<&str>) -> Option<Explanation> {
             fix: Some(Fix::UpdateLatex),
         });
     }
+    if message == crate::NEEDS_FRAGILE {
+        return found(
+            "Code on a slide needs [fragile]",
+            "Beamer reads a frame before it sets it, which breaks lstlisting, minted, verbatim and \\verb. Write \\begin{frame}[fragile], or click the hint on the frame's line.",
+        );
+    }
+    if message.contains("use of \\@xverbatim") || message.contains("\\FancyVerbGetLine") || message.starts_with("FancyVerb Error") {
+        return found(
+            "Verbatim code is not closed, or sits on a slide",
+            "Close the code with its \\end line. On a Beamer slide, the frame also needs [fragile]: \\begin{frame}[fragile].",
+        );
+    }
     if message.starts_with(crate::SLIDE_OVERFLOW) {
         return found(
             "The slide is too full",

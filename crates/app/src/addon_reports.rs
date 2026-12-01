@@ -163,6 +163,7 @@ pub fn fix_id(fix: &Fix) -> String {
         Fix::InstallTool(tool) => format!("install_tool:{tool}"),
         Fix::InstallLatexPackage(file) => format!("install_latex_package:{file}"),
         Fix::UpdateLatex => "update_latex".to_string(),
+        Fix::AddFragile(at) => format!("add_fragile:{at}"),
     }
 }
 

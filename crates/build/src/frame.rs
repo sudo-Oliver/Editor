@@ -10,6 +10,7 @@
 
 use std::{
     collections::HashMap,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -19,6 +20,18 @@ use crate::{Diagnostic, Severity};
 pub(crate) const JOB_SUFFIX: &str = "-frame";
 /// How the warning about a slide that Beamer cut off starts.
 pub const SLIDE_OVERFLOW: &str = "The slide runs";
+/// The error of a frame that shows verbatim code without `[fragile]`.
+pub const NEEDS_FRAGILE: &str = "This frame shows verbatim code and needs [fragile]";
+/// What starts verbatim code, which Beamer can only take in a fragile frame.
+const VERBATIM: [&str; 7] = [
+    "\\begin{lstlisting}",
+    "\\begin{minted}",
+    "\\begin{verbatim}",
+    "\\begin{verbatim*}",
+    "\\begin{Verbatim}",
+    "\\begin{semiverbatim}",
+    "\\verb",
+];
 /// The label a frame gets when it has none of its own.
 const LABEL: &str = "editor-frame";
 const BEGIN_DOCUMENT: &str = "\\begin{document}";
@@ -187,13 +200,12 @@ pub(crate) fn frame_document(text: &str, frame: FrameLines) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// The first line of a frame with a label, and that label.
-fn label_frame(line: &str) -> Option<(String, String)> {
-    let start = code(line).find(BEGIN_FRAME)? + BEGIN_FRAME.len();
-    let mut at = start;
+/// Where the options of a frame begin in its first line, behind
+/// `\begin{frame}` at `start`: the place of their `[`, or where it would go.
+fn options_at(line: &str, start: usize) -> Option<usize> {
     let skip_spaces = |at: usize| at + line[at..].len() - line[at..].trim_start().len();
     // `<overlay>` and then `[<default overlay>]` come before the options.
-    at = skip_spaces(at);
+    let mut at = skip_spaces(start);
     if line[at..].starts_with('<') {
         at += line[at..].find('>')? + 1;
         at = skip_spaces(at);
@@ -202,6 +214,126 @@ fn label_frame(line: &str) -> Option<(String, String)> {
         at += line[at..].find(']')? + 1;
         at = skip_spaces(at);
     }
+    Some(at)
+}
+
+/// The frames that show verbatim code without `[fragile]`, which TeX reports
+/// with puzzling errors or, for `lstlisting`, never finishes. Gives the range of
+/// each frame's `\begin{frame}` and of its code.
+pub fn frames_needing_fragile(text: &str) -> Vec<(Range<usize>, Vec<Range<usize>>)> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let body = begin_document(&lines).map_or(0, |line| line + 1);
+    let mut found = Vec::new();
+    // The open frame, when it is not fragile, and its code so far.
+    let mut open: Option<(Range<usize>, Vec<Range<usize>>)> = None;
+    let mut offset: usize = lines[..body].iter().map(|line| line.len() + 1).sum();
+    for line in &lines[body..] {
+        let source = code(line);
+        let mut at = 0;
+        loop {
+            let rest = &source[at..];
+            let begin = rest.find(BEGIN_FRAME).map(|found| at + found);
+            let end = rest.find(END_FRAME).map(|found| at + found);
+            let next = match (begin, end) {
+                (Some(begin), end) if end.is_none_or(|end| begin < end) => begin,
+                (_, Some(end)) => end,
+                _ => source.len(),
+            };
+            if let Some((_, code)) = open.as_mut() {
+                code.extend(verbatim_in(&source[at..next]).map(|range| offset + at + range.start..offset + at + range.end));
+            }
+            if next == source.len() {
+                break;
+            }
+            if begin == Some(next) {
+                let start = next + BEGIN_FRAME.len();
+                open = (!is_fragile(line, start)).then(|| (offset + next..offset + start, Vec::new()));
+                at = start;
+            } else {
+                if let Some((frame, code)) = open.take().filter(|(_, code)| !code.is_empty()) {
+                    found.push((frame, code));
+                }
+                at = next + END_FRAME.len();
+            }
+        }
+        offset += line.len() + 1;
+    }
+    found
+}
+
+/// Where verbatim code starts in a piece of a line.
+fn verbatim_in(piece: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    VERBATIM.iter().flat_map(move |command| {
+        piece.match_indices(command).filter_map(move |(at, matched)| {
+            let end = at + matched.len();
+            // `\verb|x|` and `\verb*|x|`, not `\verbatiminput` or `\verbose`.
+            let after = piece[end..].chars().next();
+            (!matched.ends_with("verb") || after.is_some_and(|next| !next.is_ascii_alphabetic())).then_some(at..end)
+        })
+    })
+}
+
+/// Whether the frame begun at `start` of `line` has `fragile` among its options.
+fn is_fragile(line: &str, start: usize) -> bool {
+    let Some(at) = options_at(line, start) else {
+        return false;
+    };
+    let Some(options) = line[at..].strip_prefix('[').and_then(|rest| rest.split(']').next()) else {
+        return false;
+    };
+    options.split(',').any(|option| {
+        let option = option.trim();
+        option == "fragile" || option.starts_with("fragile=") || option == "containsverbatim"
+    })
+}
+
+/// The edit that makes the frame whose `\begin{frame}` starts at `begin` fragile.
+pub fn fragile_edit(text: &str, begin: usize) -> Option<(Range<usize>, String)> {
+    if !text.get(begin..)?.starts_with(BEGIN_FRAME) {
+        return None;
+    }
+    let line_start = text[..begin].rfind('\n').map_or(0, |at| at + 1);
+    let line_end = text[begin..].find('\n').map_or(text.len(), |at| begin + at);
+    let line = &text[line_start..line_end];
+    let start = begin - line_start + BEGIN_FRAME.len();
+    if is_fragile(line, start) {
+        return None;
+    }
+    let at = options_at(line, start)?;
+    let insert = line_start + at;
+    if line[at..].starts_with("[]") {
+        return Some((insert..insert + 2, "[fragile]".to_string()));
+    }
+    if line[at..].starts_with('[') {
+        return Some((insert + 1..insert + 1, "fragile,".to_string()));
+    }
+    Some((insert..insert, "[fragile]".to_string()))
+}
+
+/// The frames of a Beamer main file that need `[fragile]`, as errors.
+pub(crate) fn fragile_problems(main: &Path) -> Vec<Diagnostic> {
+    let Ok(text) = std::fs::read_to_string(main) else {
+        return Vec::new();
+    };
+    if !is_beamer(&text) {
+        return Vec::new();
+    }
+    frames_needing_fragile(&text)
+        .into_iter()
+        .map(|(frame, _)| Diagnostic {
+            file: Some(main.to_path_buf()),
+            line: Some(text[..frame.start].matches('\n').count() + 1),
+            severity: Severity::Error,
+            message: NEEDS_FRAGILE.to_string(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// The first line of a frame with a label, and that label.
+fn label_frame(line: &str) -> Option<(String, String)> {
+    let start = code(line).find(BEGIN_FRAME)? + BEGIN_FRAME.len();
+    let at = options_at(line, start)?;
     if line[at..].starts_with('[') {
         let close = at + line[at..].find(']')?;
         let options = &line[at + 1..close];
@@ -222,6 +354,35 @@ mod tests {
     use super::*;
 
     const DECK: &str = "\\documentclass[aspectratio=169]{beamer}\n\\title{T}\n\\begin{document}\n\\begin{frame}\\titlepage\\end{frame}\n\\section{A}\n\\begin{frame}{One}\n  text % \\end{frame}\n\\end{frame}\n\n\\begin{frame}[fragile]{Code}\n\\end{frame}\n\\end{document}\n";
+
+    #[test]
+    fn frames_with_verbatim_code_need_fragile() {
+        let deck = "\\documentclass{beamer}\n\\begin{document}\n\\begin{frame}{A}\n\\begin{lstlisting}\nx\n\\end{lstlisting}\n\\end{frame}\n\\begin{frame}[fragile]{B}\n\\verb|x|\n\\end{frame}\n\\begin{frame}[t]{C} \\verb!y! % \\verb|z|\n\\verbatiminput{f} \\end{frame}\n\\begin{frame}<2>{D}\\begin{minted}{c}\n\\end{minted}\\end{frame}\n\\begin{frame}{E}\n% \\begin{verbatim}\n\\end{frame}\n";
+        let found = frames_needing_fragile(deck);
+        let frames: Vec<&str> = found.iter().map(|(frame, _)| &deck[frame.clone()]).collect();
+        assert_eq!(frames, ["\\begin{frame}"; 3]);
+        let lines: Vec<usize> = found.iter().map(|(frame, _)| deck[..frame.start].matches('\n').count()).collect();
+        assert_eq!(lines, [2, 10, 12]);
+        let code: Vec<Vec<&str>> = found.iter().map(|(_, code)| code.iter().map(|range| &deck[range.clone()]).collect()).collect();
+        assert_eq!(code, [vec!["\\begin{lstlisting}"], vec!["\\verb"], vec!["\\begin{minted}"]]);
+    }
+
+    #[test]
+    fn fragile_goes_in_front_of_the_options() {
+        let fixed = |text: &str| {
+            let begin = text.find(BEGIN_FRAME).unwrap();
+            let (range, new) = fragile_edit(text, begin)?;
+            let mut text = text.to_string();
+            text.replace_range(range, &new);
+            Some(text)
+        };
+        assert_eq!(fixed("x\n\\begin{frame}{T}\n").as_deref(), Some("x\n\\begin{frame}[fragile]{T}\n"));
+        assert_eq!(fixed("\\begin{frame}[t]{T}").as_deref(), Some("\\begin{frame}[fragile,t]{T}"));
+        assert_eq!(fixed("\\begin{frame}[]{T}").as_deref(), Some("\\begin{frame}[fragile]{T}"));
+        assert_eq!(fixed("\\begin{frame}<2-> [<+->] {T}").as_deref(), Some("\\begin{frame}<2-> [<+->] [fragile]{T}"));
+        assert_eq!(fixed("\\begin{frame}[t, fragile]{T}"), None);
+        assert_eq!(fragile_edit("\\begin{frame}", 1), None);
+    }
 
     #[test]
     fn beamer_is_told_from_other_classes() {

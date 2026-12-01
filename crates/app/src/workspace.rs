@@ -2714,7 +2714,8 @@ impl Workspace {
                     })
                 });
                 if unchanged {
-                    let hints = if show_hints { report.hints } else { Vec::new() };
+                    // A frame that needs [fragile] breaks the build, so it shows always.
+                    let hints = report.hints.into_iter().filter(|hint| show_hints || matches!(hint.fix, Fix::AddFragile(_))).collect();
                     this.show_package_hints(hints, report.loaded, extra, cx);
                 }
             })
@@ -2730,7 +2731,12 @@ impl Workspace {
                 let marks = hints
                     .iter()
                     .filter(|hint| view.path.as_deref() == Some(hint.path.as_path()))
-                    .map(|hint| Mark { range: hint.range.clone(), severity: MarkSeverity::Hint, message: hint.message.clone(), source: MarkSource::Packages })
+                    .map(|hint| Mark {
+                        range: hint.range.clone(),
+                        severity: if matches!(hint.fix, Fix::AddFragile(_)) { MarkSeverity::Warning } else { MarkSeverity::Hint },
+                        message: hint.message.clone(),
+                        source: MarkSource::Packages,
+                    })
                     .collect();
                 view.set_own_marks(MarkSource::Packages, marks, cx);
             });
@@ -2778,15 +2784,24 @@ impl Workspace {
         let Some((range, new_text)) = package_check::edit_for(fix, &text) else {
             return self.set_status(format!("Cannot apply this: {}.", fix.label()), cx);
         };
-        view.update(cx, |view, cx| view.edit_from_outside(range, &new_text, cx));
+        view.update(cx, |view, cx| view.edit_from_outside(range.clone(), &new_text, cx));
         // The hint is done, and the next build checks again.
         let mut hints = std::mem::take(&mut self.package_hints);
         hints.retain(|hint| hint.fix != *fix);
+        // The other hints of the file move with the text behind the edit.
+        let shift = |at: usize| if at >= range.end { at + new_text.len() - range.len() } else { at };
+        for hint in hints.iter_mut().filter(|hint| hint.path == path) {
+            hint.range = shift(hint.range.start)..shift(hint.range.end);
+            if let Fix::AddFragile(begin) = &mut hint.fix {
+                *begin = shift(*begin);
+            }
+        }
         let (loaded, extra) = ((*self.loaded_packages).clone(), (*self.package_extra).clone());
         self.show_package_hints(hints, loaded, extra, cx);
         let done = match fix {
             Fix::AddPackage(package) => format!("Added {package}"),
             Fix::RemovePackage(package) => format!("Removed {package}"),
+            Fix::AddFragile(_) => "Added [fragile] to the frame".to_string(),
             Fix::InstallTool(_) | Fix::InstallLatexPackage(_) | Fix::UpdateLatex => return,
         };
         self.set_status(done, cx);
@@ -2833,7 +2848,13 @@ impl Workspace {
         let view = self.active_view()?;
         let view = view.read(cx);
         let message = view.hint_at_cursor()?;
-        self.package_hints.iter().find(|hint| hint.message == message && view.path.as_ref() == Some(&hint.path))
+        // Hints with the same message, such as two frames without [fragile],
+        // differ by place: the one nearest the cursor is meant.
+        let head = view.state.selections().primary().head;
+        self.package_hints
+            .iter()
+            .filter(|hint| hint.message == message && view.path.as_ref() == Some(&hint.path))
+            .min_by_key(|hint| hint.range.start.abs_diff(head))
     }
 
     /// Whether `fix` can help on this Mac: updating packages needs MacTeX.
