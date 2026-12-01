@@ -32,6 +32,29 @@ Open for the next session on the Mac:
   Count only MacTeX or a full TeX Live, and search `/Library/TeX/texbin`
   first. Test with BasicTeX installed.
 
+## Slides: `feat/slides` (from 2026-12-01)
+
+Slide work for after v0.1.0, plan in [plans/slides.md](plans/slides.md).
+Branched from `main`; for live tests merge it into a detached worktree of
+`exp/addons` (conflicts: `config.rs` keeps `citation_key` and `tex_folders`,
+the `use build::`/`use addon_api::` lines of `workspace.rs` take both sides,
+`assets.rs` adds "slide" to the add-on branch's icon list).
+
+- Done: 0 frame-only build, 0b overflow check, 0c `[fragile]` lint and fix,
+  0d shared TeX folders (`tex_folders` in `.editor.toml`, root menu of
+  Files), 1 outline, 2 slide view.
+- Slide view (`pdf_view.rs` `slide_view`, `workspace.rs` `update_slide_view`,
+  `full_slide`): a deck (`build::is_deck`) shows one fitted page that turns
+  with the cursor to the last page of its frame; the slide icon in the PDF
+  toolbar switches to scrolling for the session. A frame build keeps the
+  deck's warnings about other frames.
+- Open from 2: the live test only checked that the deck opens in the slide
+  view (one page, toggle on, zoom buttons gone). Still to check by MCP:
+  cursor in the "Steps" frame shows the third overlay, toggle back to
+  scrolling, warnings of "Full" stay during a frame build.
+- Next: 3 Beamer completions, 4 Beamer package hints, 5 templates, 6 build
+  speed; Phase 2 (presenter view, notes, handout) not started.
+
 ## Rules for the project
 
 - **Lightweight, no bloat.** Keep the features that were asked for, drop the
@@ -161,4 +184,5 @@ releases.
 | [pdf-panel.md](plans/pdf-panel.md) | PDF panel: selection, links, auto-follow |
 | [performance-audit.md](plans/performance-audit.md) | Performance and bloat audit |
 | [latex-package-suggestions.md](plans/latex-package-suggestions.md) | Suggestions for any LaTeX package |
+| [slides.md](plans/slides.md) | Slides: Beamer and Typst decks |
 | [fix-keystroke-panic.md](plans/fix-keystroke-panic.md) | Fix for the `secondary-a` keystroke panic |
