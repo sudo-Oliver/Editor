@@ -99,6 +99,8 @@ pub enum HeadingKind {
     Table,
     /// Where the bibliography goes, without a title of its own.
     References,
+    /// A slide: a Beamer `frame` or a Typst `#slide`, with its title if it has one.
+    Slide,
 }
 
 /// A document heading as written in the source, markup included.
@@ -228,11 +230,33 @@ fn latex_heading(node: Node, text: &dyn SourceText) -> Option<Found> {
         }
         "generic_environment" => {
             let name = node.child_by_field_name("begin")?.child_by_field_name("name")?.byte_range();
+            if text.is(name.clone(), "{frame}") {
+                return Some((HeadingKind::Slide, 0, frame_title(node, text)));
+            }
             return text.is(name, "{thebibliography}").then_some((HeadingKind::References, 0, None));
         }
         _ => return None,
     };
     Some((HeadingKind::Section, level, Some(node.child_by_field_name("text")?.byte_range())))
+}
+
+/// The title of a Beamer frame: the group right after `\begin{frame}[..]`, or
+/// else the first `\frametitle` inside it.
+fn frame_title(frame: Node, text: &dyn SourceText) -> Option<Range<usize>> {
+    let begin = frame.child_by_field_name("begin")?;
+    let mut cursor = frame.walk();
+    let mut children = frame.named_children(&mut cursor).skip_while(|child| child.id() != begin.id()).skip(1);
+    let first = children.next()?;
+    if first.kind() == "curly_group" {
+        return Some(first.byte_range());
+    }
+    std::iter::once(first).chain(children).find_map(|child| {
+        let command = child.child_by_field_name("command")?;
+        (child.kind() == "generic_command" && text.is(command.byte_range(), "\\frametitle"))
+            .then(|| child.child_by_field_name("arg"))
+            .flatten()
+            .map(|arg| arg.byte_range())
+    })
 }
 
 /// A caption names a table inside a table environment, and a figure otherwise.
@@ -272,6 +296,9 @@ fn typst_figure(call: Node, text: &dyn SourceText) -> Option<Found> {
     if text.is(function.clone(), "bibliography") {
         return Some((HeadingKind::References, 0, None));
     }
+    if text.is(function.clone(), "slide") {
+        return Some((HeadingKind::Slide, 0, typst_argument(call, "title", text)));
+    }
     if !text.is(function, "figure") {
         return None;
     }
@@ -298,6 +325,17 @@ fn typst_figure(call: Node, text: &dyn SourceText) -> Option<Found> {
         }
     }
     Some((kind, 0, caption))
+}
+
+/// The value of the argument `name: ..` of a Typst call.
+fn typst_argument(call: Node, name: &str, text: &dyn SourceText) -> Option<Range<usize>> {
+    let mut cursor = call.walk();
+    let arguments = call.named_children(&mut cursor).find(|child| child.kind() == "group")?;
+    let mut cursor = arguments.walk();
+    arguments.named_children(&mut cursor).find_map(|argument| {
+        let (key, value) = (argument.named_child(0)?, argument.named_child(1)?);
+        (argument.kind() == "tagged" && text.is(key.byte_range(), name)).then(|| value.byte_range())
+    })
 }
 
 fn markdown_heading(node: Node, _: &dyn SourceText) -> Option<Found> {
@@ -1261,6 +1299,34 @@ mod tests {
                 (2, "{D}".into(), 8),
             ]
         );
+    }
+
+    fn slides_of(language: Language, text: &str) -> Vec<(String, usize)> {
+        let rope = Rope::from_str(text);
+        let mut syntax = Syntax::new(language);
+        let result = syntax.parse_job(&rope, 1).unwrap().run();
+        assert!(syntax.apply(result, &[]));
+        syntax.headings().iter().filter(|heading| heading.kind == HeadingKind::Slide).map(|heading| (heading.title.clone(), heading.line)).collect()
+    }
+
+    #[test]
+    fn beamer_frames_are_slides() {
+        let text = "\\section{Intro}\n\\begin{frame}{Hello \\alert{you}}\nx\n\\end{frame}\n\\begin{frame}[fragile]{Code}\n\\end{frame}\n\\begin{frame}\n\\frametitle{Later}\n\\end{frame}\n\\begin{frame}\nno title\n\\end{frame}\n% \\begin{frame}{comment}\n";
+        assert_eq!(
+            slides_of(Language::Latex, text),
+            vec![
+                ("{Hello \\alert{you}}".into(), 1),
+                ("{Code}".into(), 4),
+                ("{Later}".into(), 6),
+                (String::new(), 9),
+            ]
+        );
+    }
+
+    #[test]
+    fn typst_slide_calls_are_slides() {
+        let text = "#slide(title: [Intro])[Hi]\n#slide[No title]\n#figure(image(\"a.png\"))\n";
+        assert_eq!(slides_of(Language::Typst, text), vec![("[Intro]".into(), 0), (String::new(), 1)]);
     }
 
     #[test]

@@ -30,13 +30,15 @@ pub struct OutlineItem {
 
 /// Figures and tables hang below the heading they follow, deeper than any heading.
 const FLOAT_LEVEL: usize = usize::MAX;
+/// Slides hang below their section, and hold the figures and tables on them.
+const SLIDE_LEVEL: usize = usize::MAX - 1;
 
 /// Turns parsed headings into a tree, stored flat in document order.
 pub fn outline(headings: &[Heading], language: Language) -> Vec<OutlineItem> {
     let mut items: Vec<OutlineItem> = Vec::new();
     let mut parents: Vec<usize> = Vec::new();
     let mut counters: Vec<usize> = Vec::new();
-    let (mut figures, mut tables) = (0, 0);
+    let (mut figures, mut tables, mut slides) = (0, 0, 0);
     // The references sit with the largest headings of the document.
     let top = headings.iter().filter(|heading| heading.kind == HeadingKind::Section).map(|heading| heading.level).min().unwrap_or(0);
     for heading in headings {
@@ -52,6 +54,7 @@ pub fn outline(headings: &[Heading], language: Language) -> Vec<OutlineItem> {
         let level = match heading.kind {
             HeadingKind::Section => heading.level,
             HeadingKind::Figure | HeadingKind::Table => FLOAT_LEVEL,
+            HeadingKind::Slide => SLIDE_LEVEL,
             HeadingKind::References => top,
         };
         if title.is_empty() {
@@ -61,6 +64,7 @@ pub fn outline(headings: &[Heading], language: Language) -> Vec<OutlineItem> {
                 HeadingKind::Figure => "Figure".to_string(),
                 HeadingKind::Table => "Table".to_string(),
                 HeadingKind::References => "References".to_string(),
+                HeadingKind::Slide => "Slide".to_string(),
             };
         }
         while parents.last().is_some_and(|&parent| items[parent].level >= level) {
@@ -85,6 +89,10 @@ pub fn outline(headings: &[Heading], language: Language) -> Vec<OutlineItem> {
                 tables += 1;
                 Some(vec![tables])
             }
+            HeadingKind::Slide => {
+                slides += 1;
+                Some(vec![slides])
+            }
             HeadingKind::References => None,
         };
         items.push(OutlineItem { level, title, line: heading.line, depth, has_children: false, collapsed: false, number, kind: heading.kind });
@@ -97,7 +105,7 @@ pub fn outline(headings: &[Heading], language: Language) -> Vec<OutlineItem> {
 pub fn marker(item: &OutlineItem) -> String {
     match (item.kind, item.number.as_deref()) {
         (HeadingKind::Section, Some(number)) => label(number),
-        (HeadingKind::Figure | HeadingKind::Table, Some(number)) => number.iter().map(usize::to_string).collect(),
+        (HeadingKind::Figure | HeadingKind::Table | HeadingKind::Slide, Some(number)) => number.iter().map(usize::to_string).collect(),
         _ => "—".to_string(),
     }
 }
@@ -124,6 +132,7 @@ pub fn icon(item: &OutlineItem) -> Option<&'static str> {
         HeadingKind::Figure => Some("icons/image.svg"),
         HeadingKind::Table => Some("icons/table.svg"),
         HeadingKind::References => Some("icons/book.svg"),
+        HeadingKind::Slide => Some("icons/slide.svg"),
     }
 }
 
@@ -384,5 +393,25 @@ mod tests {
         // Typst captions come with their brackets.
         let typst = outline(&[float(HeadingKind::Figure, "[A *bold* frog]")], Language::Typst);
         assert_eq!(typst[0].title, "A bold frog");
+    }
+
+    #[test]
+    fn slides_hang_below_their_section_and_hold_their_figures() {
+        let float = |kind, title: &str| Heading { level: 0, title: title.into(), line: 0, numbered: false, kind };
+        let headings = [
+            heading(2, "{Intro}", 0),
+            float(HeadingKind::Slide, "{Hello \\alert{you}}"),
+            float(HeadingKind::Figure, "{Frog}"),
+            float(HeadingKind::Slide, ""),
+            heading(2, "{Next}", 4),
+            float(HeadingKind::Slide, "{Last}"),
+        ];
+        let items = outline(&headings, Language::Latex);
+        assert_eq!(
+            shape(&items),
+            [("Intro", 0, true), ("Hello you", 1, true), ("Frog", 2, false), ("Slide", 1, false), ("Next", 0, true), ("Last", 1, false)]
+        );
+        let markers: Vec<String> = items.iter().map(marker).collect();
+        assert_eq!(markers, ["01", "1", "1", "2", "02", "3"]);
     }
 }

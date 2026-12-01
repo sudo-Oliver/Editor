@@ -1032,6 +1032,7 @@ fn file_outline(path: &Path, relative: String, text: &str, root: &Path) -> FileO
                 HeadingKind::Figure => "figure",
                 HeadingKind::Table => "table",
                 HeadingKind::References => "references",
+                HeadingKind::Slide => "slide",
             }
             .to_string(),
             level: if item.kind == HeadingKind::Section { item.level } else { 0 },
