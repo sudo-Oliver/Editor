@@ -531,4 +531,59 @@ mod tests {
         assert_eq!(source_ids(&b).collect::<Vec<_>>(), ["z:B"]);
         assert!(!b_ledger.excluded.contains("z:S"));
     }
+
+    #[test]
+    fn five_hundred_changes_converge_and_keep_the_user_edit() {
+        // A small deterministic generator: no crate for randomness.
+        let mut seed: u64 = 7;
+        let mut next = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let mut library: Vec<(usize, u32)> = (0..20).map(|n| (n, 0)).collect();
+        let mut text = String::new();
+        let mut ledger = Ledger::default();
+        let to_entries = |library: &[(usize, u32)]| -> Vec<SourceEntry> {
+            library.iter().map(|(n, version)| source(&format!("z:{n}"), &format!("Work number {n} version {version}"), "")).collect()
+        };
+        (text, _, ledger) = run(&text, &to_entries(&library), &ledger, &[]);
+        // The user edits one entry once; it must never be overwritten.
+        let edited_key = bib::parse(&text).entries[0].key.clone();
+        text = text.replacen("author = {Kim, Ji}", "author = {Kim, Ji and Mine, My}", 1);
+        let mut next_id = 20;
+        for _ in 0..500 {
+            match next(3) {
+                0 => {
+                    library.push((next_id, 0));
+                    next_id += 1;
+                }
+                1 if library.len() > 5 => {
+                    // Never the edited one, which the user keeps.
+                    let at = 1 + next(library.len() as u64 - 1) as usize;
+                    library.remove(at);
+                }
+                _ => {
+                    let at = next(library.len() as u64) as usize;
+                    library[at].1 += 1;
+                }
+            }
+            (text, _, ledger) = run(&text, &to_entries(&library), &ledger, &[]);
+        }
+        let ids: HashSet<String> = source_ids(&text).collect();
+        let want: HashSet<String> = library.iter().map(|(n, _)| format!("z:{n}")).collect();
+        assert_eq!(ids, want);
+        // Each entry is the newest version, except the one the user edited.
+        let parsed = bib::parse(&text);
+        assert_eq!(parsed.entries.len(), library.len());
+        for (n, version) in &library[1..] {
+            assert!(text.contains(&format!("Work number {n} version {version}}}")), "z:{n} at {version}");
+        }
+        assert!(text.contains("Kim, Ji and Mine, My"));
+        assert!(parsed.entries.iter().any(|entry| entry.key == edited_key));
+        // Settled: one more round changes nothing.
+        let (again, ..) = run(&text, &to_entries(&library), &ledger, &[]);
+        assert_eq!(again, text);
+        let keys: HashSet<String> = parsed.entries.iter().map(|entry| entry.key.to_lowercase()).collect();
+        assert_eq!(keys.len(), parsed.entries.len());
+    }
 }
