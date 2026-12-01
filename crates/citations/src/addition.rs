@@ -86,9 +86,10 @@ struct Work {
 #[derive(Default)]
 pub struct Known {
     works: Vec<Work>,
-    /// Source ids (`% source:` marks) other linked bibliographies hold, and
-    /// whether that file wins them, as `claims` decides for keys.
-    sources: Vec<(String, bool)>,
+    /// Source ids (`% source:` marks) other linked bibliographies hold, the
+    /// key each has there, and whether that file wins them, as `claims`
+    /// decides for keys.
+    sources: Vec<(String, String, bool)>,
 }
 
 impl Known {
@@ -119,22 +120,22 @@ impl Known {
         known
     }
 
-    /// The source ids another linked bibliography holds; `first` when it
-    /// wins them, as its path sorts first.
-    pub fn add_linked_sources(&mut self, ids: impl IntoIterator<Item = String>, first: bool) {
-        self.sources.extend(ids.into_iter().map(|id| (id, first)));
+    /// The sources (id and key) another linked bibliography holds; `first`
+    /// when it wins them, as its path sorts first.
+    pub fn add_linked_sources(&mut self, marks: impl IntoIterator<Item = (String, String)>, first: bool) {
+        self.sources.extend(marks.into_iter().map(|(id, key)| (id, key, first)));
     }
 
-    /// Whether another linked bibliography holds the source `id`, and so a
-    /// new entry for it does not go here.
-    pub fn holds_source(&self, id: &str) -> bool {
-        self.sources.iter().any(|(held, _)| held == id)
+    /// The key under which another linked bibliography holds the source
+    /// `id`, so that a new entry for it does not go here.
+    pub fn holds_source(&self, id: &str) -> Option<&str> {
+        self.sources.iter().find(|(held, ..)| held == id).map(|(_, key, _)| key.as_str())
     }
 
     /// Whether this one must give the source `id` up to another that holds
     /// it and wins.
     pub fn claims_source(&self, id: &str) -> bool {
-        self.sources.iter().any(|(held, first)| *first && held == id)
+        self.sources.iter().any(|(held, _, first)| *first && held == id)
     }
 
     /// Whether a linked bibliography must give `key` up: another file has

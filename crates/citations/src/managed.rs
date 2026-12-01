@@ -89,6 +89,11 @@ pub fn source_ids(text: &str) -> impl Iterator<Item = String> + '_ {
     text.lines().filter_map(|line| line.strip_prefix(SOURCE_MARK)?.split_whitespace().next().map(str::to_string))
 }
 
+/// The source id and key of each marked entry of a managed bibliography.
+pub fn source_marks(text: &str) -> Vec<(String, String)> {
+    present_entries(text).0.into_iter().filter_map(|entry| Some((entry.source?.0, entry.key))).collect()
+}
+
 fn present_entries(current: &str) -> (Vec<Present>, String) {
     let parsed = bib::parse(current);
     let mut out = Vec::new();
@@ -219,7 +224,8 @@ pub fn merge(
         }
         // Another linked bibliography has this source already, under
         // whatever key: the same work twice would cite apart.
-        if others.holds_source(&source.id) {
+        if let Some(key) = others.holds_source(&source.id) {
+            report.elsewhere.push(key.to_string());
             continue;
         }
         if let Some(existing) = others.same_work(&source.doi, &source.title, &source.year) {
@@ -255,6 +261,9 @@ pub fn merge(
         out.push_str(&trailing);
     }
     let written = blocks.iter().filter_map(|(_, mark, ..)| mark.as_ref()?.strip_prefix(SOURCE_MARK)?.split_whitespace().next().map(str::to_string)).collect();
+    // Two sources of one work name the same key there: count it once.
+    let mut seen_elsewhere = HashSet::new();
+    report.elsewhere.retain(|key| seen_elsewhere.insert(key.to_lowercase()));
     (out, report, Ledger { written, excluded })
 }
 
@@ -522,7 +531,7 @@ mod tests {
         let (b, _, b_ledger) = merge("", "h", &entries, &Ledger::default(), keygen::DEFAULT_SCHEMA, Backend::Biber, &Known::default(), &|_| false, &|_| true);
         let mut others = Known::default();
         // Under another key, as when b came second: only the id matches.
-        others.add_linked_sources(source_ids(&a), true);
+        others.add_linked_sources(source_marks(&a), true);
         let (b, _, b_ledger) = merge(&b, "h", &entries, &b_ledger, keygen::DEFAULT_SCHEMA, Backend::Biber, &others, &|_| false, &|_| true);
         let ids: Vec<String> = source_ids(&b).collect();
         assert_eq!(ids, ["z:B"], "{b}");

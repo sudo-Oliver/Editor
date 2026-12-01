@@ -473,11 +473,15 @@ impl Workspace {
         // The sources of the other linked bibliographies, by Zotero's id: a
         // work without DOI or year has no other mark of being the same.
         let other_files: std::collections::BTreeSet<&Path> = index.entries.iter().map(|entry| entry.path.as_path()).filter(|other| *other != this_file).collect();
+        // Which file has a key, to say where a source went.
+        let mut key_files: HashMap<String, &Path> = index.entries.iter().filter(|entry| entry.path.as_path() != this_file).map(|entry| (entry.key.to_lowercase(), entry.path.as_path())).collect();
         for other in other_files {
             if let Ok(text) = std::fs::read_to_string(other)
                 && addition::is_managed(&text)
             {
-                others.add_linked_sources(managed::source_ids(&text), other < this_file.as_path());
+                let marks = managed::source_marks(&text);
+                key_files.extend(marks.iter().map(|(_, key)| (key.to_lowercase(), other)));
+                others.add_linked_sources(marks, other < this_file.as_path());
             }
         }
         let cited: HashSet<String> = index.sources().flat_map(|(_, scan)| citations::index::uses(scan).map(|key| key.name.clone())).collect();
@@ -512,6 +516,17 @@ impl Workspace {
                 updated: report.updated,
                 kept_cited: report.kept_cited,
                 removed: report.removed,
+                elsewhere_in: {
+                    let mut files: Vec<String> = report
+                        .elsewhere
+                        .iter()
+                        .filter_map(|key| key_files.get(&key.to_lowercase()))
+                        .map(|file| file.strip_prefix(&real(&root)).unwrap_or(file).to_string_lossy().replace('\\', "/"))
+                        .collect();
+                    files.sort();
+                    files.dedup();
+                    files
+                },
                 elsewhere: report.elsewhere,
                 not_here: report.not_here,
                 entries,

@@ -7111,8 +7111,8 @@ impl Workspace {
                 .border_color(theme::color(palette.divider))
                 .child(svg().path(icon).size(px(14.)).flex_none().text_color(theme::color(palette.ui_muted)))
                 .when_some(mark, |element, color| element.child(div().flex_none().w(px(3.)).h(px(14.)).rounded(px(1.5)).bg(theme::color(color))))
-                // A warning wraps, as it says what to do; a note fits one line.
-                .child(div().flex_1().min_w_0().when(mark.is_none(), |text| text.truncate()).text_color(theme::color(palette.ui_muted)).child(banner.text.clone()))
+                // Wraps rather than cut off what the add-on has to say.
+                .child(div().flex_1().min_w_0().text_color(theme::color(palette.ui_muted)).child(banner.text.clone()))
                 .children(actions)
                 .into_any_element(),
         )
