@@ -491,6 +491,11 @@ pub struct SyncReport {
     pub removed: Vec<String>,
     /// Sources the project has in another bibliography, under these keys.
     pub elsewhere: Vec<String>,
+    /// Entries the source on this computer never held, kept as they are,
+    /// such as after cloning the project to a computer whose Zotero has not
+    /// synced yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_here: Vec<String>,
     /// How many entries the file holds now.
     pub entries: usize,
 }

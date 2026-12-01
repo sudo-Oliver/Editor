@@ -73,6 +73,9 @@ fn title_of(text: &str) -> String {
 /// What makes two entries the same work.
 struct Work {
     key: String,
+    /// Whether a linked bibliography being written gives this key up to
+    /// the entry here, so that no key is in the project twice.
+    claims: bool,
     doi: String,
     title: String,
     year: String,
@@ -83,6 +86,9 @@ struct Work {
 #[derive(Default)]
 pub struct Known {
     works: Vec<Work>,
+    /// Source ids (`% source:` marks) other linked bibliographies hold, and
+    /// whether that file wins them, as `claims` decides for keys.
+    sources: Vec<(String, bool)>,
 }
 
 impl Known {
@@ -97,9 +103,44 @@ impl Known {
             .entries
             .iter()
             .filter(|entry| except.is_none_or(|except| entry.path.as_path() != except))
-            .map(|entry| Work { key: entry.key.clone(), doi: doi_of(&entry.doi), title: title_of(&entry.title), year: entry.year.chars().take(4).collect() })
+            .map(|entry| Work { key: entry.key.clone(), claims: true, doi: doi_of(&entry.doi), title: title_of(&entry.title), year: entry.year.chars().take(4).collect() })
             .collect();
-        Self { works }
+        Self { works, sources: Vec::new() }
+    }
+
+    /// As `of_index_except` for the linked bibliography `this`: another
+    /// linked one (`linked` says which) keeps a key both have only when its
+    /// path sorts first, so two of them never take a work from each other.
+    pub fn for_linked(index: &CitationIndex, this: &Path, linked: impl Fn(&Path) -> bool) -> Self {
+        let mut known = Self::of_index_except(index, Some(this));
+        for (work, entry) in known.works.iter_mut().zip(index.entries.iter().filter(|entry| entry.path.as_path() != this)) {
+            work.claims = !linked(&entry.path) || entry.path.as_path() < this;
+        }
+        known
+    }
+
+    /// The source ids another linked bibliography holds; `first` when it
+    /// wins them, as its path sorts first.
+    pub fn add_linked_sources(&mut self, ids: impl IntoIterator<Item = String>, first: bool) {
+        self.sources.extend(ids.into_iter().map(|id| (id, first)));
+    }
+
+    /// Whether another linked bibliography holds the source `id`, and so a
+    /// new entry for it does not go here.
+    pub fn holds_source(&self, id: &str) -> bool {
+        self.sources.iter().any(|(held, _)| held == id)
+    }
+
+    /// Whether this one must give the source `id` up to another that holds
+    /// it and wins.
+    pub fn claims_source(&self, id: &str) -> bool {
+        self.sources.iter().any(|(held, first)| *first && held == id)
+    }
+
+    /// Whether a linked bibliography must give `key` up: another file has
+    /// it, and that file wins.
+    pub fn claims(&self, key: &str) -> bool {
+        self.works.iter().any(|work| work.claims && work.key.eq_ignore_ascii_case(key))
     }
 
     /// Adds the entries of a bibliography's text.
@@ -109,6 +150,15 @@ impl Known {
             if !self.works.iter().any(|known| known.key == work.key) {
                 self.works.push(work);
             }
+        }
+    }
+
+    /// As `add_text` for another linked bibliography, which wins a key only
+    /// when `first`.
+    #[cfg(test)]
+    pub(crate) fn add_linked_text(&mut self, text: &str, first: bool) {
+        for entry in bib::parse(text).entries {
+            self.works.push(Work { claims: first, ..work_of(&entry, text) });
         }
     }
 
@@ -136,7 +186,7 @@ impl Known {
 
 fn work_of(entry: &bib::Entry, text: &str) -> Work {
     let field = |name: &str| entry.field(name).map(|field| text[field.value_range.clone()].trim().trim_matches(['{', '}', '"']).to_string()).unwrap_or_default();
-    Work { key: entry.key.clone(), doi: doi_of(&field("doi")), title: title_of(&field("title")), year: Parts::of(entry, text).year }
+    Work { key: entry.key.clone(), claims: true, doi: doi_of(&field("doi")), title: title_of(&field("title")), year: Parts::of(entry, text).year }
 }
 
 /// `bibtex` holds one entry. `key` keeps the key it is cited under, else the

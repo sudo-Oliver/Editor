@@ -18,7 +18,7 @@ icons!(
     "file-markdown", "file-md", "file-plus", "file-tex", "file-toml", "file-txt", "file-typ", "folder",
     "folder-plus", "git-branch", "help", "home", "image", "layout", "link", "log", "math", "minus",
     "outline", "pencil", "people", "plus", "position", "puzzle", "quote", "redo", "refresh", "settings", "sigma", "table", "undo", "upload", "vim",
-    "check-circle", "code", "grid", "list", "play", "wrench", "paperclip", "binder-clip",
+    "check", "check-circle", "code", "grid", "list", "play", "wrench", "paperclip", "binder-clip",
     "item-article", "item-chapter", "item-thesis", "item-paper", "item-web", "item-data", "item-attachment", "item-note",
 );
 

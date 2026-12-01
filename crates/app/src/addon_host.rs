@@ -463,15 +463,32 @@ impl Workspace {
         let index = self.citations.clone();
         let real = |path: &Path| path.canonicalize().map(crate::platform::plain_path).unwrap_or_else(|_| path.to_path_buf());
         let this_file = real(&path);
-        let others = addition::Known::of_index_except(&index, Some(&this_file));
+        // Another linked bibliography, known by its first line.
+        let linked = |path: &Path| {
+            use std::io::BufRead;
+            let mut first = String::new();
+            std::fs::File::open(path).map(std::io::BufReader::new).and_then(|mut file| file.read_line(&mut first)).is_ok() && addition::is_managed(&first)
+        };
+        let mut others = addition::Known::for_linked(&index, &this_file, linked);
+        // The sources of the other linked bibliographies, by Zotero's id: a
+        // work without DOI or year has no other mark of being the same.
+        let other_files: std::collections::BTreeSet<&Path> = index.entries.iter().map(|entry| entry.path.as_path()).filter(|other| *other != this_file).collect();
+        for other in other_files {
+            if let Ok(text) = std::fs::read_to_string(other)
+                && addition::is_managed(&text)
+            {
+                others.add_linked_sources(managed::source_ids(&text), other < this_file.as_path());
+            }
+        }
         let cited: HashSet<String> = index.sources().flat_map(|(_, scan)| citations::index::uses(scan).map(|key| key.name.clone())).collect();
         let schema = self.config.citation_key.clone().unwrap_or_else(|| citations::keygen::DEFAULT_SCHEMA.to_string());
         let sources: Vec<managed::SourceEntry> = entries
             .into_iter()
             .map(|entry| managed::SourceEntry { id: entry.id, bibtex: entry.bibtex, keep_key: entry.keep_key, doi: entry.doi, title: entry.title, year: entry.year })
             .collect();
+        let held = held_sources(&this_file, &sources);
         let header = format!("by {add_on}. {note}");
-        let (text, report, ledger) = managed::merge(&current, &header, &sources, &ledger, &schema, index.project.backend, &others, &|key| cited.contains(key));
+        let (text, report, ledger) = managed::merge(&current, &header, &sources, &ledger, &schema, index.project.backend, &others, &|key| cited.contains(key), &|id| held.contains(id));
         if text != current {
             self.addon_write(relative, &text, cx)?;
             self.schedule_citations(cx);
@@ -496,6 +513,7 @@ impl Workspace {
                 kept_cited: report.kept_cited,
                 removed: report.removed,
                 elsewhere: report.elsewhere,
+                not_here: report.not_here,
                 entries,
             },
         })
@@ -1361,4 +1379,26 @@ pub(super) fn may_open_url(manifest: &addon_api::Manifest, url: &str) -> bool {
     !rest.is_empty()
         && !url.chars().any(char::is_control)
         && (scheme == "https" || manifest.url_schemes.iter().any(|allowed| allowed.eq_ignore_ascii_case(&scheme) && !matches!(scheme.as_str(), "file" | "javascript" | "data" | "http")))
+}
+
+/// The ids the source on this computer has held for a linked bibliography,
+/// with `sources` added. Kept with the editor's own files, not in the
+/// project: a clone on another computer starts without them, so entries its
+/// Zotero has not synced yet stay in the file instead of being dropped.
+fn held_sources(file: &Path, sources: &[citations::managed::SourceEntry]) -> HashSet<String> {
+    let path = crate::storage::data_dir().map(|dir| dir.join("managed").join(format!("{}.json", citations::managed::hash(&file.to_string_lossy()))));
+    let mut held: HashSet<String> = path.as_deref().and_then(|path| std::fs::read_to_string(path).ok()).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    let before = held.len();
+    held.extend(sources.iter().map(|source| source.id.clone()));
+    if held.len() != before
+        && let Some(path) = path
+    {
+        let mut ids: Vec<&String> = held.iter().collect();
+        ids.sort();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        crate::atomic::write(&path, serde_json::to_string(&ids).unwrap_or_default().as_bytes()).ok();
+    }
+    held
 }

@@ -85,7 +85,14 @@ one, not on GitHub yet). Plan: at least what Overleaf does with Zotero
 - Notes, highlights and "Open PDF" for a source in the picker's details and
   the hover card (`CitationFocus`/`CitationInfo`/`CitationAction`); the PDF
   opens read-only in a tab beside the build's PDF (`OpenPdf`).
-- Next: the web API for computers without Zotero, filling in missing keys.
+- A project moves between computers through git: `.editor` (hidden in the
+  file tree) holds links and ledgers by Zotero's own keys, no paths. What a
+  computer's Zotero has held lives outside the project (data dir
+  `managed/<hash>.json`), so a clone whose Zotero has not synced yet drops
+  nothing and its banner says "not in Zotero on this computer yet". Saving
+  one's own `.bib` syncs the links again, so a key moves between files
+  without ever being in two.
+- No account, nothing leaves the computer: no web API, no zotero.org.
 
 ## Rules for the project
 

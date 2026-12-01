@@ -868,14 +868,19 @@ impl AddonPanel {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::color(theme::palette().panel)))
                     .on_click(cx.listener(move |this, _, _, _| this.send(HostMessage::Click { id: check.clone() })))
+                    // A tick in the text color: a filled box alone reads as
+                    // either state in the paper themes.
                     .child(
                         div()
                             .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .size(px(CHECK_SIZE))
                             .rounded(px(3.))
                             .border_1()
-                            .border_color(theme::color(if *checked { theme::palette().accent } else { theme::palette().ui_muted }))
-                            .when(*checked, |style| style.bg(theme::color(theme::palette().accent))),
+                            .border_color(theme::color(theme::palette().ui_muted))
+                            .when(*checked, |style| style.child(gpui::svg().path("icons/check.svg").size(px(CHECK_SIZE - 2.)).text_color(theme::color(theme::palette().ui_text)))),
                     )
                     .child(label.clone())
                     .into_any_element()

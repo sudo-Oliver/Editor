@@ -2229,6 +2229,20 @@ impl Workspace {
             Request::AddBibEntry { bibtex, key } => self.addon_add_bib_entry(&bibtex, key.as_deref(), cx),
             Request::SyncManagedBib { path, note, entries } => {
                 let name = panel.read(cx).add_on.manifest.name.clone();
+                // A rebuild of the index still running may miss a key the
+                // user's own .bib just took or gave back: sync after it.
+                if self.citations_task.is_some() {
+                    cx.spawn(async move |this, cx| {
+                        while this.read_with(cx, |this, _| this.citations_task.is_some()).unwrap_or(false) {
+                            cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+                        }
+                        if let Ok(result) = this.update(cx, |this, cx| this.addon_sync_managed_bib(&name, &path, &note, entries, cx)) {
+                            panel.update(cx, |panel, _| panel.reply(id, result));
+                        }
+                    })
+                    .detach();
+                    return;
+                }
                 self.addon_sync_managed_bib(&name, &path, &note, entries, cx)
             }
             Request::DeclareBibliography { path } => self.addon_declare_bibliography(&path, cx),
@@ -7088,7 +7102,8 @@ impl Workspace {
                 .flex_none()
                 .items_center()
                 .gap(px(8.))
-                .h(px(28.))
+                .min_h(px(28.))
+                .py(px(4.))
                 .px(px(10.))
                 .text_size(px(12.))
                 .bg(theme::color(palette.panel))
@@ -7096,7 +7111,8 @@ impl Workspace {
                 .border_color(theme::color(palette.divider))
                 .child(svg().path(icon).size(px(14.)).flex_none().text_color(theme::color(palette.ui_muted)))
                 .when_some(mark, |element, color| element.child(div().flex_none().w(px(3.)).h(px(14.)).rounded(px(1.5)).bg(theme::color(color))))
-                .child(div().flex_1().min_w_0().truncate().text_color(theme::color(palette.ui_muted)).child(banner.text.clone()))
+                // A warning wraps, as it says what to do; a note fits one line.
+                .child(div().flex_1().min_w_0().when(mark.is_none(), |text| text.truncate()).text_color(theme::color(palette.ui_muted)).child(banner.text.clone()))
                 .children(actions)
                 .into_any_element(),
         )
