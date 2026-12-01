@@ -254,7 +254,7 @@ mod tests {
         write_tex_folders(&root, &[relative, PathBuf::from("../gone")]).unwrap();
         let text = std::fs::read_to_string(root.join(".editor.toml")).unwrap();
         assert!(text.starts_with("tex_folders = [\"../lecture-theme\", \"../gone\"]\nmain"), "{text}");
-        std::fs::write(root.join(".editor.toml"), &text.replace("[extra]\n", "")).unwrap();
+        std::fs::write(root.join(".editor.toml"), text.replace("[extra]\n", "")).unwrap();
         let config = Config::load(&root).unwrap();
         assert_eq!(tex_folders(&root, &config), vec![theme.canonicalize().unwrap()]);
         write_tex_folders(&root, &[]).unwrap();

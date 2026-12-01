@@ -237,7 +237,7 @@ async fn build(
         preamble::remove_formats(&output_directory, None);
     }
     let mut format = if request.engine == Engine::PdfLatex && !request.clean {
-        prepare_format(&cwd, &output_directory, &request.main, &input, &request.tex_folders, events, cancelled, group).await?
+        prepare_format(request, &cwd, &output_directory, &input, events, cancelled, group).await?
     } else {
         None
     };
@@ -551,16 +551,15 @@ fn invocation(engine: Engine, input: &str, stem: &str, format: Option<&str>, lat
 /// Builds the format if the preamble has earned one. `None` inside means a normal run,
 /// and only a cancelled build ends up as `None` outside.
 async fn prepare_format(
+    request: &BuildRequest,
     cwd: &Path,
     output_directory: &Path,
-    main: &Path,
     input: &str,
-    folders: &[PathBuf],
     events: &mpsc::Sender<BuildEvent>,
     cancelled: &mut oneshot::Receiver<()>,
     group: &Running,
 ) -> Option<Option<Preamble>> {
-    let (Some(preamble), Some(compiler)) = (Preamble::of(main, output_directory), find_tool("pdflatex")) else {
+    let (Some(preamble), Some(compiler)) = (Preamble::of(&request.main, output_directory), find_tool("pdflatex")) else {
         return Some(None);
     };
     let state = preamble.state();
@@ -596,8 +595,8 @@ async fn prepare_format(
                 env: Vec::new(),
             };
             let started = SystemTime::now();
-            let run = run_process(&build, cwd, folders, events, cancelled, group).await?;
-            if run.success && preamble.finish_format(cwd, main, &compiler, started) {
+            let run = run_process(&build, cwd, &request.tex_folders, events, cancelled, group).await?;
+            if run.success && preamble.finish_format(cwd, &request.main, &compiler, started) {
                 Some(Some(preamble))
             } else {
                 preamble.mark_unsuitable();
