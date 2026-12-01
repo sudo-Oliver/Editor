@@ -15,7 +15,7 @@ pub const OLDEST_API_VERSION: u32 = 1;
 /// Add-ons check these rather than the version, so that they work on an
 /// editor that lacks one by doing without it.
 pub const FEATURES: &[&str] = &[
-    "markdown", "tree_edits", "notify", "events", "pdf", "bib", "insert", "files", "review", "outline", "status", "commands", "drag", "documents", "selection", "synctex", "fixes", "build_control", "git", "packages", "references", "word_count", "pdf_search", "edit_groups", "more_events", "external_access", "bib_write", "cite_query", "bib_sync", "new_file_menu", "cite_info", "open_pdf", "cite_marks", "open_url", "file_banner",
+    "markdown", "tree_edits", "notify", "events", "pdf", "bib", "insert", "files", "review", "outline", "status", "commands", "drag", "documents", "selection", "synctex", "fixes", "build_control", "git", "packages", "references", "word_count", "pdf_search", "edit_groups", "more_events", "external_access", "bib_write", "cite_query", "bib_sync", "new_file_menu", "cite_info", "open_pdf", "cite_marks", "open_url", "file_banner", "data_dir",
 ];
 
 /// What an add-on may ask the editor for. Add-ons are not sandboxed, so this
@@ -49,15 +49,100 @@ impl Permission {
     }
 }
 
-/// When the program of an add-on starts.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+/// When the program of an add-on starts. Opening its panel and running one of
+/// its commands always start it; these add more moments, so that an add-on
+/// nobody needs costs nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Activation {
     /// When its panel first shows.
-    #[default]
     Panel,
     /// As soon as a project is open.
     Project,
+    /// As soon as a project that holds this file or folder is open, such as
+    /// `.editor/zotero.json`: the add-on is needed there, and nowhere else.
+    Contains(String),
+    /// When one of its commands runs.
+    Command,
+    /// When a file whose name matches opens, such as `*.bib`.
+    File(String),
+    /// When a file of a language opens: `latex`, `bibtex` or `typst`.
+    Language(String),
+    /// When the citation picker opens.
+    Citations,
+}
+
+impl Activation {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        Ok(match text.split_once(':') {
+            None if text == "panel" => Self::Panel,
+            None if text == "project" => Self::Project,
+            None if text == "command" => Self::Command,
+            None if text == "citations" => Self::Citations,
+            Some(("file", pattern)) if !pattern.is_empty() && !pattern.contains(['/', '\\']) => Self::File(pattern.to_string()),
+            Some(("contains", path)) if !path.is_empty() && !path.starts_with(['/', '\\']) && !path.contains(':') && !path.split(['/', '\\']).any(|part| part == "..") => Self::Contains(path.to_string()),
+            Some(("language", language)) if LANGUAGES.iter().any(|(name, _)| *name == language) => Self::Language(language.to_string()),
+            _ => return Err(format!("\"{text}\" is not an activation. Use panel, project, command, citations, contains:<path in the project>, file:<pattern> or language:latex|bibtex|typst.")),
+        })
+    }
+
+    /// Whether a file of this name starts the add-on.
+    pub fn opens_with(&self, file_name: &str) -> bool {
+        match self {
+            Self::File(pattern) => matches_pattern(pattern, file_name),
+            Self::Language(language) => {
+                let extensions = LANGUAGES.iter().find(|(name, _)| name == language).map_or(&[][..], |(_, extensions)| *extensions);
+                file_name.rsplit_once('.').is_some_and(|(_, extension)| extensions.iter().any(|known| known.eq_ignore_ascii_case(extension)))
+            }
+            _ => false,
+        }
+    }
+}
+
+const LANGUAGES: &[(&str, &[&str])] = &[("latex", &["tex", "ltx", "sty", "cls", "dtx"]), ("bibtex", &["bib"]), ("typst", &["typ"])];
+
+/// `*` stands for any run of characters; letters match in any case.
+pub fn matches_pattern(pattern: &str, name: &str) -> bool {
+    let (pattern, name) = (pattern.to_lowercase(), name.to_lowercase());
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+impl<'de> Deserialize<'de> for Activation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// `activation` takes one moment or a list of them.
+fn activations<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Activation>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMore {
+        One(Activation),
+        More(Vec<Activation>),
+    }
+    Ok(match OneOrMore::deserialize(deserializer)? {
+        OneOrMore::One(one) => vec![one],
+        OneOrMore::More(more) => more,
+    })
+}
+
+fn panel_only() -> Vec<Activation> {
+    vec![Activation::Panel]
 }
 
 /// `addon.toml`.
@@ -71,8 +156,11 @@ pub struct Manifest {
     #[serde(default)]
     pub description: String,
     pub api: u32,
+    /// The oldest editor it runs on, written `>=0.2.0`.
     #[serde(default)]
-    pub activation: Activation,
+    pub editor: Option<String>,
+    #[serde(default = "panel_only", deserialize_with = "activations")]
+    pub activation: Vec<Activation>,
     /// Relative to the folder of the add-on.
     pub program: String,
     /// An SVG file, relative to the folder of the add-on.
@@ -88,6 +176,22 @@ pub struct Manifest {
     /// such as `zotero`. `https` is always allowed.
     #[serde(default)]
     pub url_schemes: Vec<String>,
+}
+
+impl Manifest {
+    pub fn activates(&self, moment: &Activation) -> bool {
+        self.activation.contains(moment)
+    }
+
+    /// Whether opening a file of this name starts it.
+    pub fn opens_with(&self, file_name: &str) -> bool {
+        self.activation.iter().any(|activation| activation.opens_with(file_name))
+    }
+
+    /// The version after `>=` in `editor`, if any.
+    pub fn oldest_editor(&self) -> Option<&str> {
+        self.editor.as_deref().map(|range| range.trim().trim_start_matches(">=").trim())
+    }
 }
 
 /// `[[commands]]` in `addon.toml`.
@@ -1223,6 +1327,10 @@ pub enum HostMessage {
         /// See `FEATURES`.
         #[serde(default)]
         features: Vec<String>,
+        /// A folder of its own for data, which goes when the add-on is
+        /// uninstalled. Feature `data_dir`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_dir: Option<String>,
     },
     Reply { id: u64, result: Result<Reply, String> },
     Click { id: String },
@@ -1316,7 +1424,7 @@ mod tests {
     fn manifest_defaults_to_starting_with_the_panel() {
         let manifest: Manifest =
             toml::from_str("id = \"a\"\nname = \"A\"\nversion = \"1\"\nauthor = \"B\"\napi = 1\nprogram = \"a\"\n").unwrap();
-        assert_eq!(manifest.activation, Activation::Panel);
+        assert_eq!(manifest.activation, vec![Activation::Panel]);
         assert_eq!(manifest.description, "");
     }
 
@@ -1389,7 +1497,7 @@ mod tests {
             assert_eq!(serde_json::to_string(message).unwrap(), *json);
         }
         let init: HostMessage = serde_json::from_str(r#"{"message":"init","api":1,"project":null}"#).unwrap();
-        assert_eq!(init, HostMessage::Init { api: 1, project: None, host_version: String::new(), features: Vec::new() });
+        assert_eq!(init, HostMessage::Init { api: 1, project: None, host_version: String::new(), features: Vec::new(), data_dir: None });
     }
 
     #[test]
@@ -1461,5 +1569,41 @@ mod tests {
         assert_eq!(cases[2].1.permission(), Permission::EditDocuments);
         let reply = Reply::BibAdded { key: "kim2020".into(), file: "refs.bib".into(), added: false, reason: "DOI".into() };
         assert_eq!(serde_json::to_string(&reply).unwrap(), r#"{"reply":"bib_added","key":"kim2020","file":"refs.bib","added":false,"reason":"DOI"}"#);
+    }
+
+    fn manifest(extra: &str) -> Manifest {
+        toml::from_str(&format!("id = \"a\"\nname = \"A\"\nversion = \"1\"\nauthor = \"x\"\napi = 2\nprogram = \"a\"\n{extra}")).unwrap()
+    }
+
+    #[test]
+    fn activation_takes_one_moment_or_a_list() {
+        assert_eq!(manifest("").activation, vec![Activation::Panel]);
+        assert_eq!(manifest("activation = \"project\"").activation, vec![Activation::Project]);
+        let many = manifest("activation = [\"citations\", \"file:*.bib\", \"language:typst\"]");
+        assert_eq!(many.activation, vec![Activation::Citations, Activation::File("*.bib".into()), Activation::Language("typst".into())]);
+        assert!(many.opens_with("refs.BIB"));
+        assert!(many.opens_with("main.typ"));
+        assert!(!many.opens_with("main.tex"));
+        assert_eq!(manifest("activation = [\"contains:.editor/zotero.json\"]").activation, vec![Activation::Contains(".editor/zotero.json".into())]);
+        for outside in ["contains:../x", "contains:/etc/x", "contains:", "contains:C:/x"] {
+            assert!(toml::from_str::<Manifest>(&format!("id = \"a\"\nname = \"A\"\nversion = \"1\"\nauthor = \"x\"\napi = 2\nprogram = \"a\"\nactivation = \"{outside}\"")).is_err(), "{outside}");
+        }
+        assert!(toml::from_str::<Manifest>("id = \"a\"\nname = \"A\"\nversion = \"1\"\nauthor = \"x\"\napi = 2\nprogram = \"a\"\nactivation = \"language:cobol\"").is_err());
+    }
+
+    #[test]
+    fn patterns_match_names() {
+        assert!(matches_pattern("*.bib", "refs.bib"));
+        assert!(matches_pattern("main.tex", "Main.TEX"));
+        assert!(matches_pattern("*refs*.bib", "my-refs-2.bib"));
+        assert!(!matches_pattern("*.bib", "refs.bibx"));
+        assert!(!matches_pattern("a*a", "a"));
+        assert!(matches_pattern("*", "anything"));
+    }
+
+    #[test]
+    fn editor_range() {
+        assert_eq!(manifest("editor = \">=0.2.0\"").oldest_editor(), Some("0.2.0"));
+        assert_eq!(manifest("").oldest_editor(), None);
     }
 }

@@ -201,6 +201,15 @@ impl Workspace {
     /// Called when the cursor or the active document may have changed. Waits
     /// until the cursor rests, and only while some add-on listens.
     pub(super) fn addon_context_changed(&mut self, cx: &mut Context<Self>) {
+        // An add-on that waits for a kind of file starts when one comes up.
+        let sleeping = self.addon_panels.iter().any(|entry| entry.panel.read(cx).waits_for_files());
+        if sleeping
+            && let Some(name) = self.active_view().and_then(|view| view.read(cx).path.as_ref()?.file_name().map(|name| name.to_string_lossy().into_owned()))
+        {
+            for panel in self.addon_panels.iter().map(|entry| entry.panel.clone()).collect::<Vec<_>>() {
+                panel.update(cx, |panel, cx| panel.wake_for_file(&name, cx));
+            }
+        }
         let wanted = self.addon_panels.iter().any(|entry| {
             let panel = entry.panel.read(cx);
             panel.wants(EventKind::ActiveFile) || panel.wants(EventKind::Selection)

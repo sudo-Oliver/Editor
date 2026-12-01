@@ -40,6 +40,12 @@ pub struct CatalogEntry {
     pub permissions: Vec<Permission>,
     /// By platform, such as `darwin-arm64`.
     pub downloads: HashMap<String, Download>,
+    /// The oldest editor it runs in, as `>=0.2.0`.
+    #[serde(default)]
+    pub editor: Option<String>,
+    /// Its README, shown on the details page before installing.
+    #[serde(default)]
+    pub readme_url: Option<String>,
 }
 
 impl CatalogEntry {
@@ -47,16 +53,22 @@ impl CatalogEntry {
         self.downloads.get(&platform())
     }
 
-    pub fn permission_text(&self) -> String {
-        permission_text(&self.permissions)
+    /// Whether this editor is new enough for it.
+    pub fn fits_this_editor(&self) -> bool {
+        self.editor.as_deref().is_none_or(|range| !is_newer(range.trim().trim_start_matches(">=").trim(), env!("CARGO_PKG_VERSION")))
     }
 }
 
-pub fn permission_text(permissions: &[Permission]) -> String {
-    if permissions.is_empty() {
-        return "Asks for no permissions.".to_string();
+/// A README from the catalog. Blocks; only for the details page the user opened.
+pub fn fetch_text(url: &str) -> Result<String, String> {
+    if !url.starts_with("https://") {
+        return Err("The README is not on an https address.".to_string());
     }
-    permissions.iter().map(|permission| permission.description()).collect::<Vec<_>>().join(", ")
+    let output = curl(CATALOG_SECONDS).args(["--max-filesize", "1000000"]).arg(url).output().map_err(|error| format!("Cannot run curl: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("Cannot load the README: {}", failure(&output)));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub fn platform() -> String {
@@ -181,7 +193,7 @@ pub fn install(entry: &CatalogEntry, directory: &Path, previous: Option<&Install
     run_tar(crate::platform::command(crate::platform::system_program("tar")).arg("-xzf").arg(&archive).arg("--no-same-owner").arg("-C").arg(&unpacked))?;
     let manifest = addons::read_manifest(&unpacked)?;
     check_against_catalog(&manifest, entry)?;
-    if !unpacked.join(&manifest.program).is_file() {
+    if !addons::program_in(&unpacked, &manifest.program).is_file() {
         return Err(format!("The download of {} has no program.", entry.name));
     }
     addons::install_from(&unpacked, directory)?;
@@ -212,6 +224,8 @@ mod tests {
             api: API_VERSION,
             permissions: vec![Permission::ReadProject],
             downloads: [(platform(), Download { url, sha256 })].into(),
+            editor: None,
+            readme_url: None,
         }
     }
 

@@ -17,6 +17,26 @@ pub fn set(service: &str, _label: &str, account: &str, value: &str) -> Result<()
     credentials::write(&format!("{service}/{account}"), account, value)
 }
 
+/// Removes a secret, if there is one. Blocks.
+#[cfg(windows)]
+pub fn delete(service: &str, account: &str) -> Result<(), String> {
+    credentials::delete(&format!("{service}/{account}"))
+}
+
+/// Removes a secret, if there is one. Blocks.
+#[cfg(not(windows))]
+pub fn delete(service: &str, account: &str) -> Result<(), String> {
+    let output = if cfg!(target_os = "macos") {
+        crate::platform::command("security").args(["delete-generic-password", "-s", service, "-a", account]).output()
+    } else {
+        crate::platform::command("secret-tool").args(["clear", "service", service, "account", account]).output()
+    }
+    .map_err(|error| format!("The system keychain is unavailable: {error}"))?;
+    // A secret that was never stored is gone already.
+    let _ = output;
+    Ok(())
+}
+
 /// Reads a secret. Blocks.
 #[cfg(not(windows))]
 pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
@@ -68,7 +88,7 @@ mod credentials {
 
     use windows_sys::Win32::{
         Foundation::{ERROR_NOT_FOUND, FILETIME, GetLastError},
-        Security::Credentials::{CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW, CredWriteW},
+        Security::Credentials::{CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW},
     };
 
     fn wide(text: &str) -> Vec<u16> {
@@ -88,6 +108,17 @@ mod credentials {
             CredFree(credential.cast());
             Ok(Some(value).filter(|value| !value.is_empty()))
         }
+    }
+
+    pub fn delete(target: &str) -> Result<(), String> {
+        let target = wide(target);
+        // SAFETY: a nul-terminated name.
+        unsafe {
+            if CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) == 0 && GetLastError() != ERROR_NOT_FOUND {
+                return Err("The Credential Manager is unavailable.".to_string());
+            }
+        }
+        Ok(())
     }
 
     pub fn write(target: &str, account: &str, value: &str) -> Result<(), String> {

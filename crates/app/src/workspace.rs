@@ -81,6 +81,8 @@ mod problem_dialog;
 mod git_sync;
 #[path = "addon_host.rs"]
 mod addon_host;
+#[path = "addon_view.rs"]
+mod addon_view;
 #[path = "review.rs"]
 mod review;
 #[path = "citation_index.rs"]
@@ -484,6 +486,12 @@ pub struct Workspace {
     catalog: CatalogState,
     /// The id of the add-on being downloaded.
     installing: Option<String>,
+    addon_details: Option<addon_view::AddonDetails>,
+    addon_search: Option<addon_view::AddonSearch>,
+    /// The add-on waiting for the user's agreement before it first runs.
+    addon_consent: Option<Installed>,
+    /// The add-on to uninstall, and whether its data goes too.
+    addon_uninstall: Option<(Installed, bool)>,
     /// By add-on and group, the default group being the empty name.
     tracked_edits: HashMap<(String, String), TrackedEdits>,
     /// Add-on requests that wait for the running build to end.
@@ -636,6 +644,7 @@ pub struct Workspace {
     picker_focus: FocusHandle,
     picker_scroll: ScrollHandle,
     picker_files_task: Option<Task<()>>,
+    citation_rows_task: Option<Task<()>>,
     /// Sends the citation query to add-ons once typing pauses.
     citation_query_task: Option<Task<()>>,
     /// A PDF from outside the project to read beside the document, such as a
@@ -842,6 +851,10 @@ impl Workspace {
             addon_dialog_open: false,
             catalog: CatalogState::Idle,
             installing: None,
+            addon_details: None,
+            addon_search: None,
+            addon_consent: None,
+            addon_uninstall: None,
             tracked_edits: HashMap::new(),
             compile_waiters: Vec::new(),
             addon_context_sent: addon_host::AddonContext::default(),
@@ -950,6 +963,7 @@ impl Workspace {
             picker_focus: cx.focus_handle(),
             picker_scroll: ScrollHandle::new(),
             picker_files_task: None,
+            citation_rows_task: None,
             citation_query_task: None,
             citation_rows: None,
             reference_pdf: None,
@@ -1163,6 +1177,7 @@ impl Workspace {
         for entry in &self.addon_panels {
             entry.panel.update(cx, |panel, cx| panel.set_root(Some(root.clone()), cx));
         }
+        self.addon_details = None;
         self.config = match Config::load(&root) {
             Ok(config) => config,
             Err(error) => {
@@ -1926,7 +1941,7 @@ impl Workspace {
             _ => None,
         };
         let mut old = std::mem::take(&mut self.addon_panels);
-        for add_on in installed.iter().filter(|add_on| add_on.enabled) {
+        for add_on in installed.iter().filter(|add_on| add_on.enabled && addons::needs_newer_editor(&add_on.manifest).is_none()) {
             let kept = old.iter().position(|entry| entry.panel.read(cx).add_on == *add_on);
             let entry = match kept {
                 Some(index) => old.remove(index),
@@ -1984,6 +1999,7 @@ impl Workspace {
                     }
                     cx.notify();
                 }
+                AddonPanelEvent::CitationsChanged => this.reload_citation_rows(cx),
                 AddonPanelEvent::Stopped => {
                     this.file_banners.retain(|_, (owner, _)| *owner != panel);
                     this.end_proposals_of(&panel, cx);
@@ -2006,43 +2022,6 @@ impl Workspace {
             self.set_status(format!("Cannot change {}: {error}", add_on.manifest.name), cx);
         }
         self.reload_addons(cx);
-    }
-
-    fn remove_addon(&mut self, add_on: &Installed, cx: &mut Context<Self>) {
-        if let Err(error) = addons::remove(add_on) {
-            self.set_status(format!("Cannot remove {}: {error}", add_on.manifest.name), cx);
-        }
-        self.reload_addons(cx);
-    }
-
-    fn prompt_install_addon(&mut self, cx: &mut Context<Self>) {
-        let Some(directory) = addons::default_directory() else {
-            return self.set_status("The add-on folder is unknown, because HOME is not set.", cx);
-        };
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Install".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(source) = paths.into_iter().next() else {
-                return;
-            };
-            let result = cx.background_spawn(async move { addons::install_from(&source, &directory) }).await;
-            this.update(cx, |this, cx| {
-                match result {
-                    Ok(manifest) => this.set_status(format!("Installed {}. Turn it on to use it.", manifest.name), cx),
-                    Err(error) => this.set_status(error, cx),
-                }
-                this.reload_addons(cx);
-            })
-            .ok();
-        })
-        .detach();
     }
 
     fn fetch_catalog(&mut self, cx: &mut Context<Self>) {
@@ -2070,21 +2049,26 @@ impl Workspace {
             return;
         }
         let previous = self.installed_addons.iter().find(|add_on| add_on.manifest.id == entry.id).cloned();
+        // Windows cannot replace a program that runs.
+        self.stop_addon(&entry.id, cx);
         self.installing = Some(entry.id.clone());
         cx.spawn(async move |this, cx| {
-            let name = entry.name.clone();
+            let (name, id) = (entry.name.clone(), entry.id.clone());
             let updating = previous.is_some();
             let result = cx.background_spawn(async move { marketplace::install(&entry, &directory, previous.as_ref()) }).await;
             this.update(cx, |this, cx| {
                 this.installing = None;
-                let message = match result {
-                    Ok(true) => format!("Updated {name}."),
-                    Ok(false) if updating => format!("Updated {name}. It is turned off, so check its permissions and turn it on."),
-                    Ok(false) => format!("Installed {name}. Turn it on to use it."),
-                    Err(error) => error,
-                };
-                this.set_status(message, cx);
                 this.reload_addons(cx);
+                match result {
+                    Ok(true) => this.set_status(format!("Updated {name}."), cx),
+                    Ok(false) => {
+                        if updating {
+                            this.set_status(format!("Updated {name}. It asks for more, so it is off until you agree."), cx);
+                        }
+                        this.installed_now(&id, cx);
+                    }
+                    Err(error) => this.set_status(error, cx),
+                }
             })
             .ok();
         })
@@ -3337,6 +3321,10 @@ impl Workspace {
             }
             return;
         }
+        if self.addon_field_key(event.keystroke.key.as_str(), window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         #[cfg(feature = "collab")]
         if self.collab_key(event, window, cx) {
             return;
@@ -4408,6 +4396,9 @@ impl Workspace {
         if kind == PickerKind::Citations {
             // Notes and highlights may have changed since the last look.
             self.citation_info.clear();
+            for entry in &self.addon_panels {
+                entry.panel.update(cx, |panel, cx| panel.wake_for_citations(cx));
+            }
         }
         let kept_rows = self.citation_rows.as_ref().filter(|(key, _)| kind == PickerKind::Citations && *key == rows_key).map(|(_, rows)| rows.clone());
         let offered = if kind == PickerKind::Citations && kept_rows.is_none() { self.offered_citations(cx) } else { Vec::new() };
@@ -4473,6 +4464,37 @@ impl Workspace {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Builds the rows of an open citation picker again, as an add-on that
+    /// just started offers its sources, and keeps what the user typed.
+    fn reload_citation_rows(&mut self, cx: &mut Context<Self>) {
+        if self.picker.as_ref().is_none_or(|picker| picker.kind != PickerKind::Citations) {
+            return;
+        }
+        let schema = self.config.citation_key.clone().unwrap_or_else(|| citations::keygen::DEFAULT_SCHEMA.to_string());
+        let index = self.citations.clone();
+        let labels = if self.active_language(cx) == Some(Language::Typst) { self.typst_labels(cx) } else { Vec::new() };
+        let rows_key = CitationRowsKey {
+            index: Arc::as_ptr(&index) as usize,
+            offered: self.addon_panels.iter().map(|entry| entry.panel.read(cx).citations_generation()).collect(),
+            schema: schema.clone(),
+            labels: labels.clone(),
+        };
+        let offered = self.offered_citations(cx);
+        self.citation_rows_task = Some(cx.spawn(async move |this, cx| {
+            let rows = cx
+                .background_spawn(async move { Arc::new(bib::CitationRows::new(index, offered, picker::label_items(labels), &schema)) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.citation_rows = Some((rows_key, rows.clone()));
+                if let Some(picker) = this.picker.as_mut().filter(|picker| picker.kind == PickerKind::Citations) {
+                    picker.citations = Some(rows);
+                }
+                this.refresh_picker(cx);
+            })
+            .ok();
+        }));
     }
 
     /// Every command by name, with its keys. An item's path holds the
@@ -7958,156 +7980,6 @@ impl Workspace {
         ]
     }
 
-    fn catalog_button(&self, id: impl Into<gpui::ElementId>, label: String, entry: CatalogEntry, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.installing.as_deref() == Some(entry.id.as_str());
-        div()
-            .id(id)
-            .flex_none()
-            .px(px(8.))
-            .py(px(3.))
-            .rounded(px(4.))
-            .cursor_pointer()
-            .font_weight(FontWeight::SEMIBOLD)
-            .bg(theme::color(theme::palette().accent_soft))
-            .on_click(cx.listener(move |this, _, _, cx| this.install_from_catalog(entry.clone(), cx)))
-            .child(if busy { "Downloading…".to_string() } else { label })
-    }
-
-    fn render_addons_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let catalog: &[CatalogEntry] = if let CatalogState::Ready(entries) = &self.catalog { entries } else { &[] };
-        let rows: Vec<AnyElement> = self
-            .installed_addons
-            .iter()
-            .enumerate()
-            .map(|(index, add_on)| {
-                let manifest = &add_on.manifest;
-                let (for_toggle, for_remove) = (add_on.clone(), add_on.clone());
-                let enabled = add_on.enabled;
-                let update = catalog.iter().find(|entry| entry.id == manifest.id && marketplace::is_newer(&entry.version, &manifest.version)).cloned();
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .gap(px(4.))
-                    .py(px(10.))
-                    .border_t_1()
-                    .border_color(theme::color(theme::palette().panel))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} {}", manifest.name, manifest.version)))
-                    .child(div().text_color(theme::color(theme::palette().ui_muted)).child(format!("By {}", manifest.author)))
-                    .when(!manifest.description.is_empty(), |element| {
-                        element.child(div().text_color(theme::color(theme::palette().ui_muted)).child(manifest.description.clone()))
-                    })
-                    .child(div().text_color(theme::color(theme::palette().ui_muted)).child(marketplace::permission_text(&manifest.permissions)))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.))
-                            .pt(px(4.))
-                            .child(
-                                div()
-                                    .id(("addon-toggle", index))
-                                    .flex_none()
-                                    .px(px(8.))
-                                    .py(px(3.))
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(theme::color(if enabled { theme::palette().accent_soft } else { theme::palette().divider }))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.set_addon_enabled(&for_toggle, !enabled, cx)))
-                                    .child(if enabled { "On" } else { "Off" }),
-                            )
-                            .child(
-                                div()
-                                    .id(("addon-remove", index))
-                                    .flex_none()
-                                    .px(px(8.))
-                                    .py(px(3.))
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .bg(theme::color(theme::palette().divider))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_addon(&for_remove, cx)))
-                                    .child("Remove"),
-                            )
-                            .children(update.map(|entry| {
-                                let label = format!("Update to {}", entry.version);
-                                self.catalog_button(("addon-update", index), label, entry, cx)
-                            })),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        let available: Vec<AnyElement> = catalog
-            .iter()
-            .filter(|entry| !self.installed_addons.iter().any(|add_on| add_on.manifest.id == entry.id))
-            .enumerate()
-            .map(|(index, entry)| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .gap(px(4.))
-                    .py(px(10.))
-                    .border_t_1()
-                    .border_color(theme::color(theme::palette().panel))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} {}", entry.name, entry.version)))
-                    .child(div().text_color(theme::color(theme::palette().ui_muted)).child(format!("By {}", entry.author)))
-                    .child(div().text_color(theme::color(theme::palette().ui_muted)).child(entry.description.clone()))
-                    .child(div().text_color(theme::color(theme::palette().ui_muted)).child(entry.permission_text()))
-                    .child(div().flex().pt(px(4.)).child(self.catalog_button(("addon-install", index), "Install".to_string(), entry.clone(), cx)))
-                    .into_any_element()
-            })
-            .collect();
-        let catalog_note = match &self.catalog {
-            CatalogState::Idle | CatalogState::Loading => Some("Looking for add-ons…".to_string()),
-            CatalogState::Failed(error) => Some(format!("Cannot reach the catalog. {error}")),
-            CatalogState::Ready(_) if available.is_empty() => Some("Everything in the catalog is installed.".to_string()),
-            CatalogState::Ready(_) => None,
-        };
-        div()
-            .id("addons-panel")
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(self.file_panel_width)
-            .h_full()
-            .gap(px(8.))
-            .p(px(8.))
-            .overflow_y_scroll()
-            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child("Add-ons"))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(theme::color(theme::palette().ui_muted))
-                    .child("Add-ons run with your user rights and have no sandbox, so turn on only those you trust. Permissions limit their requests to the editor, not the program itself."),
-            )
-            .child(
-                div().flex().flex_none().child(self.panel_button("addon-install", "Install from folder", false, cx, |this, _, cx| {
-                    this.prompt_install_addon(cx);
-                })),
-            )
-            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child("Installed"))
-            .when(rows.is_empty(), |element| element.child(div().flex_none().child("No add-ons are installed.")))
-            .children(rows)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .pt(px(8.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Available"))
-                    .child(self.panel_button("addon-refresh", "Refresh", false, cx, |this, _, cx| this.fetch_catalog(cx))),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(theme::color(theme::palette().ui_muted))
-                    .child("Downloads come from the repository sudo-Oliver/editor-addons. A checksum protects the download but does not say who wrote it, so installing means trusting that repository."),
-            )
-            .children(catalog_note.map(|note| div().flex_none().child(note)))
-            .children(available)
-    }
-
     fn render_compiler_settings(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let trigger = self.config.trigger;
         let engine = self.config.engine;
@@ -9556,8 +9428,11 @@ impl Render for Workspace {
         if git_visible {
             self.trust_git_root(window, cx);
         }
-        if show_file_panel && self.left_panel == LeftPanel::Addons && matches!(self.catalog, CatalogState::Idle) {
-            self.fetch_catalog(cx);
+        if show_file_panel && self.left_panel == LeftPanel::Addons {
+            self.ensure_addon_search(cx);
+            if matches!(self.catalog, CatalogState::Idle) {
+                self.fetch_catalog(cx);
+            }
         }
         if std::mem::take(&mut self.open_citations_soon) {
             cx.defer_in(window, |this, window, cx| this.open_picker(PickerKind::Citations, window, cx));
@@ -9754,7 +9629,7 @@ impl Render for Workspace {
                                 }))
                                 .child(div().flex_1().min_h_0().child(self.git_panel.clone()))
                                 .into_any_element(),
-                            LeftPanel::Addons => self.render_addons_panel(cx).into_any_element(),
+                            LeftPanel::Addons => self.render_addons_view(cx),
                             #[cfg(feature = "collab")]
                             LeftPanel::Collab => self.render_collab_panel(cx).into_any_element(),
                             LeftPanel::Addon(index) => div()
