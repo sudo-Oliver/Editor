@@ -286,6 +286,21 @@ fn explain_latex_error(error: &str) -> Option<Explanation> {
 }
 
 fn missing_file(name: &str) -> Option<Explanation> {
+    if let Some(package) = name.strip_suffix(".sty")
+        && let Some((command, theme)) = [("color", "\\usecolortheme"), ("font", "\\usefonttheme"), ("inner", "\\useinnertheme"), ("outer", "\\useoutertheme"), ("", "\\usetheme")]
+            .into_iter()
+            .find_map(|(kind, command)| Some((command, package.strip_prefix(&format!("beamer{kind}theme"))?)))
+            .filter(|(_, theme)| !theme.is_empty())
+    {
+        // Often a university's own theme, kept beside the decks.
+        return Some(Explanation {
+            title: format!("The slide theme {theme} is not found"),
+            hint: format!(
+                "Check the name in {command}. If the theme is your own and lives in a folder outside the project, right-click in Files and choose Add shared TeX folder. If it is a published theme, install it."
+            ),
+            fix: Some(Fix::InstallLatexPackage(format!("{package}.sty"))),
+        });
+    }
     if let Some(package) = name.strip_suffix(".sty") {
         if let Some(closest) = closest_package(package) {
             return found(format!("The package {package} is not installed"), format!("Did you mean {closest}? Check the name in \\usepackage."));
@@ -463,6 +478,10 @@ mod tests {
     #[test]
     fn a_missing_compiler_offers_its_setup() {
         let explained = |message: &str| explain(&Diagnostic { message: message.to_string(), ..Default::default() }).unwrap();
+        let theme = explained("LaTeX Error: File `beamercolorthemeUni.sty' not found.");
+        assert_eq!(theme.title, "The slide theme Uni is not found");
+        assert!(theme.hint.contains("\\usecolortheme") && theme.hint.contains("Add shared TeX folder"));
+        assert_eq!(explained("LaTeX Error: File `beamerthemeUni.sty' not found.").title, "The slide theme Uni is not found");
         assert_eq!(explained("tectonic is not installed.").fix, Some(Fix::InstallTool("LaTeX".to_string())));
         assert_eq!(explained("typst is not installed.").fix, Some(Fix::InstallTool("Typst".to_string())));
         assert_eq!(explained("pandoc is not installed.").fix, Some(Fix::InstallTool("Pandoc".to_string())));

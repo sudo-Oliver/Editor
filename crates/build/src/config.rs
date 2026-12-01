@@ -136,7 +136,15 @@ fn update_file(root: &Path, change: impl FnOnce(&str) -> String) -> Result<(), S
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(format!(".editor.toml: {error}")),
     };
-    std::fs::write(&path, change(&text)).map_err(|error| format!(".editor.toml: {error}"))
+    let text = change(&text);
+    // Nothing left to say: the project goes back to the defaults without a file.
+    if text.trim().is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!(".editor.toml: {error}")),
+            _ => Ok(()),
+        };
+    }
+    std::fs::write(&path, text).map_err(|error| format!(".editor.toml: {error}"))
 }
 
 /// Stores the extra TeX folders, each relative to the project.
@@ -251,6 +259,9 @@ mod tests {
         assert_eq!(tex_folders(&root, &config), vec![theme.canonicalize().unwrap()]);
         write_tex_folders(&root, &[]).unwrap();
         assert_eq!(std::fs::read_to_string(root.join(".editor.toml")).unwrap(), "main = 'main.tex'\n");
+        std::fs::write(root.join(".editor.toml"), "tex_folders = ['../lecture-theme']\n").unwrap();
+        write_tex_folders(&root, &[]).unwrap();
+        assert!(!root.join(".editor.toml").exists());
         assert_eq!(relative_path(&root, &root), PathBuf::from("."));
         assert_eq!(relative_path(&root, &root.join("a/b")), PathBuf::from("a/b"));
     }
