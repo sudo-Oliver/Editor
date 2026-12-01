@@ -2385,7 +2385,8 @@ impl Workspace {
         self.build_log.clear();
         self.status = Some(format!("Compiling with {}…", engine.label()).into());
         let frame = frame.filter(|_| active.as_deref() == Some(main.as_path()));
-        let mut events = self.build.start(BuildRequest { root, main, engine, clean, frame });
+        let tex_folders = build::tex_folders(&root, &self.config);
+        let mut events = self.build.start(BuildRequest { root, main, engine, clean, frame, tex_folders });
         self.addon_build_started(cx);
         self.build_task = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = events.recv().await {
@@ -2668,6 +2669,7 @@ impl Workspace {
         }
         // The suggestions need what the project loads even without the hints.
         let show_hints = self.settings.package_hints;
+        let tex_folders = build::tex_folders(&root, &self.config);
         let open: Vec<(PathBuf, String, u64)> = self
             .documents
             .iter()
@@ -2698,6 +2700,15 @@ impl Workspace {
                             && let Ok(text) = text_file::read(&entry.path).map(|loaded| loaded.text)
                         {
                             sources.push((entry.path, text));
+                        }
+                    }
+                    // A theme or package in a shared folder counts as the project's own.
+                    for entry in tex_folders.iter().filter_map(|folder| std::fs::read_dir(folder).ok()).flatten().flatten() {
+                        let path = entry.path();
+                        let extension = path.extension().and_then(|extension| extension.to_str());
+                        has_own_style_files |= matches!(extension, Some("sty" | "cls"));
+                        if extension == Some("sty") {
+                            own_styles.push(path);
                         }
                     }
                     let report = package_check::hints(&main, &sources, has_own_style_files);
@@ -4263,6 +4274,71 @@ impl Workspace {
         }
     }
 
+    /// Lets LaTeX find a theme, logos or a bibliography that several projects
+    /// share, without a copy in each.
+    fn prompt_tex_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Use".into()),
+        });
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            handle.update(cx, |_, _, cx| this.update(cx, |this, cx| this.add_tex_folder(&folder, cx)).ok()).ok();
+        })
+        .detach();
+    }
+
+    fn add_tex_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let (Ok(base), Ok(folder)) = (root.canonicalize(), folder.canonicalize()) else {
+            return self.set_status("Cannot read that folder.", cx);
+        };
+        let (base, folder) = (build::plain_path(base), build::plain_path(folder));
+        if folder.starts_with(&base) {
+            return self.set_status("LaTeX finds the project's own folders already.", cx);
+        }
+        let relative = build::relative_path(&base, &folder);
+        if self.config.tex_folders.contains(&relative) {
+            return self.set_status(format!("{} is in use already", relative.display()), cx);
+        }
+        let mut folders = self.config.tex_folders.clone();
+        folders.push(relative.clone());
+        self.store_tex_folders(folders, format!("LaTeX also looks in {}", relative.display()), cx);
+    }
+
+    fn remove_tex_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        let folders = self.config.tex_folders.iter().filter(|kept| kept.as_path() != folder).cloned().collect();
+        self.store_tex_folders(folders, format!("LaTeX no longer looks in {}", folder.display()), cx);
+    }
+
+    /// Writes the folders to `.editor.toml`, which travels with the project.
+    fn store_tex_folders(&mut self, folders: Vec<PathBuf>, done: String, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        match build::write_tex_folders(&root, &folders) {
+            Ok(()) => {
+                self.config.tex_folders = folders;
+                self.set_status(done, cx);
+                self.check_packages(cx);
+                if self.last_main.is_some() {
+                    self.recompile(cx);
+                }
+            }
+            Err(error) => self.set_status(format!("Cannot save the TeX folders: {error}"), cx),
+        }
+    }
+
     fn open_tree_menu(&mut self, path: PathBuf, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_target = Some(path.clone());
         if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
@@ -4315,6 +4391,14 @@ impl Workspace {
             cx.write_to_clipboard(ClipboardItem::new_string(relative.clone()));
             this.set_status(format!("Copied {relative}"), cx);
         }));
+        if is_root {
+            entries.push(menu_separator());
+            entries.push(entry("Add shared TeX folder…", "", |this, window, cx| this.prompt_tex_folder(window, cx)));
+            for folder in self.config.tex_folders.clone() {
+                let label = format!("Stop using {}", folder.to_string_lossy().replace('\\', "/"));
+                entries.push(entry(&label, "", move |this, _, cx| this.remove_tex_folder(&folder, cx)));
+            }
+        }
         let document = path.extension().is_some_and(|extension| extension == "tex" || extension == "typ");
         if document && let Ok(relative) = path.strip_prefix(&root).map(Path::to_path_buf) {
             let current = self.config.main.as_deref() == Some(relative.as_path());

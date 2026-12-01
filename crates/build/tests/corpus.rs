@@ -46,7 +46,7 @@ impl Project {
     }
 
     fn request(&self, main: &str, engine: Engine) -> BuildRequest {
-        BuildRequest { root: self.root.clone(), main: self.root.join(main), engine, clean: false, frame: None }
+        BuildRequest { root: self.root.clone(), main: self.root.join(main), engine, clean: false, frame: None, tex_folders: Vec::new() }
     }
 
     /// Every file outside the output folders, to show that a build changed none.

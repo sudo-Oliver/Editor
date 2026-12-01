@@ -63,6 +63,8 @@ pub struct BuildRequest {
     /// A line of the main file: a Beamer deck then builds only the frame that
     /// holds it, if it can. Counted from 0.
     pub frame: Option<usize>,
+    /// Full paths of folders outside the project where LaTeX also looks.
+    pub tex_folders: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -235,7 +237,7 @@ async fn build(
         preamble::remove_formats(&output_directory, None);
     }
     let mut format = if request.engine == Engine::PdfLatex && !request.clean {
-        prepare_format(&cwd, &output_directory, &request.main, &input, events, cancelled, group).await?
+        prepare_format(&cwd, &output_directory, &request.main, &input, &request.tex_folders, events, cancelled, group).await?
     } else {
         None
     };
@@ -258,7 +260,7 @@ async fn build(
         let mut map_grown = false;
         let mut run = loop {
             runs += 1;
-            let run = run_process(&direct, &cwd, events, cancelled, group).await?;
+            let run = run_process(&direct, &cwd, &request.tex_folders, events, cancelled, group).await?;
             let log = std::fs::read(&log_path).map(|log| String::from_utf8_lossy(&log).into_owned()).unwrap_or_default();
             // A font outside the project's map came out as a bitmap: the map
             // grows by its family, and LaTeX runs again once.
@@ -278,7 +280,7 @@ async fn build(
         if reruns_by_hand && find_tool("latexmk").is_some() && needs_latexmk(&cwd, &output_directory, &stem) {
             // The full font map, since latexmk's runs would make bitmaps for a missing font.
             let full = invocation(request.engine, &input, &stem, name.as_deref(), true, false);
-            run = run_process(&full, &cwd, events, cancelled, group).await?;
+            run = run_process(&full, &cwd, &request.tex_folders, events, cancelled, group).await?;
             by_latexmk = true;
         }
         if run.success && request.engine == Engine::PdfLatex && !font_map {
@@ -411,7 +413,7 @@ async fn build_frame(
         .map(|format| format.name());
     let mut invocation = latex_invocation(request.engine, &format!("{OUTPUT_DIRECTORY}/{job}.tex"), format.as_deref(), false, false);
     invocation.args.insert(0, format!("-jobname={job}"));
-    let run = run_process(&invocation, cwd, events, cancelled, group).await?;
+    let run = run_process(&invocation, cwd, &request.tex_folders, events, cancelled, group).await?;
     let pdf = output_directory.join(format!("{job}.pdf"));
     // Something the frame needs from the rest of the body, or a real error: the
     // whole deck tells which, with the errors where they belong.
@@ -553,6 +555,7 @@ async fn prepare_format(
     output_directory: &Path,
     main: &Path,
     input: &str,
+    folders: &[PathBuf],
     events: &mpsc::Sender<BuildEvent>,
     cancelled: &mut oneshot::Receiver<()>,
     group: &Running,
@@ -593,7 +596,7 @@ async fn prepare_format(
                 env: Vec::new(),
             };
             let started = SystemTime::now();
-            let run = run_process(&build, cwd, events, cancelled, group).await?;
+            let run = run_process(&build, cwd, folders, events, cancelled, group).await?;
             if run.success && preamble.finish_format(cwd, main, &compiler, started) {
                 Some(Some(preamble))
             } else {
@@ -602,6 +605,22 @@ async fn prepare_format(
             }
         }
     }
+}
+
+/// Makes TeX, BibTeX and Biber look in `folders` after the project and before
+/// the installation. The leading `.` keeps the project first, the trailing
+/// separator the installation's own paths.
+fn search_env(folders: &[PathBuf]) -> Vec<(&'static str, String)> {
+    if folders.is_empty() {
+        return Vec::new();
+    }
+    let mut path = String::from(".");
+    for folder in folders {
+        path.push(SEARCH_SEPARATOR);
+        path.push_str(&folder.to_string_lossy());
+    }
+    path.push(SEARCH_SEPARATOR);
+    ["TEXINPUTS", "BIBINPUTS", "BSTINPUTS"].into_iter().map(|name| (name, path.clone())).collect()
 }
 
 /// What separates folders in TeX's search paths: kpathsea takes `;` on Windows.
@@ -697,16 +716,23 @@ fn mirror_directories(source: &Path, target: &Path) {
 async fn run_process(
     invocation: &Invocation,
     cwd: &Path,
+    folders: &[PathBuf],
     events: &mpsc::Sender<BuildEvent>,
     cancelled: &mut oneshot::Receiver<()>,
     running_group: &Running,
 ) -> Option<RunResult> {
     let program = find_tool(invocation.tool)?;
     let mut command = Command::new(program);
+    if invocation.tool == "tectonic" {
+        for folder in folders {
+            command.arg("-Z").arg(format!("search-path={}", folder.display()));
+        }
+    }
     command
         .args(&invocation.args)
         .current_dir(cwd)
         .envs(child_env())
+        .envs(search_env(folders))
         .envs(invocation.env.iter().map(|(name, value)| (*name, value.as_str())))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -849,7 +875,7 @@ mod tests {
         let group = StdMutex::new(None);
         let directory = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();
-        let result = block_on(run_process(&invocation, directory.path(), &events, &mut cancelled, &group)).unwrap();
+        let result = block_on(run_process(&invocation, directory.path(), &[], &events, &mut cancelled, &group)).unwrap();
         assert!(result.success);
         assert!(started.elapsed() < Duration::from_secs(20));
         assert!(group.lock().unwrap().is_none());
@@ -875,7 +901,7 @@ mod tests {
         let main = root.join("main.typ");
         std::fs::write(&main, "= Hello\n").unwrap();
         let manager = BuildManager::new();
-        let request = BuildRequest { root: root.clone(), main: main.clone(), engine: Engine::Typst, clean: false, frame: None };
+        let request = BuildRequest { root: root.clone(), main: main.clone(), engine: Engine::Typst, clean: false, frame: None, tex_folders: Vec::new() };
 
         let BuildEvent::Finished(outcome) = block_on(finish(manager.start(request.clone()))) else {
             panic!("the build did not finish");
@@ -951,7 +977,7 @@ mod tests {
         let main = root.join(name);
         std::fs::write(&main, source).unwrap();
         prepare(&root);
-        let request = BuildRequest { root, main, engine, clean, frame: None };
+        let request = BuildRequest { root, main, engine, clean, frame: None, tex_folders: Vec::new() };
         let BuildEvent::Finished(outcome) = block_on(finish(BuildManager::new().start(request))) else {
             panic!("the build did not finish");
         };
@@ -1044,7 +1070,7 @@ mod tests {
 
     fn latex_project_builds(root: &Path, main: &Path, times: usize) -> Vec<BuildOutcome> {
         let manager = BuildManager::new();
-        let request = BuildRequest { root: root.to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false, frame: None };
+        let request = BuildRequest { root: root.to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false, frame: None, tex_folders: Vec::new() };
         (0..times)
             .map(|_| match block_on(finish(manager.start(request.clone()))) {
                 BuildEvent::Finished(outcome) => outcome,
@@ -1124,7 +1150,7 @@ mod tests {
         std::fs::write(&main, "#foo(\n").unwrap();
         std::fs::create_dir_all(root.join(".build")).unwrap();
         std::fs::write(root.join(".build/main.pdf"), "old").unwrap();
-        let request = BuildRequest { root, main, engine: Engine::Typst, clean: false, frame: None };
+        let request = BuildRequest { root, main, engine: Engine::Typst, clean: false, frame: None, tex_folders: Vec::new() };
         let BuildEvent::Finished(outcome) = block_on(finish(BuildManager::new().start(request))) else {
             panic!("the build did not finish");
         };
@@ -1151,7 +1177,7 @@ mod speed {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         for edit in 0..8 {
             std::fs::write(&main, DOCUMENT.replace("EDIT", &format!("edit {edit}"))).unwrap();
-            let request = BuildRequest { root: directory.path().to_path_buf(), main: main.clone(), engine: Engine::PdfLatex, clean: false, frame: None };
+            let request = BuildRequest { root: directory.path().to_path_buf(), main: main.clone(), engine: Engine::PdfLatex, clean: false, frame: None, tex_folders: Vec::new() };
             let mut events = manager.start(request);
             let outcome = runtime.block_on(async {
                 let mut outcome = None;
@@ -1177,7 +1203,7 @@ mod direct_latex {
     }
 
     fn compile_frame(manager: &BuildManager, main: &Path, frame: Option<usize>) -> BuildOutcome {
-        let request = BuildRequest { root: main.parent().unwrap().to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false, frame };
+        let request = BuildRequest { root: main.parent().unwrap().to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false, frame, tex_folders: Vec::new() };
         let mut events = manager.start(request);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
@@ -1199,6 +1225,44 @@ mod direct_latex {
     fn bitmap_fonts(pdf: &Path) -> bool {
         let output = std::process::Command::new("pdffonts").arg(pdf).output().unwrap();
         String::from_utf8_lossy(&output.stdout).contains("Type 3")
+    }
+
+    /// Needs MacTeX and poppler: cargo test -p build direct_latex -- --ignored
+    #[test]
+    #[ignore]
+    fn a_theme_in_a_shared_folder_is_found() {
+        let directory = tempfile::tempdir().unwrap();
+        let (deck, theme) = (directory.path().join("lecture-1"), directory.path().join("lecture-theme"));
+        std::fs::create_dir_all(&deck).unwrap();
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::write(theme.join("beamerthemeShared.sty"), "\\setbeamercolor{frametitle}{fg=red}\n\\newcommand{\\sharedmark}{From the shared theme}\n").unwrap();
+        let main = deck.join("main.tex");
+        std::fs::write(&main, "\\documentclass{beamer}\n\\usetheme{Shared}\n\\begin{document}\n\\begin{frame}{One}\n\\sharedmark\n\\end{frame}\n\\end{document}\n").unwrap();
+        let manager = BuildManager::new();
+        let alone = compile(&manager, &main);
+        assert!(!alone.success, "the theme is only in the shared folder");
+        let request = |frame| BuildRequest { root: deck.clone(), main: main.clone(), engine: Engine::PdfLatex, clean: false, frame, tex_folders: vec![theme.clone()] };
+        for frame in [None, None, Some(4)] {
+            let outcome = match block_on_finish(manager.start(request(frame))) {
+                Some(outcome) => outcome,
+                None => panic!("the build did not finish"),
+            };
+            assert!(outcome.success, "{:?}", outcome.diagnostics);
+            assert!(pdf_text(outcome.pdf.as_ref().unwrap()).contains("From the shared theme"));
+        }
+    }
+
+    fn block_on_finish(mut events: mpsc::Receiver<BuildEvent>) -> Option<BuildOutcome> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mut outcome = None;
+            while let Some(event) = events.recv().await {
+                if let BuildEvent::Finished(finished) = event {
+                    outcome = Some(finished);
+                }
+            }
+            outcome
+        })
     }
 
     /// Needs MacTeX and poppler: cargo test -p build direct_latex -- --ignored

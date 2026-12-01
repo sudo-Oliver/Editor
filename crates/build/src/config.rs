@@ -63,6 +63,10 @@ pub struct Config {
     pub engine: Option<Engine>,
     pub trigger: Trigger,
     pub debounce_ms: u64,
+    /// Folders outside the project where LaTeX also looks for files, such as a
+    /// theme that several decks share. Relative to the project, so that they
+    /// stay right in a clone that sits beside the same folders.
+    pub tex_folders: Vec<PathBuf>,
     /// Whether `.editor.toml` names the trigger, which then wins over the
     /// user's choice for all projects.
     #[serde(skip)]
@@ -76,6 +80,7 @@ impl Default for Config {
             engine: None,
             trigger: Trigger::Save,
             debounce_ms: 300,
+            tex_folders: Vec::new(),
             trigger_set: false,
         }
     }
@@ -98,36 +103,78 @@ impl Config {
 
 /// Sets `main` in the text of `.editor.toml` and keeps every other line, comments too.
 pub fn with_main(text: &str, main: &str) -> String {
-    let line = format!("main = {}", toml::Value::String(main.to_string()));
+    with_key(text, "main", Some(toml::Value::String(main.to_string())))
+}
+
+/// Sets or, with `None`, removes a top-level key and keeps every other line.
+fn with_key(text: &str, key: &str, value: Option<toml::Value>) -> String {
+    let line = value.map(|value| format!("{key} = {value}"));
     let mut done = false;
     let mut lines: Vec<String> = text
         .lines()
-        .map(|current| {
-            let key = current.split('=').next().unwrap_or("").trim();
-            if !done && key == "main" && current.contains('=') {
+        .filter_map(|current| {
+            let name = current.split('=').next().unwrap_or("").trim();
+            if !done && name == key && current.contains('=') {
                 done = true;
                 line.clone()
             } else {
-                current.to_string()
+                Some(current.to_string())
             }
         })
         .collect();
-    if !done {
+    if !done && let Some(line) = line {
+        // Before any table, where a top-level key belongs.
         lines.insert(0, line);
     }
-    lines.join("\n") + "\n"
+    if lines.is_empty() { String::new() } else { lines.join("\n") + "\n" }
 }
 
-/// Makes `main`, relative to the project, the file that every build compiles.
-pub fn write_main(root: &Path, main: &Path) -> Result<(), String> {
+fn update_file(root: &Path, change: impl FnOnce(&str) -> String) -> Result<(), String> {
     let path = root.join(".editor.toml");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(format!(".editor.toml: {error}")),
     };
+    std::fs::write(&path, change(&text)).map_err(|error| format!(".editor.toml: {error}"))
+}
+
+/// Stores the extra TeX folders, each relative to the project.
+pub fn write_tex_folders(root: &Path, folders: &[PathBuf]) -> Result<(), String> {
+    let value = (!folders.is_empty()).then(|| {
+        toml::Value::Array(folders.iter().map(|folder| toml::Value::String(folder.to_string_lossy().replace('\\', "/"))).collect())
+    });
+    update_file(root, |text| with_key(text, "tex_folders", value))
+}
+
+/// The extra TeX folders that exist, as full paths.
+pub fn tex_folders(root: &Path, config: &Config) -> Vec<PathBuf> {
+    config
+        .tex_folders
+        .iter()
+        .filter_map(|folder| root.join(folder).canonicalize().ok())
+        .map(crate::tools::plain_path)
+        .filter(|folder| folder.is_dir())
+        .collect()
+}
+
+/// `target` as seen from `base`, with `..` where it lies outside; both full paths.
+/// A folder on another drive stays as it is.
+pub fn relative_path(base: &Path, target: &Path) -> PathBuf {
+    let (base, target): (Vec<_>, Vec<_>) = (base.components().collect(), target.components().collect());
+    if base.first() != target.first() {
+        return target.iter().collect();
+    }
+    let shared = base.iter().zip(&target).take_while(|(a, b)| a == b).count();
+    let mut relative: PathBuf = std::iter::repeat_n(std::path::Component::ParentDir, base.len() - shared).collect();
+    relative.extend(&target[shared..]);
+    if relative.as_os_str().is_empty() { PathBuf::from(".") } else { relative }
+}
+
+/// Makes `main`, relative to the project, the file that every build compiles.
+pub fn write_main(root: &Path, main: &Path) -> Result<(), String> {
     let main = main.to_string_lossy().replace('\\', "/");
-    std::fs::write(&path, with_main(&text, &main)).map_err(|error| format!(".editor.toml: {error}"))
+    update_file(root, |text| with_main(text, &main))
 }
 
 /// Finds the file to compile: the configured one, else the document root that
@@ -184,6 +231,28 @@ mod tests {
         assert_eq!(with_main("", "a.tex"), "main = \"a.tex\"\n");
         let config: Config = toml::from_str(&with_main("trigger = 'type'\n", "a.tex")).unwrap();
         assert_eq!(config.main, Some(PathBuf::from("a.tex")));
+    }
+
+    #[test]
+    fn tex_folders_are_written_relative_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lecture-1");
+        let theme = dir.path().join("lecture-theme");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::write(root.join(".editor.toml"), "main = 'main.tex'\n[extra]\n").unwrap();
+        let relative = relative_path(&root, &theme);
+        assert_eq!(relative, Path::new("..").join("lecture-theme"));
+        write_tex_folders(&root, &[relative, PathBuf::from("../gone")]).unwrap();
+        let text = std::fs::read_to_string(root.join(".editor.toml")).unwrap();
+        assert!(text.starts_with("tex_folders = [\"../lecture-theme\", \"../gone\"]\nmain"), "{text}");
+        std::fs::write(root.join(".editor.toml"), &text.replace("[extra]\n", "")).unwrap();
+        let config = Config::load(&root).unwrap();
+        assert_eq!(tex_folders(&root, &config), vec![theme.canonicalize().unwrap()]);
+        write_tex_folders(&root, &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(".editor.toml")).unwrap(), "main = 'main.tex'\n");
+        assert_eq!(relative_path(&root, &root), PathBuf::from("."));
+        assert_eq!(relative_path(&root, &root.join("a/b")), PathBuf::from("a/b"));
     }
 
     #[test]

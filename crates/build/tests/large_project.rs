@@ -35,7 +35,7 @@ fn builds_of_a_large_project() {
         _ => Engine::PdfLatex,
     });
     let manager = BuildManager::new();
-    let request = BuildRequest { root: root.clone(), main, engine, clean: true, frame: None };
+    let request = BuildRequest { root: root.clone(), main, engine, clean: true, frame: None, tex_folders: Vec::new() };
     let report = |label: &str, outcome: &BuildOutcome| {
         let errors = outcome.diagnostics.iter().filter(|diagnostic| diagnostic.severity == build::Severity::Error).count();
         println!("{label:<28} {:>7.2} s  success={} pdf={} errors={errors}", outcome.duration.as_secs_f64(), outcome.success, outcome.pdf.is_some());
