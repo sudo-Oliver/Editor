@@ -393,7 +393,7 @@ impl Workspace {
             .enumerate()
             .map(|(index, entry)| {
                 let button = self.catalog_install_button(("addon-install", index), "Install", entry.clone(), cx).into_any_element();
-                self.addon_row(("addon-available", index), entry.id.clone(), None, entry.name.clone(), entry.description.clone(), Vec::new(), button, cx)
+                self.addon_row(("addon-available", index), entry.id.clone(), entry.icon_path.clone(), entry.name.clone(), entry.description.clone(), Vec::new(), button, cx)
             })
             .collect();
         let catalog_note = match &self.catalog {
@@ -483,7 +483,7 @@ impl Workspace {
                 let manifest = &add_on.manifest;
                 (manifest.name.clone(), manifest.version.clone(), manifest.author.clone(), manifest.description.clone(), add_on.icon(), manifest.permissions.clone())
             }
-            (None, Some(entry)) => (entry.name.clone(), entry.version.clone(), entry.author.clone(), entry.description.clone(), None, entry.permissions.clone()),
+            (None, Some(entry)) => (entry.name.clone(), entry.version.clone(), entry.author.clone(), entry.description.clone(), entry.icon_path.clone(), entry.permissions.clone()),
             (None, None) => return div().flex().flex_col().gap(px(8.)).child(back).child(muted("This add-on is gone.")).into_any_element(),
         };
         let panel = self.addon_panels.iter().find(|panel_entry| panel_entry.panel.read(cx).add_on.manifest.id == details.id).map(|panel_entry| panel_entry.panel.clone());
