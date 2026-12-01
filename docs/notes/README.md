@@ -32,6 +32,61 @@ Open for the next session on the Mac:
   Count only MacTeX or a full TeX Live, and search `/Library/TeX/texbin`
   first. Test with BasicTeX installed.
 
+## Experimental: `exp/addons` (from 2026-11-30)
+
+Add-on work for after v0.1.0 lives on the branch `exp/addons` and reaches
+`main` only after the user approves it. Rebase on `main` now and then.
+First target: the Zotero add-on in its own repo `editor-zotero` (beside this
+one, not on GitHub yet). Plan: at least what Overleaf does with Zotero
+(sync, linked read-only `.bib`, search in the `\cite` menu), offline and faster.
+
+- The user's citation format is never rewritten: no change to the style,
+  preamble or cite commands, and the user's `.bib` only gets entries
+  appended (`citations::addition`). Keys never change once given.
+- Host API so far (feature `bib_write`): `AddBibEntry`, `WriteManagedBib`
+  (a file whose first line is `% editor:managed` gets no new entries; it stays
+  editable, its bookkeeping lines are drawn dimmed), and
+  `CitationEntry.bibtex`: a picked source goes into the bibliography before
+  its key is cited.
+- Native look (2026-12-01): `CitationEntry.item_type` gives each picker row
+  an item-type icon (`bib::item_icon`, icons `item-*`), rows the project
+  lacks carry the add-on's icon; `InfoSection.marks` brings annotations with
+  their Zotero color (`theme::mark_color` inks them in paper mode);
+  `InfoAction.icon`; `OpenUrl` (manifest `url_schemes`) for "Show in Zotero";
+  `SetFileBanner`/`BannerAction` put a line above a linked `.bib`. Picker
+  details and hover card share `citation_card::source_info`. Zotero's words:
+  My Library, group names, Notes, Annotations.
+- Picker: `CitationQuery`/`CitationHits` bring full-text hits from the add-on
+  (with the place in the PDF); rows rank: own `.bib`, literal matches, PDF
+  hits, loose matches.
+- Agents drive the editor through `tools/editor-mcp` (an MCP server, outside
+  the workspace) and the cargo feature `automation` (`crates/app/src/
+  automation.rs`, never in a release): type, keys, actions, click, state,
+  screenshots. Build with `cargo build -p app --features addons,automation`.
+- Each work once: the add-on merges Zotero's own duplicates (DOI, ISBN, or
+  title + year + authors; two DOIs never merge), and `CitationEntry` carries
+  doi/title/year/authors so that `bib::CitationRows` shows a work the project
+  has as the project's entry and a new one under the key it will get
+  (`keygen`, then `AddBibEntry` with that key; a key of another work is never
+  reused).
+- Zotero need not run: with it closed the add-on reads `zotero.sqlite` and the
+  FTS5 index in `fulltext.sqlite` read-only and lock-free; with it running and
+  its API on, the local API. Measured at 10k items: read 70 ms, picker rows
+  45 ms (then kept until something changes), a keystroke under 5 ms, full text
+  under 2 ms.
+- Overleaf's Zotero workflow, better: File or file tree > New file > From
+  Zotero links a `.bib` to the library, a group or a collection (with the
+  ones inside), declares it as the document does (`citations::declare`), and
+  keeps it in step every 3 s while linked, about 2.5 s from saving in Zotero
+  to the file. The file stays editable: `citations::managed` marks each entry
+  (`% source: <id> <hash>`) and never overwrites one the user changed; what
+  the user deletes stays out (`.editor/managed/<file>.json`), cited entries
+  stay when Zotero drops them. Links live in `.editor/zotero.json`.
+- Notes, highlights and "Open PDF" for a source in the picker's details and
+  the hover card (`CitationFocus`/`CitationInfo`/`CitationAction`); the PDF
+  opens read-only in a tab beside the build's PDF (`OpenPdf`).
+- Next: the web API for computers without Zotero, filling in missing keys.
+
 ## Rules for the project
 
 - **Lightweight, no bloat.** Keep the features that were asked for, drop the

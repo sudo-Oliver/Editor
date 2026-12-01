@@ -103,6 +103,10 @@ pub enum EditorEvent {
     CursorClicked { line: usize },
     /// Cmd+click on a key or label: open its definition and select it.
     GoToDefinition { path: PathBuf, range: Range<usize>, line: usize },
+    /// The card of a bibliography entry opened, for add-ons to add to it.
+    HoverCitation { key: String, doi: String, title: String },
+    /// A link an add-on put in the card was clicked.
+    CitationAction { key: String, id: String },
 }
 
 const MAX_ROW_CHANGES: usize = 64;
@@ -254,6 +258,9 @@ pub struct EditorView {
     citations: Arc<CitationIndex>,
     /// What the key or label under the pointer stands for.
     hover: Option<Hover>,
+    /// Where the open card or suggestions were drawn, so that the pointer
+    /// on its way into it does not close it.
+    popup_bounds: Option<Bounds<Pixels>>,
     /// The packages the project loads, as of the last package check.
     loaded_packages: Arc<Loaded>,
     /// What those packages define and what the project already uses.
@@ -341,6 +348,7 @@ impl EditorView {
             label_details: Arc::default(),
             citations: Arc::default(),
             hover: None,
+            popup_bounds: None,
             loaded_packages: Arc::default(),
             package_extra: Arc::default(),
             diff_base: None,
@@ -744,15 +752,30 @@ impl EditorView {
                 return Some(None);
             }
             let lines = hover_lines(&self.citations, &target)?;
-            Some(Some(Hover { range, lines }))
+            let entry = match self.citations.definition(&target) {
+                Some(Definition::Entry(entry)) => Some((entry.key.clone(), entry.doi.clone(), entry.title.clone())),
+                _ => None,
+            };
+            Some(Some((Hover { range, lines, key: entry.as_ref().map(|(key, ..)| key.clone()), extra: None }, entry)))
         });
         match found {
             Some(None) => {}
-            Some(Some(hover)) => {
+            Some(Some((hover, entry))) => {
                 self.hover = Some(hover);
+                if let Some((key, doi, title)) = entry {
+                    cx.emit(EditorEvent::HoverCitation { key, doi, title });
+                }
                 cx.notify();
             }
             None => self.clear_hover(cx),
+        }
+    }
+
+    /// What an add-on says about the entry of the open card.
+    pub fn set_hover_info(&mut self, key: &str, sections: Vec<addon_api::InfoSection>, actions: Vec<addon_api::InfoAction>, cx: &mut Context<Self>) {
+        if let Some(hover) = self.hover.as_mut().filter(|hover| hover.key.as_deref() == Some(key)) {
+            hover.extra = Some((sections, actions));
+            cx.notify();
         }
     }
 
@@ -1050,7 +1073,7 @@ impl EditorView {
     }
 
     /// The card of the hovered key or label, in the style of the suggestions.
-    fn render_hover(&self) -> Option<AnyElement> {
+    fn render_hover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let hover = self.hover.as_ref()?;
         let palette = theme::palette();
         let lines = hover.lines.iter().map(|line| {
@@ -1059,14 +1082,31 @@ impl EditorView {
                 .when(line.muted, |line| line.text_color(theme::color(palette.ui_muted)))
                 .child(line.text.clone())
         });
+        // Links and notes an add-on gave, below the entry.
+        let extra = hover.extra.as_ref().zip(hover.key.clone()).map(|((sections, actions), key)| {
+            let view = cx.entity().downgrade();
+            crate::citation_card::source_info(sections, actions, true, "hover-action", move |id, _, cx| {
+                let (key, id) = (key.clone(), id.to_string());
+                view.update(cx, |_, cx| cx.emit(EditorEvent::CitationAction { key, id })).ok();
+            })
+            .mt(px(4.))
+        });
         Some(
             div()
                 .id("hover")
                 .occlude()
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if !*hovered {
+                        this.clear_hover(cx);
+                    }
+                }))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .max_w(px(460.))
+                // An entry's card is as wide as it may be: it is measured
+                // before it is drawn, and wrapped titles must measure the same.
+                .when(hover.key.is_some(), |card| card.w(px(460.)))
+                .when(hover.key.is_none(), |card| card.max_w(px(460.)))
                 .px(px(10.))
                 .py(px(6.))
                 .rounded(px(4.))
@@ -1077,6 +1117,7 @@ impl EditorView {
                 .border_color(theme::color(palette.divider))
                 .shadow_lg()
                 .children(lines)
+                .children(extra)
                 .into_any_element(),
         )
     }
@@ -1385,6 +1426,9 @@ impl EditorView {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_selecting || event.pressed_button != Some(MouseButton::Left) {
             if event.pressed_button.is_none() && self.completion.is_none() {
+                if self.hover.is_some() && self.popup_bounds.is_some_and(|bounds| bounds.contains(&event.position)) {
+                    return;
+                }
                 let offset = self.position_to_offset(event.position, window);
                 self.update_hover(offset, cx);
             }
@@ -1432,6 +1476,7 @@ impl EditorView {
         &self,
         text: &str,
         kinds: &[Option<HighlightKind>],
+        dim: bool,
         window: &mut Window,
     ) -> ShapedLine {
         let display: SharedString = text.replace('\t', " ").into();
@@ -1449,7 +1494,7 @@ impl EditorView {
             runs.push(TextRun {
                 len: ch.len_utf8(),
                 font: Self::font(style, weight),
-                color: theme::color(color),
+                color: if dim { theme::color(theme::palette().comment).opacity(0.45) } else { theme::color(color) },
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -1641,13 +1686,14 @@ impl Render for EditorView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered {
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                // The card covers the text: the pointer on it has not left.
+                if !*hovered && !this.popup_bounds.is_some_and(|bounds| bounds.contains(&window.mouse_position())) {
                     this.clear_hover(cx);
                 }
             }))
             .on_scroll(cx.listener(Self::on_scroll))
-            .child(EditorElement { view: cx.entity(), popup: self.render_completion(cx).or_else(|| self.render_hover()) })
+            .child(EditorElement { view: cx.entity(), popup: self.render_completion(cx).or_else(|| self.render_hover(cx)) })
     }
 }
 
@@ -1800,6 +1846,10 @@ struct Hover {
     /// The name in the buffer.
     range: Range<usize>,
     lines: Vec<HoverLine>,
+    /// The entry's key, when the card shows one.
+    key: Option<String>,
+    /// Notes, highlights and links an add-on gave for it.
+    extra: Option<(Vec<addon_api::InfoSection>, Vec<addon_api::InfoAction>)>,
 }
 
 struct HoverLine {
@@ -1949,7 +1999,11 @@ impl Element for EditorElement {
                 origin.y -= popup_size.height + EditorView::line_height();
             }
             origin.x = origin.x.min(viewport.width - popup_size.width).max(px(0.));
+            let drawn = Bounds { origin, size: popup_size };
+            self.view.update(cx, |view, _| view.popup_bounds = Some(drawn));
             window.defer_draw(popup, origin, 1, None);
+        } else {
+            self.view.update(cx, |view, _| view.popup_bounds = None);
         }
         prepaint
     }
@@ -2178,6 +2232,9 @@ impl EditorView {
         let mut carets = Vec::new();
         let mut labels = Vec::new();
         let mut cached_line: Option<(usize, String, Vec<Option<HighlightKind>>)> = None;
+        // A bibliography an add-on keeps: its bookkeeping lines step back.
+        let managed = self.path.as_deref().is_some_and(|path| path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("bib")))
+            && citations::addition::is_managed(&buffer.line_text(0));
         let text_left = bounds.left() + self.gutter_width();
 
         for row in first_row..last_row {
@@ -2189,7 +2246,8 @@ impl EditorView {
             }
             let (_, text, kinds) = cached_line.as_ref().expect("line cache was just filled");
             let range = self.rows.segment(line, segment, text.len());
-            let shaped = self.shape_styled(&text[range.clone()], &kinds[range.clone()], window);
+            let dim = managed && (line == 0 || text.starts_with("% source: "));
+            let shaped = self.shape_styled(&text[range.clone()], &kinds[range.clone()], dim, window);
             let y = bounds.top() + line_height * row as f32 - self.scroll_y;
 
             let number = (segment == 0 && !self.plain).then(|| {

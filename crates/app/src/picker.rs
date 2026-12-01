@@ -97,6 +97,9 @@ pub struct Picker {
     pub citations: Option<Arc<crate::bib::CitationRows>>,
     /// Keys the citation at the cursor already has, which the list leaves out.
     pub cited: Vec<String>,
+    /// What add-ons found for the query beyond the rows, such as in the text
+    /// of a PDF: the query, then each key with where it was found.
+    pub hits: Option<(String, Vec<(String, String)>)>,
 }
 
 pub fn relative_label(path: &Path, root: &Path) -> String {
@@ -120,10 +123,15 @@ pub fn match_files(files: &[PathBuf], root: &Path, query: &str) -> Vec<PickerIte
 /// Adds what add-ons offer to the `.bib` entries. A key in both keeps its place
 /// from the `.bib`, and the richer text of the add-on for searching.
 pub fn merge_citations(mut items: Vec<PickerItem>, offered: Vec<(String, String)>) -> Vec<PickerItem> {
+    // By label, so that thousands of offered entries take no quadratic time.
+    let mut positions: std::collections::HashMap<String, usize> = items.iter().enumerate().map(|(position, item)| (item.label.clone(), position)).collect();
     for (key, detail) in offered {
-        match items.iter_mut().find(|item| item.label == key) {
-            Some(item) => item.detail = Some(detail),
-            None => items.push(PickerItem { path: PathBuf::new(), label: key, position: None, summary: None, detail: Some(detail) }),
+        match positions.get(&key) {
+            Some(&position) => items[position].detail = Some(detail),
+            None => {
+                positions.insert(key.clone(), items.len());
+                items.push(PickerItem { path: PathBuf::new(), label: key, position: None, summary: None, detail: Some(detail) });
+            }
         }
     }
     items

@@ -12,7 +12,7 @@ use std::{
 };
 
 use build::{BuildEvent, BuildManager, BuildOutcome, BuildRequest, Config, Diagnostic, Engine, Fix, Loaded, Severity, Trigger, find_main};
-use addon_api::{ActiveFile, DiagnosticInfo, Reply, Request, SearchHit};
+use addon_api::{ActiveFile, DiagnosticInfo, EventKind, HostMessage, Reply, Request, SearchHit};
 use editor_core::{
     Selection, Symbol, SymbolKind,
     Language, Mark, MarkSeverity, MarkSource,
@@ -85,6 +85,9 @@ mod addon_host;
 mod review;
 #[path = "citation_index.rs"]
 mod citation_index;
+#[cfg(feature = "automation")]
+#[path = "automation.rs"]
+pub(crate) mod automation;
 
 const RECOVERY_DELAY: Duration = Duration::from_secs(1);
 const TOP_BAR_HEIGHT: f32 = 40.0;
@@ -134,6 +137,20 @@ const PICKER_HEIGHT: f32 = 440.0;
 const CITATION_DETAIL_WIDTH: f32 = 300.0;
 /// A pause in typing before the project is searched for the query.
 const PICKER_SEARCH_DELAY: Duration = Duration::from_millis(120);
+/// What an add-on said about a source, and the add-on that said it.
+type CitationInfo = (Entity<AddonPanel>, Vec<addon_api::InfoSection>, Vec<addon_api::InfoAction>);
+
+/// What the citation picker's rows were built from.
+#[derive(Clone, PartialEq, Eq)]
+struct CitationRowsKey {
+    index: usize,
+    offered: Vec<u64>,
+    schema: String,
+    labels: Vec<String>,
+}
+
+/// Typing has to pause this long before add-ons search a citation query.
+const CITATION_QUERY_DELAY: Duration = Duration::from_millis(150);
 
 const TRAFFIC_LIGHT_SPACE: f32 = window_controls::LEFT_SPACE;
 
@@ -531,6 +548,11 @@ pub struct Workspace {
     /// Held by the backdrop of an open menu, so that keys do not reach the editor.
     menu_focus: FocusHandle,
     status: Option<SharedString>,
+    /// A warning or error in the status line, while it shows this text.
+    status_tone: Option<(SharedString, addon_api::Tone)>,
+    /// Lines add-ons show above files, such as where a managed bibliography
+    /// comes from, by the path in the project with `/`.
+    file_banners: HashMap<String, (Entity<AddonPanel>, addon_api::FileBanner)>,
     /// The last status messages, for a problem report.
     recent_messages: VecDeque<String>,
     report_field: Entity<EditorView>,
@@ -614,6 +636,20 @@ pub struct Workspace {
     picker_focus: FocusHandle,
     picker_scroll: ScrollHandle,
     picker_files_task: Option<Task<()>>,
+    /// Sends the citation query to add-ons once typing pauses.
+    citation_query_task: Option<Task<()>>,
+    /// A PDF from outside the project to read beside the document, such as a
+    /// paper from a reference manager, and whether it shows instead of the build's.
+    reference_pdf: Option<(PathBuf, Entity<PdfView>)>,
+    showing_reference: bool,
+    /// What add-ons said about sources (notes, highlights, links), by the
+    /// key the user looked at, with the add-on that said it.
+    citation_info: HashMap<String, CitationInfo>,
+    /// Tells add-ons which source the user looks at once the choice rests.
+    citation_focus_task: Option<Task<()>>,
+    /// The citation picker's rows, kept while the index, what add-ons offer,
+    /// the key schema and the labels stay the same.
+    citation_rows: Option<(CitationRowsKey, Arc<bib::CitationRows>)>,
     tree_focus: FocusHandle,
     tree_scroll: UniformListScrollHandle,
     tree_cursor: usize,
@@ -914,6 +950,14 @@ impl Workspace {
             picker_focus: cx.focus_handle(),
             picker_scroll: ScrollHandle::new(),
             picker_files_task: None,
+            citation_query_task: None,
+            citation_rows: None,
+            reference_pdf: None,
+            showing_reference: false,
+            citation_info: HashMap::new(),
+            citation_focus_task: None,
+            status_tone: None,
+            file_banners: HashMap::new(),
             tree_focus: cx.focus_handle(),
             tree_scroll: UniformListScrollHandle::new(),
             tree_cursor: 0,
@@ -1347,6 +1391,12 @@ impl Workspace {
                 }
             }
             EditorEvent::GoToDefinition { path, range, line } => this.go_to_definition(path.clone(), range.clone(), *line, cx),
+            EditorEvent::HoverCitation { key, doi, title } => this.hover_citation(&view, key, doi, title, cx),
+            EditorEvent::CitationAction { key, id } => {
+                if let Some((panel, ..)) = this.citation_info.get(key) {
+                    panel.read(cx).send_event(HostMessage::CitationAction { key: key.clone(), id: id.clone() });
+                }
+            }
         });
         let observer = cx.observe(&view, |this, view, cx| {
             this.cursor_changed(&view, cx);
@@ -1823,6 +1873,16 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Muted, unless an add-on warned with the text that shows.
+    fn status_color(&self) -> u32 {
+        let palette = theme::palette();
+        match &self.status_tone {
+            Some((text, addon_api::Tone::Warning)) if self.status.as_ref() == Some(text) => palette.warning,
+            Some((text, addon_api::Tone::Danger)) if self.status.as_ref() == Some(text) => palette.error,
+            _ => palette.ui_muted,
+        }
+    }
+
     fn prompt_open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -1904,8 +1964,30 @@ impl Workspace {
                     cx.notify();
                 }
                 AddonPanelEvent::LookupFailed(reason) => this.set_status(reason.clone(), cx),
-                AddonPanelEvent::Notify(text) => this.set_status(text.clone(), cx),
-                AddonPanelEvent::Stopped => this.end_proposals_of(&panel, cx),
+                AddonPanelEvent::Notify(text, tone) => {
+                    this.set_status(text.clone(), cx);
+                    this.status_tone = (*tone != addon_api::Tone::Info).then(|| (text.clone().into(), *tone));
+                }
+                AddonPanelEvent::FileBanner { path, banner } => {
+                    let path = path.trim_start_matches("./").replace('\\', "/");
+                    match banner {
+                        Some(banner) => this.file_banners.insert(path, (panel.clone(), banner.clone())),
+                        None => this.file_banners.remove(&path),
+                    };
+                    cx.notify();
+                }
+                AddonPanelEvent::CitationHits { query, hits } => this.citation_hits(query, hits, cx),
+                AddonPanelEvent::CitationInfo { key, sections, actions } => {
+                    this.citation_info.insert(key.clone(), (panel.clone(), sections.clone(), actions.clone()));
+                    for document in &this.documents {
+                        document.view.update(cx, |view, cx| view.set_hover_info(key, sections.clone(), actions.clone(), cx));
+                    }
+                    cx.notify();
+                }
+                AddonPanelEvent::Stopped => {
+                    this.file_banners.retain(|_, (owner, _)| *owner != panel);
+                    this.end_proposals_of(&panel, cx);
+                }
                 AddonPanelEvent::InsertText(text) => {
                     if this.active_view().is_some() {
                         this.with_active(cx, |view, cx| view.insert_text(text, cx));
@@ -2144,6 +2226,21 @@ impl Workspace {
             Request::PdfOutline => return self.answer_pdf_outline(panel, id, cx),
             Request::PdfSearch { query } => return self.answer_pdf_search(panel, id, query, cx),
             Request::PdfSelection => Ok(Reply::Text { text: self.pdf.read(cx).selected_text().unwrap_or_default() }),
+            Request::AddBibEntry { bibtex, key } => self.addon_add_bib_entry(&bibtex, key.as_deref(), cx),
+            Request::SyncManagedBib { path, note, entries } => {
+                let name = panel.read(cx).add_on.manifest.name.clone();
+                self.addon_sync_managed_bib(&name, &path, &note, entries, cx)
+            }
+            Request::DeclareBibliography { path } => self.addon_declare_bibliography(&path, cx),
+            Request::OpenPdf { path, page } => self.open_reference_pdf(&path, page, cx),
+            Request::OpenUrl { url } => {
+                if addon_host::may_open_url(&panel.read(cx).add_on.manifest, &url) {
+                    cx.open_url(&url);
+                    Ok(Reply::Done)
+                } else {
+                    Err(format!("The add-on may not open this link: {url}"))
+                }
+            }
         };
         panel.update(cx, |panel, _| panel.reply(id, result));
     }
@@ -4142,7 +4239,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn tree_menu_entries(&self) -> Vec<MenuEntry> {
+    fn tree_menu_entries(&self, cx: &App) -> Vec<MenuEntry> {
         let (Some(path), Some(root)) = (self.tree_menu_path.clone(), self.root.clone()) else {
             return Vec::new();
         };
@@ -4156,7 +4253,10 @@ impl Workspace {
                 this.open_tree_input(folder, window, cx);
             })
         };
-        let mut entries = vec![here("New file", false, if vim { "a" } else { "" }), here("New folder", true, if vim { "A" } else { "" })];
+        let mut entries = vec![here("New file", false, if vim { "a" } else { "" })];
+        // Add-ons that make files, such as a bibliography from a reference manager.
+        entries.extend(self.addon_new_file_entries(Some(path.clone()), cx));
+        entries.push(here("New folder", true, if vim { "A" } else { "" }));
         if !is_root {
             entries.push(menu_separator());
             let target = path.clone();
@@ -4280,10 +4380,23 @@ impl Workspace {
         };
         let scan_root = root.clone();
         let language = self.active_language(cx);
-        let offered = if kind == PickerKind::Citations { self.offered_citations(cx) } else { Vec::new() };
+        let schema = self.config.citation_key.clone().unwrap_or_else(|| citations::keygen::DEFAULT_SCHEMA.to_string());
         let index = self.citations.clone();
         // The labels that `@` refers to in Typst, from the whole document.
         let labels = if kind == PickerKind::Citations && language == Some(Language::Typst) { self.typst_labels(cx) } else { Vec::new() };
+        let rows_key = CitationRowsKey {
+            index: Arc::as_ptr(&index) as usize,
+            offered: self.addon_panels.iter().map(|entry| entry.panel.read(cx).citations_generation()).collect(),
+            schema: schema.clone(),
+            labels: labels.clone(),
+        };
+        // Built once for thousands of sources, and again only when they change.
+        if kind == PickerKind::Citations {
+            // Notes and highlights may have changed since the last look.
+            self.citation_info.clear();
+        }
+        let kept_rows = self.citation_rows.as_ref().filter(|(key, _)| kind == PickerKind::Citations && *key == rows_key).map(|(_, rows)| rows.clone());
+        let offered = if kind == PickerKind::Citations && kept_rows.is_none() { self.offered_citations(cx) } else { Vec::new() };
         let cited = if kind == PickerKind::Citations { self.cite_slot(cx).map(|slot| slot.cited).unwrap_or_default() } else { Vec::new() };
         let repository = self.git_panel.read(cx).repository();
         if kind == PickerKind::Branches && repository.is_none() {
@@ -4302,7 +4415,9 @@ impl Workspace {
             themes: Arc::new(nvim_themes::Themes::new()),
             original: None,
             citations: None,
-            cited: Vec::new(),        });
+            cited: Vec::new(),
+            hits: None,
+        });
         window.focus(&self.picker_focus, cx);
         self.picker_files_task = Some(cx.spawn(async move |this, cx| {
             let (files, entries, citations) = cx
@@ -4312,7 +4427,8 @@ impl Workspace {
                     }
                     // Citations come from the index, without a walk of the project.
                     if kind == PickerKind::Citations {
-                        return (Vec::new(), Vec::new(), Some(Arc::new(bib::CitationRows::new(index, offered, picker::label_items(labels)))));
+                        let rows = kept_rows.unwrap_or_else(|| Arc::new(bib::CitationRows::new(index, offered, picker::label_items(labels), &schema)));
+                        return (Vec::new(), Vec::new(), Some(rows));
                     }
                     let files = file_tree::scan(&scan_root, &HashSet::new())
                         .into_iter()
@@ -4329,6 +4445,9 @@ impl Workspace {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if let Some(rows) = &citations {
+                    this.citation_rows = Some((rows_key, rows.clone()));
+                }
                 if let Some(picker) = &mut this.picker {
                     picker.files = Arc::new(files);
                     picker.entries = Arc::new(entries);
@@ -4384,7 +4503,9 @@ impl Workspace {
             themes: Arc::default(),
             original: None,
             citations: None,
-            cited: Vec::new(),        });
+            cited: Vec::new(),
+            hits: None,
+        });
         window.focus(&self.picker_focus, cx);
         self.refresh_picker(cx);
     }
@@ -4420,7 +4541,9 @@ impl Workspace {
             themes: Arc::new(themes),
             original: Some(theme::palette()),
             citations: None,
-            cited: Vec::new(),        });
+            cited: Vec::new(),
+            hits: None,
+        });
         window.focus(&self.picker_focus, cx);
         self.refresh_picker(cx);
         self.picker_files_task = Some(cx.spawn(async move |this, cx| {
@@ -4472,7 +4595,9 @@ impl Workspace {
             themes: Arc::new(nvim_themes::Themes::new()),
             original: None,
             citations: None,
-            cited: Vec::new(),        });
+            cited: Vec::new(),
+            hits: None,
+        });
         window.focus(&self.picker_focus, cx);
         self.picker_files_task = Some(cx.spawn(async move |this, cx| {
             let entries = cx
@@ -4529,7 +4654,9 @@ impl Workspace {
             themes: Arc::new(nvim_themes::Themes::new()),
             original: None,
             citations: None,
-            cited: Vec::new(),        });
+            cited: Vec::new(),
+            hits: None,
+        });
         window.focus(&self.picker_focus, cx);
         self.refresh_picker(cx);
         cx.notify();
@@ -4613,8 +4740,12 @@ impl Workspace {
                 picker.selected = 0;
             }
             PickerKind::Citations => {
-                picker.items = picker.citations.as_ref().map(|rows| rows.matches(&picker.query, &picker.cited)).unwrap_or_default();
+                let hits = picker.hits.as_ref().filter(|(query, _)| *query == picker.query).map(|(_, hits)| hits.as_slice()).unwrap_or_default();
+                picker.items = picker.citations.as_ref().map(|rows| rows.matches_with(&picker.query, &picker.cited, hits)).unwrap_or_default();
                 picker.selected = 0;
+                let query = picker.query.trim().to_string();
+                self.ask_addons_for_citations(query, cx);
+                self.focus_citation_row(cx);
             }
             PickerKind::History | PickerKind::Commands => {
                 picker.items = picker::match_in_order(&picker.entries, &picker.query);
@@ -4689,6 +4820,7 @@ impl Workspace {
             picker.selected = if forward { (picker.selected + 1) % count } else { (picker.selected + count - 1) % count };
             self.picker_scroll.scroll_to_item(picker.selected);
         }
+        self.focus_citation_row(cx);
         self.preview_theme(cx);
         self.preview_font(cx);
         cx.notify();
@@ -4700,6 +4832,7 @@ impl Workspace {
         else {
             return;
         };
+        let rows = self.picker.as_ref().and_then(|picker| picker.citations.clone());
         if let Some(picker) = &mut self.picker {
             // The previewed theme stays.
             picker.original = None;
@@ -4738,10 +4871,7 @@ impl Workspace {
                 return;
             }
             PickerKind::Citations => {
-                for entry in &self.addon_panels {
-                    entry.panel.read(cx).notify_citation_picked(&item.label);
-                }
-                self.insert_citation(&item.label, false, cx);
+                self.cite_picked(&item.label, rows.as_deref(), false, cx);
                 return;
             }
         }
@@ -4754,6 +4884,138 @@ impl Workspace {
     /// Writes a citation at the cursor, where the document takes one, and else
     /// puts the key on the clipboard. Says which.
     /// With `more`, another key follows, so the list stays open after a comma.
+    /// Sends the citation query to add-ons that search further, such as in
+    /// the text of PDFs, once typing pauses.
+    fn ask_addons_for_citations(&mut self, query: String, cx: &mut Context<Self>) {
+        self.citation_query_task = None;
+        if query.chars().count() < 3 || !self.addon_panels.iter().any(|entry| entry.panel.read(cx).wants(EventKind::CitationQuery)) {
+            return;
+        }
+        self.citation_query_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CITATION_QUERY_DELAY).await;
+            this.update(cx, |this, cx| {
+                for entry in &this.addon_panels {
+                    let panel = entry.panel.read(cx);
+                    if panel.wants(EventKind::CitationQuery) {
+                        panel.send_event(HostMessage::CitationQuery { query: query.clone() });
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// The key an add-on knows the picker's chosen row by, and what the
+    /// project knows of it.
+    fn chosen_citation(&self) -> Option<(String, String, String)> {
+        let picker = self.picker.as_ref().filter(|picker| picker.kind == PickerKind::Citations)?;
+        let rows = picker.citations.as_ref()?;
+        let label = &picker.items.get(picker.selected)?.label;
+        let key = rows.offered_key(label).unwrap_or(label).to_string();
+        let (doi, title) = rows.entry(label).map(|entry| (entry.doi.clone(), entry.title.clone())).unwrap_or_default();
+        Some((key, doi, title))
+    }
+
+    /// Asks add-ons about the chosen source once the choice rests, unless
+    /// they have told already.
+    fn focus_citation_row(&mut self, cx: &mut Context<Self>) {
+        self.citation_focus_task = None;
+        let Some((key, doi, title)) = self.chosen_citation() else {
+            return;
+        };
+        if self.citation_info.contains_key(&key) || !self.addon_panels.iter().any(|entry| entry.panel.read(cx).wants(EventKind::CitationFocus)) {
+            return;
+        }
+        self.citation_focus_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CITATION_QUERY_DELAY).await;
+            this.update(cx, |this, cx| {
+                for entry in &this.addon_panels {
+                    let panel = entry.panel.read(cx);
+                    if panel.wants(EventKind::CitationFocus) {
+                        panel.send_event(HostMessage::CitationFocus { key: key.clone(), doi: doi.clone(), title: title.clone() });
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// The card of an entry opened: what add-ons know of it goes in.
+    fn hover_citation(&mut self, view: &Entity<EditorView>, key: &str, doi: &str, title: &str, cx: &mut Context<Self>) {
+        if let Some((_, sections, actions)) = self.citation_info.get(key).cloned() {
+            view.update(cx, |view, cx| view.set_hover_info(key, sections, actions, cx));
+            return;
+        }
+        for entry in &self.addon_panels {
+            let panel = entry.panel.read(cx);
+            if panel.wants(EventKind::CitationFocus) {
+                panel.send_event(HostMessage::CitationFocus { key: key.to_string(), doi: doi.to_string(), title: title.to_string() });
+            }
+        }
+    }
+
+    /// What an add-on found for a query, if the picker still shows it.
+    fn citation_hits(&mut self, query: &str, hits: &[addon_api::CitationHit], cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        if picker.kind != PickerKind::Citations || picker.query.trim() != query {
+            return;
+        }
+        let hits = hits.iter().map(|hit| (hit.key.clone(), hit.snippet.clone()));
+        match &mut picker.hits {
+            Some((known, list)) if known == &picker.query => list.extend(hits),
+            _ => picker.hits = Some((picker.query.clone(), hits.collect())),
+        }
+        // A row the user moved to stays chosen; otherwise the best row is.
+        let selected = picker.items.get(picker.selected).filter(|_| picker.selected > 0).map(|item| item.label.clone());
+        if let (Some(rows), Some((_, hits))) = (&picker.citations, &picker.hits) {
+            picker.items = rows.matches_with(&picker.query, &picker.cited, hits);
+        }
+        picker.selected = selected.and_then(|label| picker.items.iter().position(|item| item.label == label)).unwrap_or(0);
+        cx.notify();
+    }
+
+    /// Cites what the picker offered under `label`. A source an add-on brings
+    /// goes into the project's bibliography first, so the citation never
+    /// points nowhere. Returns the key cited.
+    fn cite_picked(&mut self, label: &str, rows: Option<&bib::CitationRows>, more: bool, cx: &mut Context<Self>) -> Option<String> {
+        // The row shows the key the source will get; the add-on knows it by its own.
+        let offered_key = rows.and_then(|rows| rows.offered_key(label)).unwrap_or(label).to_string();
+        let offered = self.addon_panels.iter().find_map(|entry| {
+            entry.panel.read(cx).citations().iter().find(|offered| offered.key == offered_key && offered.bibtex.is_some()).cloned()
+        });
+        let key = match offered {
+            Some(offered) => {
+                let bibtex = offered.bibtex.as_deref().unwrap_or_default();
+                let mut added = self.addon_add_bib_entry(bibtex, Some(label), cx);
+                // The key shown went to another source since the list opened.
+                if matches!(&added, Ok(Reply::BibAdded { added: false, reason, .. }) if reason == "key") && offered.title.is_empty() && offered.doi.is_empty() {
+                    added = self.addon_add_bib_entry(bibtex, None, cx);
+                }
+                match added {
+                    Ok(Reply::BibAdded { key, .. }) => key,
+                    Ok(_) => label.to_string(),
+                    Err(error) => {
+                        self.set_status(error, cx);
+                        return None;
+                    }
+                }
+            }
+            None => label.to_string(),
+        };
+        for entry in &self.addon_panels {
+            entry.panel.read(cx).notify_citation_picked(&offered_key, &key);
+        }
+        // The same work under another name in the menu, already cited here.
+        if key != offered_key && self.cite_slot(cx).is_some_and(|slot| slot.cited.contains(&key)) {
+            self.set_status(format!("{key} is cited here already."), cx);
+            return None;
+        }
+        self.insert_citation(&key, more, cx);
+        Some(key)
+    }
+
     fn insert_citation(&mut self, key: &str, more: bool, cx: &mut Context<Self>) -> String {
         if let Some(slot) = self.cite_slot(cx) {
             let mut text = editor_core::snippet::literal(key);
@@ -4821,7 +5083,7 @@ impl Workspace {
             return;
         }
         let Some(panel) = self.addon_panels.iter().map(|entry| entry.panel.clone()).find(|panel| panel.read(cx).looks_up_dois()) else {
-            return self.set_status("Turn on an add-on that looks up DOIs, such as Zotero, in the Add-ons panel.", cx);
+            return self.set_status("Turn on an add-on that looks up DOIs in the Add-ons panel.", cx);
         };
         if self.root.is_none() {
             return self.set_status("Open a project to look up a DOI.", cx);
@@ -4871,7 +5133,7 @@ impl Workspace {
             .justify_center()
             .items_start()
             .pt(px(TOP_BAR_HEIGHT + 40.))
-            .bg(black().opacity(0.4))
+            .bg(theme::backdrop())
             .occlude()
             .track_focus(&self.addon_dialog_focus)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_addon_dialog(window, cx)))
@@ -4886,9 +5148,10 @@ impl Workspace {
                     .max_h(gpui::relative(0.8))
                     .h_auto()
                     .p(px(12.))
-                    .rounded(px(8.))
+                    .rounded(px(theme::RADIUS_MD))
                     .overflow_hidden()
-                    .bg(theme::color(theme::palette().bg))
+                    .bg(theme::color(theme::palette().panel))
+                    .shadow_lg()
                     .border_1()
                     .border_color(theme::color(theme::palette().divider))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -4911,12 +5174,8 @@ impl Workspace {
         labels
     }
 
-    fn offered_citations(&self, cx: &App) -> Vec<(String, String)> {
-        self.addon_panels
-            .iter()
-            .flat_map(|entry| entry.panel.read(cx).citations())
-            .map(|entry| (entry.key.clone(), entry.detail.clone()))
-            .collect()
+    fn offered_citations(&self, cx: &App) -> Vec<addon_api::CitationEntry> {
+        self.addon_panels.iter().flat_map(|entry| entry.panel.read(cx).citations().iter().cloned()).collect()
     }
 
     /// The text before and after a single cursor, on its line.
@@ -4954,12 +5213,12 @@ impl Workspace {
         let Some(item) = self.picker.as_ref().and_then(|picker| picker.items.get(picker.selected).cloned()) else {
             return;
         };
-        for entry in &self.addon_panels {
-            entry.panel.read(cx).notify_citation_picked(&item.label);
-        }
-        self.insert_citation(&item.label, true, cx);
+        let rows = self.picker.as_ref().and_then(|picker| picker.citations.clone());
+        let Some(key) = self.cite_picked(&item.label, rows.as_deref(), true, cx) else {
+            return;
+        };
         if let Some(picker) = &mut self.picker {
-            picker.cited.push(item.label);
+            picker.cited.push(key);
             picker.query.clear();
         }
         self.refresh_picker(cx);
@@ -5216,6 +5475,10 @@ impl Workspace {
         match menu {
             Menu::File => vec![
                 entry("New file…", self.shortcut("new_file"), |this, window, cx| this.open_tree_input(false, window, cx)),
+            ]
+            .into_iter()
+            .chain(self.addon_new_file_entries(None, cx))
+            .chain(vec![
                 entry("New folder…", "", |this, window, cx| this.open_tree_input(true, window, cx)),
                 entry("Add files…", "", |this, window, cx| this.prompt_add_files(window, cx)),
                 entry("Make a copy", "", |this, window, cx| this.make_copy(window, cx)),
@@ -5241,7 +5504,8 @@ impl Workspace {
                 entry("Save project as template…", "", |this, window, cx| this.save_project_as_template(window, cx)),
                 entry("Save", self.shortcut("save"), |this, window, cx| this.save_active(window, cx)),
                 entry("Recompile", self.shortcut("recompile"), |this, _, cx| this.recompile_by_hand(cx)),
-            ],
+            ])
+            .collect(),
             Menu::Edit => vec![
                 entry("Undo", self.shortcut("undo"), |this, _, cx| this.with_active(cx, |view, cx| view.undo_edit(cx))),
                 entry("Redo", self.shortcut("redo"), |this, _, cx| this.with_active(cx, |view, cx| view.redo_edit(cx))),
@@ -5295,7 +5559,7 @@ impl Workspace {
                     this.with_active(cx, |view, cx| view.format(FormatKind::Italic, cx))
                 }),
             ],
-            Menu::Tree => self.tree_menu_entries(),
+            Menu::Tree => self.tree_menu_entries(cx),
             Menu::EditorContext => self.editor_menu_entries(cx),
             Menu::Symbols | Menu::Table | Menu::Code => Vec::new(),
             Menu::Help => {
@@ -6747,6 +7011,7 @@ impl Workspace {
             .when(self.show_tab_bar(), |element| element.child(self.render_tabs(cx)))
             .when(self.show_breadcrumbs(), |element| element.child(self.render_breadcrumbs(cx)))
             .children(toolbar)
+            .children((!pdf_tab).then(|| self.render_file_banner(cx)).flatten())
             .child(
                 div()
                     .relative()
@@ -6781,6 +7046,60 @@ impl Workspace {
             .on_click(cx.listener(move |this, _, _, cx| this.apply_fix(&fix, Some(&path), cx)))
             .child(div().flex_1().min_w_0().truncate().child(hint.message.clone()))
             .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(hint.fix.label()))
+    }
+
+    /// What an add-on says about the open file, such as the Zotero
+    /// collection a bibliography stays in step with.
+    fn render_file_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.file_banners.is_empty() {
+            return None;
+        }
+        let path = self.relative_to_project(self.active_view()?.read(cx).path.as_deref()?).replace('\\', "/");
+        let (panel, banner) = self.file_banners.get(&path)?;
+        let palette = theme::palette();
+        let icon: SharedString = panel.read(cx).add_on.icon().map_or_else(|| "icons/puzzle.svg".to_string(), |icon| icon.display().to_string()).into();
+        let mark = match banner.tone {
+            addon_api::Tone::Warning => Some(palette.warning),
+            addon_api::Tone::Danger => Some(palette.error),
+            _ => None,
+        };
+        let actions = banner.actions.iter().enumerate().map(|(index, action)| {
+            let (panel, path, id) = (panel.clone(), path.clone(), action.id.clone());
+            div()
+                .id(("file-banner-action", index))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(theme::RADIUS_SM))
+                .cursor_pointer()
+                .text_color(theme::color(palette.ui_muted))
+                .hover(|style| style.bg(theme::color(palette.bg)).text_color(theme::color(palette.ui_text)))
+                .when_some(addon_host::known_icon(&action.icon), |element, name| element.child(svg().path(format!("icons/{name}.svg")).size(px(12.)).flex_none().text_color(theme::color(palette.ui_muted))))
+                .child(action.label.clone())
+                .on_click(move |_, _, cx| panel.read(cx).send_event(addon_api::HostMessage::BannerAction { path: path.clone(), id: id.clone() }))
+        });
+        Some(
+            div()
+                .id("file-banner")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .h(px(28.))
+                .px(px(10.))
+                .text_size(px(12.))
+                .bg(theme::color(palette.panel))
+                .border_b_1()
+                .border_color(theme::color(palette.divider))
+                .child(svg().path(icon).size(px(14.)).flex_none().text_color(theme::color(palette.ui_muted)))
+                .when_some(mark, |element, color| element.child(div().flex_none().w(px(3.)).h(px(14.)).rounded(px(1.5)).bg(theme::color(color))))
+                .child(div().flex_1().min_w_0().truncate().text_color(theme::color(palette.ui_muted)).child(banner.text.clone()))
+                .children(actions)
+                .into_any_element(),
+        )
     }
 
     /// What the citation mark at the cursor means, below the editor.
@@ -6941,7 +7260,7 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(theme::color(theme::palette().ui_muted))
+                    .text_color(theme::color(self.status_color()))
                     .child(self.status.clone().or_else(|| self.toolchain.read(cx).summary().map(Into::into)).unwrap_or_default()),
             )
             .child(
@@ -8684,6 +9003,15 @@ impl Workspace {
             _ => "No results.",
         };
         let detail = self.citation_detail(picker);
+        // Each source shows what kind of work it is, and one an add-on
+        // offers that the project lacks shows the add-on's icon.
+        let citation_rows = picker.citations.as_ref().filter(|_| picker.kind == PickerKind::Citations);
+        let origin: Option<SharedString> = citation_rows.and_then(|_| {
+            self.addon_panels.iter().map(|entry| entry.panel.read(cx)).find(|panel| !panel.citations().is_empty()).map(|panel| {
+                panel.add_on.icon().map_or_else(|| "icons/puzzle.svg".to_string(), |icon| icon.display().to_string()).into()
+            })
+        });
+        let hit_snippets: Vec<&str> = picker.hits.iter().flat_map(|(_, hits)| hits.iter().map(|(_, snippet)| snippet.as_str())).collect();
         let width = PICKER_WIDTH + if detail.is_some() { CITATION_DETAIL_WIDTH } else { 0. };
         // How many entries the list leaves out, and how to cite more than one.
         let citation_hint = picker.citations.as_ref().filter(|_| picker.kind == PickerKind::Citations).map(|rows| {
@@ -8701,7 +9029,7 @@ impl Workspace {
             .flex()
             .justify_center()
             .pt(px(TOP_BAR_HEIGHT + 40.))
-            .bg(black().opacity(0.4))
+            .bg(theme::backdrop())
             .occlude()
             .track_focus(&self.picker_focus)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_picker(window, cx)))
@@ -8714,11 +9042,12 @@ impl Workspace {
                     .w(px(width))
                     .h(px(PICKER_HEIGHT))
                     .max_h(gpui::relative(0.8))
-                    .rounded(px(6.))
+                    .rounded(px(theme::RADIUS_MD))
                     .bg(theme::color(theme::palette().panel))
                     .border_1()
                     .border_color(theme::color(theme::palette().divider))
                     .shadow_lg()
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
@@ -8750,6 +9079,8 @@ impl Workspace {
                             .id("picker-results")
                             .flex_1()
                             .min_h_0()
+                            // Long rows truncate rather than push the details out of the picker.
+                            .min_w_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.picker_scroll)
                             .when(picker.items.is_empty(), |element| {
@@ -8768,33 +9099,56 @@ impl Workspace {
                                     .when(index != picker.selected, |style| style.hover(|style| style.bg(theme::color(theme::palette().divider))))
                                     .on_click(cx.listener(move |this, _, window, cx| this.accept_picker(index, window, cx)));
                                 let muted = theme::color(theme::palette().ui_muted);
+                                let kind_icon = citation_rows.map(|rows| rows.icon(&item.label));
+                                let offered = citation_rows.is_some_and(|rows| rows.is_offered(&item.label));
+                                let row = row.when_some(kind_icon, |row, name| row.gap(px(10.)).child(Self::icon(name, 16., theme::palette().ui_muted)));
                                 // A citation: who and when above the key, then title and venue.
                                 if let Some(summary) = item.summary.clone() {
+                                    let hit = item.detail.as_deref().is_some_and(|detail| hit_snippets.contains(&detail));
                                     return row
                                         .flex()
-                                        .flex_col()
-                                        .justify_center()
+                                        .items_center()
                                         .h(px(44.))
                                         .child(
                                             div()
                                                 .flex()
-                                                .items_center()
-                                                .gap(px(12.))
-                                                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(summary))
+                                                .flex_col()
+                                                .justify_center()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .child(
                                                     div()
-                                                        .flex_none()
-                                                        .max_w(px(220.))
-                                                        .truncate()
-                                                        .font_family(theme::code_font())
-                                                        .text_size(px(theme::code_font_size()))
-                                                        .text_color(muted)
-                                                        .child(location),
-                                                ),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(12.))
+                                                        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(summary))
+                                                        .when_some(origin.clone().filter(|_| offered), |element, origin| {
+                                                            element.child(svg().path(origin).size(px(12.)).flex_none().text_color(muted))
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .flex_none()
+                                                                .max_w(px(220.))
+                                                                .truncate()
+                                                                .font_family(theme::code_font())
+                                                                .text_size(px(theme::code_font_size()))
+                                                                .text_color(muted)
+                                                                .child(location),
+                                                        ),
+                                                )
+                                                .when_some(item.detail.clone(), |element, detail| {
+                                                    element.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .min_w_0()
+                                                            .text_color(muted)
+                                                            .when(hit, |element| element.child(Self::icon("item-attachment", 12., theme::palette().ui_muted)))
+                                                            .child(div().flex_1().min_w_0().truncate().child(detail)),
+                                                    )
+                                                }),
                                         )
-                                        .when_some(item.detail.clone(), |element, detail| {
-                                            element.child(div().truncate().text_color(muted).child(detail))
-                                        })
                                         .into_any_element();
                                 }
                                 row.flex()
@@ -8802,6 +9156,9 @@ impl Workspace {
                                     .gap(px(12.))
                                     .h(px(26.))
                                     .child(div().flex_none().max_w(px(320.)).truncate().child(location))
+                                    .when_some(origin.clone().filter(|_| offered), |element, origin| {
+                                        element.child(svg().path(origin).size(px(12.)).flex_none().text_color(muted))
+                                    })
                                     .when_some(item.detail.clone(), |element, detail| {
                                         element.child(
                                             div()
@@ -8841,9 +9198,44 @@ impl Workspace {
         let Some(item) = picker.items.get(picker.selected) else {
             return Some(panel.into_any_element());
         };
+        let info = self.citation_info_element();
         let Some(entry) = rows.entry(&item.label) else {
-            // Offered by an add-on, or a Typst label: only what the row says.
-            return Some(panel.child(div().font_family(theme::code_font()).child(item.label.clone())).when_some(item.detail.clone(), |panel, detail| panel.child(div().text_color(muted).child(detail))).into_any_element());
+            // Offered by an add-on: what it says of the work, as the project's
+            // entries show, and the key it will get.
+            if let Some(work) = rows.offered_work(&item.label) {
+                // A long list of authors leaves the notes no room.
+                let names: Vec<&str> = work.authors.split(" and ").map(|name| name.trim_matches(['{', '}'])).filter(|name| !name.is_empty()).collect();
+                let authors = if names.len() > 4 { format!("{}; and {} more", names[..3].join("; "), names.len() - 3) } else { names.join("; ") };
+                return Some(
+                    panel
+                        .when(!authors.is_empty(), |panel| panel.child(div().text_color(muted).child(authors)))
+                        .when(!work.title.is_empty(), |panel| panel.child(div().font_weight(FontWeight::SEMIBOLD).child(work.title.clone())))
+                        .when_some(item.detail.clone().filter(|_| work.title.is_empty()), |panel, detail| panel.child(div().child(detail)))
+                        .when(!work.year.is_empty(), |panel| panel.child(div().child(work.year.clone())))
+                        .when(!work.doi.is_empty(), |panel| panel.child(div().text_size(px(11.)).text_color(muted).child(format!("doi: {}", work.doi))))
+                        .children(info.map(|info| div().id("citation-info").flex_1().min_h_0().overflow_y_scroll().child(info)))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .mt_auto()
+                                .font_family(theme::code_font())
+                                .text_size(px(theme::code_font_size() - 1.))
+                                .text_color(muted)
+                                .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
+                                .child(div().flex_none().child("new")),
+                        )
+                        .into_any_element(),
+                );
+            }
+            // A Typst label: only what the row says.
+            return Some(
+                panel
+                    .child(div().font_family(theme::code_font()).child(item.label.clone()))
+                    .when_some(item.detail.clone(), |panel, detail| panel.child(div().text_color(muted).child(detail)))
+                    .children(info)
+                    .into_any_element(),
+            );
         };
         let small = |text: String| div().text_size(px(11.)).text_color(muted).child(text);
         let mut venue = entry.venue.clone();
@@ -8865,6 +9257,7 @@ impl Workspace {
                 .when(!venue.is_empty(), |panel| panel.child(div().child(venue)))
                 .when(!entry.doi.is_empty(), |panel| panel.child(small(format!("doi: {}", entry.doi))))
                 .when(entry.doi.is_empty() && !entry.url.is_empty(), |panel| panel.child(small(entry.url.clone())))
+                .children(info.map(|info| div().id("citation-info").flex_1().min_h_0().overflow_y_scroll().child(info)))
                 .when(!entry.abstract_text.is_empty(), |panel| panel.child(div().flex_1().min_h_0().overflow_hidden().text_size(px(12.)).text_color(muted).child(entry.abstract_text.clone())))
                 .child(
                     div()
@@ -8895,9 +9288,88 @@ impl Workspace {
                 .size_full()
                 .when(has_errors && !self.error_card_dismissed, |element| element.child(self.render_error_card(cx)))
                 .when(has_errors && self.error_card_dismissed, |element| element.child(self.render_error_banner(cx)))
-                .child(div().flex_1().min_h_0().child(self.pdf.clone()))
+                .when_some(self.render_reference_tabs(cx), |element, tabs| element.child(tabs))
+                .child(div().flex_1().min_h_0().child(match (&self.reference_pdf, self.showing_reference) {
+                    (Some((_, reference)), true) => reference.clone().into_any_element(),
+                    _ => self.pdf.clone().into_any_element(),
+                }))
                 .into_any_element()
         }
+    }
+
+    /// Notes, highlights and links an add-on gave for the chosen source.
+    fn citation_info_element(&self) -> Option<AnyElement> {
+        let (key, ..) = self.chosen_citation()?;
+        let (panel, sections, actions) = self.citation_info.get(&key)?;
+        if sections.is_empty() && actions.is_empty() {
+            return None;
+        }
+        let panel = panel.clone();
+        let column = crate::citation_card::source_info(sections, actions, false, "citation-action", move |id, _, cx| {
+            panel.read(cx).send_event(HostMessage::CitationAction { key: key.clone(), id: id.to_string() });
+        });
+        Some(column.into_any_element())
+    }
+
+    /// "Output | paper.pdf ×" above the PDF while a reference PDF is open.
+    fn render_reference_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (path, _) = self.reference_pdf.as_ref()?;
+        let palette = theme::palette();
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let tab = |id: &'static str, icon: &'static str, label: String, active: bool| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(theme::RADIUS_SM))
+                .max_w(px(320.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .when(active, |tab| tab.bg(theme::color(palette.accent_soft)))
+                .when(!active, |tab| tab.text_color(theme::color(palette.ui_muted)).hover(|tab| tab.bg(theme::color(palette.divider))))
+                .child(Self::icon(icon, 12., if active { palette.ui_text } else { palette.ui_muted }))
+                .child(div().min_w_0().truncate().child(label))
+        };
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.))
+                .py(px(4.))
+                .border_b_1()
+                .border_color(theme::color(palette.divider))
+                .child(tab("pdf-output-tab", "file-tex", "Output".to_string(), !self.showing_reference).on_click(cx.listener(|this, _, _, cx| {
+                    this.showing_reference = false;
+                    cx.notify();
+                })))
+                .child(tab("pdf-reference-tab", "item-article", name, self.showing_reference).on_click(cx.listener(|this, _, _, cx| {
+                    this.showing_reference = true;
+                    cx.notify();
+                })))
+                .child(
+                    div()
+                        .id("pdf-reference-close")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::color(palette.divider)))
+                        .child(Self::icon("close", 12., palette.ui_muted))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reference_pdf = None;
+                            this.showing_reference = false;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The column beside the editor, or the whole width in `PdfOnly`.

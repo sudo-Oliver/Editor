@@ -50,7 +50,9 @@ struct OpenDropdown {
 pub enum AddonPanelEvent {
     Request { id: u64, request: Request },
     /// A note for the status line.
-    Notify(String),
+    Notify(String, addon_api::Tone),
+    /// A line above a file, or `None` to take it away.
+    FileBanner { path: String, banner: Option<addon_api::FileBanner> },
     /// The user asked to put this text at the cursor of the document.
     InsertText(String),
     /// The program ended or was stopped, so what waits on it ends too.
@@ -59,6 +61,10 @@ pub enum AddonPanelEvent {
     DialogChanged,
     /// The program ended before it answered the shortcut.
     LookupFailed(String),
+    /// What the add-on found for a citation query.
+    CitationHits { query: String, hits: Vec<addon_api::CitationHit> },
+    /// Notes, highlights and links for a source.
+    CitationInfo { key: String, sections: Vec<addon_api::InfoSection>, actions: Vec<addon_api::InfoAction> },
 }
 
 pub struct AddonPanel {
@@ -78,6 +84,7 @@ pub struct AddonPanel {
     inputs: HashMap<String, Entity<EditorView>>,
     scrolls: HashMap<String, ScrollHandle>,
     citations: Vec<CitationEntry>,
+    citations_generation: u64,
     open_dropdown: Option<OpenDropdown>,
     viewport: Size<Pixels>,
     /// Where each node with an id lies in the view, as child indexes.
@@ -112,6 +119,7 @@ impl AddonPanel {
             inputs: HashMap::new(),
             scrolls: HashMap::new(),
             citations: Vec::new(),
+            citations_generation: 0,
             open_dropdown: None,
             viewport: size(px(0.), px(0.)),
             index: HashMap::new(),
@@ -136,6 +144,11 @@ impl AddonPanel {
 
     pub fn citations(&self) -> &[CitationEntry] {
         &self.citations
+    }
+
+    /// Counts up whenever the add-on offers other citations.
+    pub fn citations_generation(&self) -> u64 {
+        self.citations_generation
     }
 
     /// Tells the add-on about a saved file, if it runs with the project or asked.
@@ -193,9 +206,9 @@ impl AddonPanel {
         true
     }
 
-    pub fn notify_citation_picked(&self, key: &str) {
+    pub fn notify_citation_picked(&self, key: &str, cited: &str) {
         if self.citations.iter().any(|entry| entry.key == key) {
-            self.send(HostMessage::CitationPicked { key: key.to_string() });
+            self.send(HostMessage::CitationPicked { key: key.to_string(), cited: (cited != key).then(|| cited.to_string()) });
         }
     }
 
@@ -373,7 +386,13 @@ impl AddonPanel {
                     self.view_changed(cx);
                 }
             }
-            ProcessEvent::Message(AddonMessage::Notify { text, .. }) => cx.emit(AddonPanelEvent::Notify(text)),
+            ProcessEvent::Message(AddonMessage::Notify { text, tone }) => cx.emit(AddonPanelEvent::Notify(text, tone)),
+            ProcessEvent::Message(AddonMessage::SetFileBanner { path, banner }) => {
+                let permissions = &self.add_on.manifest.permissions;
+                if permissions.contains(&Permission::Citations) || permissions.contains(&Permission::EditDocuments) {
+                    cx.emit(AddonPanelEvent::FileBanner { path, banner });
+                }
+            }
             ProcessEvent::Message(AddonMessage::SetStatus { mut items }) => {
                 if self.speaks_two() {
                     // A line, not a page: a few short items.
@@ -408,10 +427,22 @@ impl AddonPanel {
             ProcessEvent::Message(AddonMessage::SetCitations { entries }) => {
                 if self.add_on.manifest.permissions.contains(&Permission::Citations) {
                     self.citations = entries;
+                    self.citations_generation += 1;
+                }
+            }
+            ProcessEvent::Message(AddonMessage::CitationInfo { key, sections, actions }) => {
+                if self.add_on.manifest.permissions.contains(&Permission::Citations) {
+                    cx.emit(AddonPanelEvent::CitationInfo { key, sections, actions });
+                }
+            }
+            ProcessEvent::Message(AddonMessage::CitationHits { query, hits }) => {
+                if self.add_on.manifest.permissions.contains(&Permission::Citations) {
+                    cx.emit(AddonPanelEvent::CitationHits { query, hits });
                 }
             }
             ProcessEvent::Message(AddonMessage::SetDialog { view }) => {
-                if self.looks_up_dois() {
+                // Dialogs for looking up a DOI, and for citation add-ons' own steps.
+                if self.looks_up_dois() || self.add_on.manifest.permissions.contains(&Permission::Citations) {
                     self.dialog_asked = false;
                     self.dialog = view;
                     self.view_changed(cx);
@@ -640,7 +671,7 @@ impl AddonPanel {
                                     element.child(div().text_color(theme::color(theme::palette().ui_muted)).child(option.description.clone()))
                                 }),
                         )
-                        .when(index == selected, |element| element.child(div().flex_none().text_color(theme::color(theme::palette().accent)).child("✓")))
+                        .when(index == selected, |element| element.child(gpui::svg().path("icons/check-circle.svg").size(px(12.)).flex_none().text_color(theme::color(theme::palette().accent))))
                 })),
         );
         div().child(deferred(backdrop).with_priority(1)).child(deferred(list).with_priority(2)).into_any_element()
@@ -852,7 +883,7 @@ impl AddonPanel {
             Node::Alert { text } => {
                 div().flex_none().p(px(8.)).rounded(px(4.)).bg(theme::color(theme::palette().error_panel)).font_weight(FontWeight::SEMIBOLD).child(text.clone()).into_any_element()
             }
-            Node::Divider => div().flex_none().h(px(1.)).bg(theme::color(theme::palette().panel)).into_any_element(),
+            Node::Divider => div().flex_none().h(px(1.)).bg(theme::color(theme::palette().divider)).into_any_element(),
             Node::Markdown { id, text } => match id.as_deref().and_then(|id| self.documents.get(id)) {
                 Some(document) => self.render_blocks(&document.blocks, cx),
                 // Without an id it cannot stream, so it is short and read here.
@@ -1182,7 +1213,10 @@ impl Render for AddonPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.viewport = window.viewport_size();
         // The add-on can take the dropdown away while its list shows.
-        if self.open_dropdown.as_ref().is_some_and(|open| !contains_dropdown(&self.view, &open.id) && !self.status.iter().any(|item| item.id == open.id && !item.options.is_empty())) {
+        // A dropdown of the dialog counts too.
+        if self.open_dropdown.as_ref().is_some_and(|open| {
+            !contains_dropdown(&self.view, &open.id) && !self.dialog.as_ref().is_some_and(|dialog| contains_dropdown(dialog, &open.id)) && !self.status.iter().any(|item| item.id == open.id && !item.options.is_empty())
+        }) {
             self.close_dropdown(window, cx);
         }
         // Taken out and put back, so that drawing never copies the whole view.

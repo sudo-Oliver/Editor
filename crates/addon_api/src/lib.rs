@@ -15,7 +15,7 @@ pub const OLDEST_API_VERSION: u32 = 1;
 /// Add-ons check these rather than the version, so that they work on an
 /// editor that lacks one by doing without it.
 pub const FEATURES: &[&str] = &[
-    "markdown", "tree_edits", "notify", "events", "pdf", "bib", "insert", "files", "review", "outline", "status", "commands", "drag", "documents", "selection", "synctex", "fixes", "build_control", "git", "packages", "references", "word_count", "pdf_search", "edit_groups", "more_events", "external_access",
+    "markdown", "tree_edits", "notify", "events", "pdf", "bib", "insert", "files", "review", "outline", "status", "commands", "drag", "documents", "selection", "synctex", "fixes", "build_control", "git", "packages", "references", "word_count", "pdf_search", "edit_groups", "more_events", "external_access", "bib_write", "cite_query", "bib_sync", "new_file_menu", "cite_info", "open_pdf", "cite_marks", "open_url", "file_banner",
 ];
 
 /// What an add-on may ask the editor for. Add-ons are not sandboxed, so this
@@ -84,6 +84,10 @@ pub struct Manifest {
     /// the add-on is turned on, and running one starts it if needed.
     #[serde(default)]
     pub commands: Vec<AddonCommand>,
+    /// Link schemes of its own program that `Request::OpenUrl` may open,
+    /// such as `zotero`. `https` is always allowed.
+    #[serde(default)]
+    pub url_schemes: Vec<String>,
 }
 
 /// `[[commands]]` in `addon.toml`.
@@ -106,6 +110,8 @@ pub struct AddonCommand {
 #[serde(rename_all = "snake_case")]
 pub enum CommandMenu {
     Editor,
+    /// Under "New file" in the file tree and the File menu. Feature `new_file_menu`.
+    NewFile,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -376,10 +382,43 @@ pub enum AddonMessage {
     Request { id: u64, request: Request },
     /// Replaces what this add-on offers in the citation picker.
     SetCitations { entries: Vec<CitationEntry> },
+    /// Answers `HostMessage::CitationQuery`: offered keys whose source holds
+    /// the query where the picker cannot see it, such as in the text of its
+    /// PDF, best first. The picker lists them after its own matches while
+    /// the query is still `query`. Feature `cite_query`.
+    CitationHits { query: String, hits: Vec<CitationHit> },
+    /// Answers `HostMessage::CitationFocus`: notes, highlights and links for
+    /// the source the user looks at, which the editor shows in the citation
+    /// picker's details and the hover card. Feature `cite_info`.
+    CitationInfo {
+        key: String,
+        #[serde(default)]
+        sections: Vec<InfoSection>,
+        #[serde(default)]
+        actions: Vec<InfoAction>,
+    },
+    /// A line above a file of the project while it is open, such as where a
+    /// managed bibliography comes from, with buttons that send
+    /// `HostMessage::BannerAction`. `None` removes it. Feature `file_banner`.
+    SetFileBanner {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        banner: Option<FileBanner>,
+    },
     /// Shows this view above the editor, or closes it. `Enter` acts like the first
     /// enabled primary button and `Esc` closes it, which `HostMessage::DialogClosed`
-    /// reports. Needs `Permission::LookupDoi`.
+    /// reports. Needs `Permission::LookupDoi` or `Permission::Citations`.
     SetDialog { view: Option<Node> },
+}
+
+/// For `AddonMessage::SetFileBanner`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct FileBanner {
+    pub text: String,
+    #[serde(default)]
+    pub tone: Tone,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<InfoAction>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -416,13 +455,124 @@ pub enum EventKind {
     Project,
     /// `HostMessage::DiagnosticsChanged`.
     Diagnostics,
+    /// `HostMessage::CitationQuery`. Feature `cite_query`.
+    CitationQuery,
+    /// `HostMessage::CitationFocus`. Feature `cite_info`.
+    CitationFocus,
+}
+
+/// A source for `Request::SyncManagedBib`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ManagedEntry {
+    /// Stable across syncs, such as `zotero:user:ABCD1234`.
+    pub id: String,
+    pub bibtex: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_key: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub doi: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub year: String,
+}
+
+/// What `Request::SyncManagedBib` did, by key.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct SyncReport {
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+    /// Edited by hand, so kept as they are.
+    pub kept_edits: Vec<String>,
+    /// Of `kept_edits`, those whose source changed since.
+    pub changed_since_edit: Vec<String>,
+    /// Gone from the source but cited, so kept.
+    pub kept_cited: Vec<String>,
+    pub removed: Vec<String>,
+    /// Sources the project has in another bibliography, under these keys.
+    pub elsewhere: Vec<String>,
+    /// How many entries the file holds now.
+    pub entries: usize,
+}
+
+/// A titled piece of text about a source, for `AddonMessage::CitationInfo`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct InfoSection {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// Passages marked in the source, such as highlights in its PDF, which
+    /// the editor draws with their color. Feature `cite_marks`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<InfoMark>,
+}
+
+/// A marked passage, for `InfoSection::marks`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct InfoMark {
+    pub text: String,
+    /// What the user wrote about it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    /// The page as the source labels it, such as `12` or `iv`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub page: String,
+    /// `#rrggbb`, the color the user marked it with.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
+}
+
+/// A link the editor shows with a source; a click sends `HostMessage::CitationAction`.
+/// In `AddonMessage::SetFileBanner`, a click sends `HostMessage::BannerAction`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct InfoAction {
+    pub id: String,
+    pub label: String,
+    /// One of the editor's icons, such as `book`, `link` or `refresh`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct CitationHit {
+    /// A key from `SetCitations`.
+    pub key: String,
+    /// Where the query was found, such as `PDF: … the effect of noise on …`.
+    #[serde(default)]
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct CitationEntry {
     pub key: String,
     /// Shown beside the key and searched with it.
     pub detail: String,
+    /// The entry itself, for a source the project does not have yet. When
+    /// the user picks it, the editor adds it to the project's bibliography as
+    /// `Request::AddBibEntry` does, and cites the key that got, or the key of
+    /// the same work already there. Feature `bib_write`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bibtex: Option<String>,
+    /// Use `key` as the key of the new entry, as a library that keeps its
+    /// own keys wants, rather than one from the project's schema.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_key: bool,
+    /// What the work is, so that the editor shows a source the project has
+    /// already only once, under the key it has there, and shows the key a new
+    /// one will get. The authors as BibTeX writes them (`Last, First and …`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub doi: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub year: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub authors: String,
+    /// What kind of work it is, in Zotero's words (`journalArticle`, `book`,
+    /// `bookSection`, `thesis`, `webpage`, …) or BibTeX's (`article`, …),
+    /// which the editor shows as an icon.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item_type: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -594,6 +744,45 @@ pub enum Request {
     PdfSearch { query: String },
     /// The text selected in the PDF view, as `Reply::Text`, empty for none.
     PdfSelection,
+    /// Adds one BibTeX entry to the project's own bibliography, the first
+    /// `.bib` it declares that no add-on manages. Nothing already in the file
+    /// changes. When the same work is there (key, DOI, or title and year),
+    /// nothing is written and the reply names its key. `key` keeps the key a
+    /// document already cites; without it, `citation_key` of `.editor.toml`
+    /// makes one. Fields follow the backend: BibTeX gets `journal` and `year`
+    /// for biblatex's `journaltitle` and `date`. Feature `bib_write`.
+    AddBibEntry {
+        bibtex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    /// Keeps a `.bib` file, relative to the project, in step with what a
+    /// reference manager holds, such as a Zotero collection. The user may edit
+    /// the file: an entry changed by hand is never overwritten again, one the
+    /// user deletes stays out, and entries the user adds stay. A new source
+    /// gets a key from the project's schema (or its own, with `keep_key`) that
+    /// never changes; one the project has elsewhere is not written twice; one
+    /// gone from the manager is removed unless the document cites it. Nothing
+    /// is written when nothing changed. Feature `bib_sync`.
+    SyncManagedBib { path: String, note: String, entries: Vec<ManagedEntry> },
+    /// Adds a `.bib` file, relative to the project, to the document's
+    /// bibliographies as the document declares them: one more
+    /// `\addbibresource`, a longer `\bibliography{…}` or `#bibliography(…)`.
+    /// No style, no package, nothing else. Fails with advice when the document
+    /// has no bibliography yet. Feature `bib_sync`.
+    DeclareBibliography { path: String },
+    /// Shows a PDF from outside the project, such as a paper from a reference
+    /// manager, beside the document for reading. The build's PDF stays.
+    /// `page` starts at 1. Feature `open_pdf`.
+    OpenPdf {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<usize>,
+    },
+    /// Opens a link in the program the system has for it, such as
+    /// `zotero://select/library/items/ABCD1234`. Only `https:` and the
+    /// add-on's own schemes from the manifest (`url_schemes`). Feature `open_url`.
+    OpenUrl { url: String },
 }
 
 /// What `Request::GitDiff` compares the text of a document with.
@@ -657,7 +846,8 @@ impl Request {
             | Self::ApplyFix { .. } => Permission::EditDocuments,
             Self::Compile { .. } | Self::CancelBuild | Self::SaveFile { .. } => Permission::Compile,
             Self::GetSecret { .. } | Self::SetSecret { .. } => Permission::Secrets,
-            Self::InsertCitation { .. } => Permission::Citations,
+            Self::InsertCitation { .. } | Self::AddBibEntry { .. } | Self::OpenPdf { .. } | Self::OpenUrl { .. } => Permission::Citations,
+            Self::SyncManagedBib { .. } | Self::DeclareBibliography { .. } => Permission::EditDocuments,
         }
     }
 }
@@ -997,6 +1187,18 @@ pub enum Reply {
     WordCount { count: WordCountInfo },
     PdfOutline { entries: Vec<PdfOutlineEntry> },
     PdfHits { hits: Vec<PdfHit> },
+    /// For `SyncManagedBib`.
+    Synced { report: SyncReport },
+    /// For `AddBibEntry`: `added` is false when the same work was there
+    /// already, and `reason` says how it was found.
+    BibAdded {
+        key: String,
+        /// Relative to the project.
+        file: String,
+        added: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reason: String,
+    },
 }
 
 /// Lines to the add-on.
@@ -1022,7 +1224,32 @@ pub enum HostMessage {
     /// A document was saved. Only for add-ons with `Activation::Project`.
     Saved { path: String },
     /// The user chose an entry that this add-on offered.
-    CitationPicked { key: String },
+    /// The user looks at this source, in the citation picker or the hover
+    /// card of a key. `key` is the key of the row or the document, `doi` and
+    /// `title` what the project knows of it. Only for add-ons that subscribe
+    /// to `citation_focus`. Answer with `AddonMessage::CitationInfo`.
+    CitationFocus {
+        key: String,
+        #[serde(default)]
+        doi: String,
+        #[serde(default)]
+        title: String,
+    },
+    /// The user clicked one of the links from `AddonMessage::CitationInfo`.
+    CitationAction { key: String, id: String },
+    /// The user clicked a button of `AddonMessage::SetFileBanner`.
+    BannerAction { path: String, id: String },
+    /// The user typed this into the citation picker and paused. Only for
+    /// add-ons that subscribe to `citation_query`, and only for queries of
+    /// three letters or more. Answer with `AddonMessage::CitationHits`.
+    CitationQuery { query: String },
+    CitationPicked {
+        key: String,
+        /// The key the editor cited, when it differs from `key` because the
+        /// entry got a key of its own or the same work was there already.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cited: Option<String>,
+    },
     /// The user asked to look up a DOI. `suggestion` is the selection or clipboard
     /// if it looks like a DOI or arXiv id, else empty.
     LookupDoi { suggestion: String },
@@ -1204,5 +1431,27 @@ mod tests {
         assert_eq!(serde_json::to_string(&event).unwrap(), r#"{"message":"document_changed","path":"a.tex"}"#);
         assert_eq!(serde_json::to_string(&EventKind::BuildStart).unwrap(), r#""build_start""#);
         assert_eq!(serde_json::to_string(&Permission::ExternalAccess).unwrap(), r#""external_access""#);
+    }
+
+    #[test]
+    fn bib_write_reads_as_written() {
+        let cases: &[(&str, Request)] = &[
+            (r#"{"request":"add_bib_entry","bibtex":"@book{x,}"}"#, Request::AddBibEntry { bibtex: "@book{x,}".into(), key: None }),
+            (r#"{"request":"add_bib_entry","bibtex":"@book{x,}","key":"fehlt2024"}"#, Request::AddBibEntry { bibtex: "@book{x,}".into(), key: Some("fehlt2024".into()) }),
+            (
+                r#"{"request":"sync_managed_bib","path":"references.bib","note":"Kept by Zotero","entries":[{"id":"z:A","bibtex":"@book{x,}"}]}"#,
+                Request::SyncManagedBib { path: "references.bib".into(), note: "Kept by Zotero".into(), entries: vec![ManagedEntry { id: "z:A".into(), bibtex: "@book{x,}".into(), ..ManagedEntry::default() }] },
+            ),
+            (r#"{"request":"declare_bibliography","path":"references.bib"}"#, Request::DeclareBibliography { path: "references.bib".into() }),
+            (r#"{"request":"open_pdf","path":"/p/a.pdf","page":3}"#, Request::OpenPdf { path: "/p/a.pdf".into(), page: Some(3) }),
+        ];
+        for (json, request) in cases {
+            assert_eq!(&serde_json::from_str::<Request>(json).unwrap(), request, "{json}");
+            assert_eq!(serde_json::to_string(request).unwrap(), *json);
+        }
+        assert_eq!(cases[0].1.permission(), Permission::Citations);
+        assert_eq!(cases[2].1.permission(), Permission::EditDocuments);
+        let reply = Reply::BibAdded { key: "kim2020".into(), file: "refs.bib".into(), added: false, reason: "DOI".into() };
+        assert_eq!(serde_json::to_string(&reply).unwrap(), r#"{"reply":"bib_added","key":"kim2020","file":"refs.bib","added":false,"reason":"DOI"}"#);
     }
 }

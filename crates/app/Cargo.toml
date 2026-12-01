@@ -47,6 +47,9 @@ collab = ["dep:collab"]
 # Add-ons: the panel, the catalog and the add-ons the user installed. Off
 # until add-ons are ready for users.
 addons = []
+# Remote control for development and agents (`tools/editor-mcp`). Never in a
+# release: it lets local programs type into the editor.
+automation = ["gpui_platform/test-support"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "sync", "time"] }

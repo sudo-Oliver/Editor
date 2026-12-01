@@ -1,0 +1,12 @@
+[package]
+name = "editor-mcp"
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-PolyForm-Strict-1.0.0"
+publish = false
+
+# Not part of the editor's workspace: a development tool, built on its own.
+[workspace]
+
+[dependencies]
+serde_json = "1"

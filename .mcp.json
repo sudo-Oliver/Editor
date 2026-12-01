@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "editor": {
+      "command": "cargo",
+      "args": ["run", "-q", "--release", "--manifest-path", "tools/editor-mcp/Cargo.toml"]
+    }
+  }
+}

@@ -1,0 +1,245 @@
+//! Remote control for development, behind the cargo feature `automation`,
+//! which no release has: an agent such as `tools/editor-mcp` types, presses
+//! keys, runs actions, clicks, reads the state and takes screenshots, as a
+//! person at the window would.
+//!
+//! The editor listens on 127.0.0.1 at a port it picks and writes the port and
+//! a token to `automation.json` in its data folder, readable by this user
+//! only. A connection sends the token as its first line, then one JSON
+//! command per line, and gets one JSON answer per line.
+
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    time::{Duration, SystemTime},
+};
+
+use gpui::{
+    App, AsyncApp, Context, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Window, WindowHandle, point, px,
+};
+use serde_json::{Value, json};
+
+use super::Workspace;
+
+type Command = (Value, mpsc::Sender<Value>);
+
+/// Starts listening, unless the port cannot be had.
+pub(crate) fn start(window: WindowHandle<Workspace>, cx: &mut App) {
+    let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
+        return;
+    };
+    let Ok(port) = listener.local_addr().map(|address| address.port()) else {
+        return;
+    };
+    let token = token();
+    let Some(file) = crate::storage::data_dir().map(|dir| dir.join("automation.json")) else {
+        return;
+    };
+    if write_private(&file, &json!({ "port": port, "token": token, "pid": std::process::id() }).to_string()).is_err() {
+        return;
+    }
+    let (commands, mut incoming) = tokio::sync::mpsc::unbounded_channel::<Command>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().map_while(Result::ok) {
+            let (commands, token) = (commands.clone(), token.clone());
+            std::thread::spawn(move || serve(stream, &token, &commands));
+        }
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while let Some((command, reply)) = incoming.recv().await {
+            let wait = command.get("wait_ms").and_then(Value::as_u64).unwrap_or(0).min(10_000);
+            if wait > 0 {
+                cx.background_executor().timer(Duration::from_millis(wait)).await;
+            }
+            // Input goes to the window as a person's would, outside any update
+            // of the workspace, which its handlers update themselves.
+            // A window behind others may not draw by itself, and focus and
+            // hit areas only change with a frame: draw one before and after.
+            let any = gpui::AnyWindowHandle::from(window);
+            any.update(cx, |_, window, cx| window.draw(cx).clear(cx)).ok();
+            let answer = match command.get("cmd").and_then(Value::as_str) {
+                Some("state" | "open") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
+                _ => any.update(cx, |_, window, cx| input(&command, window, cx)),
+            }
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            any.update(cx, |_, window, cx| window.draw(cx).clear(cx)).ok();
+            reply.send(match answer {
+                Ok(value) => json!({ "ok": value }),
+                Err(error) => json!({ "error": error }),
+            })
+            .ok();
+        }
+    })
+    .detach();
+}
+
+fn serve(stream: TcpStream, token: &str, commands: &tokio::sync::mpsc::UnboundedSender<Command>) {
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut lines = BufReader::new(stream).lines();
+    if lines.next().and_then(Result::ok).as_deref().map(str::trim) != Some(token) {
+        writeln!(writer, "{}", json!({ "error": "wrong token" })).ok();
+        return;
+    }
+    for line in lines.map_while(Result::ok) {
+        let answer = match serde_json::from_str::<Value>(&line) {
+            Ok(command) => {
+                let (reply, answer) = mpsc::channel();
+                if commands.send((command, reply)).is_err() {
+                    return;
+                }
+                answer.recv().unwrap_or_else(|_| json!({ "error": "the editor closed" }))
+            }
+            Err(error) => json!({ "error": format!("not JSON: {error}") }),
+        };
+        if writeln!(writer, "{answer}").is_err() {
+            return;
+        }
+    }
+}
+
+/// Hard to guess for other users of the computer, who cannot read the file.
+fn token() -> String {
+    use sha2::{Digest, Sha256};
+    let local = 0u8;
+    let seed = format!("{:?}{}{:p}", SystemTime::now(), std::process::id(), &local);
+    Sha256::digest(seed.as_bytes()).iter().take(16).map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
+}
+
+fn field<'a>(command: &'a Value, name: &str) -> Result<&'a str, String> {
+    command.get(name).and_then(Value::as_str).ok_or_else(|| format!("`{name}` is missing"))
+}
+
+fn text_keystroke(ch: char) -> Keystroke {
+    let key = match ch {
+        '\n' => return Keystroke::parse("enter").expect("enter parses"),
+        '\t' => return Keystroke::parse("tab").expect("tab parses"),
+        ' ' => "space".to_string(),
+        ch => ch.to_lowercase().to_string(),
+    };
+    Keystroke { modifiers: Modifiers { shift: ch.is_uppercase(), ..Modifiers::default() }, key, key_char: Some(ch.to_string()) }
+}
+
+fn input(command: &Value, window: &mut Window, cx: &mut App) -> Result<Value, String> {
+
+    let number = |name: &str| command.get(name).and_then(Value::as_f64).ok_or_else(|| format!("`{name}` is missing"));
+    match command.get("cmd").and_then(Value::as_str).unwrap_or("") {
+        "type" => {
+            for ch in field(command, "text")?.chars() {
+                window.dispatch_keystroke(text_keystroke(ch), cx);
+            }
+            Ok(Value::Null)
+        }
+        "keys" => {
+            for keys in field(command, "keys")?.split_whitespace() {
+                let keystroke = Keystroke::parse_with_os(keys, cx.platform_info().os).map_err(|error| format!("{keys}: {error}"))?;
+                window.dispatch_keystroke(keystroke, cx);
+            }
+            Ok(Value::Null)
+        }
+        "action" => {
+            let action = cx.build_action(field(command, "name")?, command.get("data").cloned()).map_err(|error| error.to_string())?;
+            window.dispatch_action(action, cx);
+            Ok(Value::Null)
+        }
+        "actions" => Ok(json!(cx.all_action_names())),
+        "click" => {
+            let position = point(px(number("x")? as f32), px(number("y")? as f32));
+            let button = match command.get("button").and_then(Value::as_str) {
+                Some("right") => MouseButton::Right,
+                _ => MouseButton::Left,
+            };
+            let click_count = command.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+            let modifiers = Modifiers { platform: command.get("cmd_key").and_then(Value::as_bool).unwrap_or(false), ..Modifiers::default() };
+            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false }), cx);
+            window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
+            Ok(Value::Null)
+        }
+        "move" => {
+            let position = point(px(number("x")? as f32), px(number("y")? as f32));
+            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() }), cx);
+            Ok(Value::Null)
+        }
+        "screenshot" => {
+            let path = field(command, "path")?;
+            let image = window.render_to_image().map_err(|error| error.to_string())?;
+            image.save(path).map_err(|error| error.to_string())?;
+            Ok(json!({ "path": path, "width": image.width(), "height": image.height(), "scale": window.scale_factor() }))
+        }
+        other => Err(format!("unknown command `{other}`; known: state, type, keys, action, actions, click, move, screenshot, open")),
+    }
+}
+
+impl Workspace {
+    fn automate(&mut self, command: &Value, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
+        match command.get("cmd").and_then(Value::as_str).unwrap_or("") {
+            "state" => Ok(self.automation_state(window, cx)),
+            "open" => {
+                self.open_path(field(command, "path")?.into(), window, cx);
+                Ok(Value::Null)
+            }
+            other => Err(format!("unknown command `{other}`")),
+        }
+    }
+
+    fn automation_state(&self, window: &Window, cx: &App) -> Value {
+        let active = self.active_view().map(|view| {
+            let view = view.read(cx);
+            let (line, column) = view.cursor_position();
+            let text = view.state.buffer().to_string();
+            json!({
+                "path": view.path.as_deref().map(|path| path.display().to_string()),
+                "line": line,
+                "column": column,
+                "dirty": view.state.is_dirty(),
+                "read_only": view.state.is_read_only(),
+                "text": text.chars().take(200_000).collect::<String>(),
+            })
+        });
+        let picker = self.picker.as_ref().map(|picker| {
+            json!({
+                "kind": format!("{:?}", picker.kind),
+                "query": picker.query,
+                "selected": picker.selected,
+                "items": picker.items.iter().take(40).map(|item| json!({ "label": item.label, "summary": item.summary, "detail": item.detail })).collect::<Vec<_>>(),
+            })
+        });
+        let size = window.viewport_size();
+        json!({
+            "root": self.root.as_deref().map(|root| root.display().to_string()),
+            "active": active,
+            "documents": self.documents.iter().filter_map(|document| document.view.read(cx).path.as_deref().map(|path| path.display().to_string())).collect::<Vec<_>>(),
+            "picker": picker,
+            "status": self.status.as_ref().map(ToString::to_string),
+            // A dialog takes the keys, so an agent needs to know of it.
+            "dialog": self.dialog.map(|dialog| match dialog {
+                super::Dialog::Settings(_) => "settings",
+                super::Dialog::Shortcuts => "shortcuts",
+                super::Dialog::WordCount => "word count",
+                #[cfg(feature = "collab")]
+                super::Dialog::JoinSession => "join session",
+                super::Dialog::GitSignIn => "git sign-in",
+                super::Dialog::CommitDiff => "commit",
+                super::Dialog::ReportProblem => "report a problem",
+            }),
+            "building": self.building,
+            "addon_panels": self.addon_panels.iter().map(|entry| entry.panel.read(cx).add_on.manifest.id.clone()).collect::<Vec<_>>(),
+            "window": { "width": f32::from(size.width), "height": f32::from(size.height), "scale": window.scale_factor() },
+        })
+    }
+}

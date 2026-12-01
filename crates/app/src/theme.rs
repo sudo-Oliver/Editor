@@ -652,6 +652,28 @@ pub fn color(value: u32) -> Hsla {
     color.into()
 }
 
+/// Behind a picker or dialog: dark glass, or in paper mode a pale veil of
+/// the page, as ink on paper has no shadows.
+pub fn backdrop() -> Hsla {
+    if look().paper { color(palette().bg).opacity(0.7) } else { gpui::black().opacity(0.4) }
+}
+
+/// A color a user marked a passage with, such as a Zotero highlight
+/// (`#ffd400`). Paper mode draws it as tinted ink, like a colored pencil,
+/// so that the page stays calm. Muted text for no or a broken color.
+pub fn mark_color(hex: &str) -> Hsla {
+    let palette = palette();
+    let Some(value) = hex.strip_prefix('#').filter(|digits| digits.len() == 6).and_then(|digits| u32::from_str_radix(digits, 16).ok()) else {
+        return color(palette.ui_muted);
+    };
+    if !look().paper {
+        return color(value);
+    }
+    let (mark, ink) = (rgb(value), rgb(palette.ui_text));
+    let mix = |a: f32, b: f32| a * 0.4 + b * 0.6;
+    Rgba { r: mix(mark.r, ink.r), g: mix(mark.g, ink.g), b: mix(mark.b, ink.b), a: 1.0 }.into()
+}
+
 /// Returns the color, the italic flag and the weight of a syntax kind. Paper
 /// mode carries structure by weight, as ink on a page has one color.
 pub fn highlight_style(kind: Option<HighlightKind>) -> (u32, bool, FontWeight) {

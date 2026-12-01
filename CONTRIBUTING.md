@@ -51,6 +51,10 @@ Add-ons are in development and not part of the releases. `cargo run -p app --fea
 
 Working notes, the rules of the project and the plans behind it are in [docs/notes](docs/notes/README.md).
 
+### Let an agent use the app
+
+[tools/editor-mcp](tools/editor-mcp/README.md) is an MCP server through which an agent such as Claude Code starts the editor, types, clicks, reads its state and takes screenshots, to test a change end to end or to reproduce and read a crash. Claude Code picks it up from `.mcp.json`. It needs a build with `--features automation`, which no release has; `editor_launch` with `build: true` makes one.
+
 ## Checks
 
 ```sh

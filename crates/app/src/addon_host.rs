@@ -73,6 +73,25 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Commands of add-ons that make files, for the "New file" menus. From
+    /// the file tree, `folder` is where the user clicked.
+    pub(super) fn addon_new_file_entries(&self, folder: Option<PathBuf>, cx: &gpui::App) -> Vec<MenuEntry> {
+        self.addon_panels
+            .iter()
+            .flat_map(|panel| {
+                let manifest = &panel.panel.read(cx).add_on.manifest;
+                manifest.commands.iter().filter(|command| command.menus.contains(&CommandMenu::NewFile)).map(|command| {
+                    let action = RunAddonCommand { addon: manifest.id.clone(), command: command.id.clone() };
+                    let folder = folder.clone();
+                    entry(&command.label, "", move |this, _, cx| {
+                        this.tree_target = folder.clone();
+                        this.run_addon_command(&action, cx);
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// The right-click menu of the editor.
     pub(super) fn open_editor_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = Some(Menu::EditorContext);
@@ -372,6 +391,185 @@ impl Workspace {
             files.sort_by_key(|file| (Some(&file.path) != main.as_ref(), file.path.clone()));
             Ok(Reply::Outline { main, files })
         });
+    }
+
+    /// One entry into the project's own bibliography, after the same work
+    /// was looked for in the index and in the file as it is now.
+    pub(super) fn addon_add_bib_entry(&mut self, bibtex: &str, key: Option<&str>, cx: &mut Context<Self>) -> Result<Reply, String> {
+        use citations::addition::{self, Known, Outcome};
+        let root = self.root.clone().ok_or("No project is open.")?;
+        if !self.citations_ready {
+            return Err("The bibliography is still being read. Try again in a moment.".to_string());
+        }
+        let index = self.citations.clone();
+        let managed = |path: &Path| std::fs::read(path).is_ok_and(|bytes| addition::is_managed(&String::from_utf8_lossy(&bytes[..bytes.len().min(64)])));
+        let target = addition::target(&index, &root, &managed)?.to_path_buf();
+        if index.bib_files.iter().any(|(path, windows_1252)| *windows_1252 && path.as_path() == target) {
+            return Err(format!("{} is not UTF-8. Save it as UTF-8 first, so that new entries cannot garble it.", target.display()));
+        }
+        let relative = self.relative_to_project(&target);
+        let text = match self.document_at(&target, cx) {
+            Some(index) => self.documents[index].view.read(cx).state.buffer().to_string(),
+            None => std::fs::read_to_string(&target).map_err(|error| format!("Cannot read {relative}: {error}"))?,
+        };
+        let mut known = Known::of_index(&index);
+        known.add_text(&text);
+        let schema = self.config.citation_key.clone().unwrap_or_else(|| citations::keygen::DEFAULT_SCHEMA.to_string());
+        match addition::add(&known, index.project.backend, bibtex, key, &schema)? {
+            Outcome::Existing { key, reason } => Ok(Reply::BibAdded { key, file: relative, added: false, reason: reason.to_string() }),
+            Outcome::Added { key, text: entry } => {
+                self.addon_write(&relative, &addition::append(&text, &entry), cx)?;
+                self.schedule_citations(cx);
+                Ok(Reply::BibAdded { key, file: relative, added: true, reason: String::new() })
+            }
+        }
+    }
+
+    /// A bibliography an add-on keeps in step with a reference manager,
+    /// which the user may edit too (`citations::managed`). What the file held
+    /// and what the user removed is kept beside the project's other state in
+    /// `.editor/managed/<file>.json`.
+    pub(super) fn addon_sync_managed_bib(&mut self, add_on: &str, relative: &str, note: &str, entries: Vec<addon_api::ManagedEntry>, cx: &mut Context<Self>) -> Result<Reply, String> {
+        use citations::{addition, managed};
+        let root = self.root.clone().ok_or("No project is open.")?;
+        let path = self.addon_file(relative)?;
+        if !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("bib")) {
+            return Err(format!("{relative} is not a .bib file."));
+        }
+        if !self.citations_ready {
+            return Err("The bibliography is still being read. Try again in a moment.".to_string());
+        }
+        let current = match self.document_at(&path, cx) {
+            Some(index) if self.documents[index].view.read(cx).state.is_dirty() => return Err(format!("{relative} has unsaved changes; it syncs once they are saved.")),
+            Some(index) => self.documents[index].view.read(cx).state.buffer().to_string(),
+            None => match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(format!("Cannot read {relative}: {error}")),
+            },
+        };
+        if !current.trim().is_empty() && !addition::is_managed(&current) {
+            return Err(format!("{relative} is a bibliography of your own. Choose another file name."));
+        }
+        let ledger_path = root.join(".editor/managed").join(format!("{}.json", relative.replace(['/', '\\'], "_")));
+        let ledger: managed::Ledger = std::fs::read_to_string(&ledger_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .map(|value| {
+                let set = |name: &str| value.get(name).and_then(|list| list.as_array()).into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect();
+                managed::Ledger { written: set("written"), excluded: set("excluded") }
+            })
+            .unwrap_or_default();
+        let index = self.citations.clone();
+        let real = |path: &Path| path.canonicalize().map(crate::platform::plain_path).unwrap_or_else(|_| path.to_path_buf());
+        let this_file = real(&path);
+        let others = addition::Known::of_index_except(&index, Some(&this_file));
+        let cited: HashSet<String> = index.sources().flat_map(|(_, scan)| citations::index::uses(scan).map(|key| key.name.clone())).collect();
+        let schema = self.config.citation_key.clone().unwrap_or_else(|| citations::keygen::DEFAULT_SCHEMA.to_string());
+        let sources: Vec<managed::SourceEntry> = entries
+            .into_iter()
+            .map(|entry| managed::SourceEntry { id: entry.id, bibtex: entry.bibtex, keep_key: entry.keep_key, doi: entry.doi, title: entry.title, year: entry.year })
+            .collect();
+        let header = format!("by {add_on}. {note}");
+        let (text, report, ledger) = managed::merge(&current, &header, &sources, &ledger, &schema, index.project.backend, &others, &|key| cited.contains(key));
+        if text != current {
+            self.addon_write(relative, &text, cx)?;
+            self.schedule_citations(cx);
+        }
+        let sorted = |ids: &HashSet<String>| -> Vec<String> {
+            let mut ids: Vec<String> = ids.iter().cloned().collect();
+            ids.sort();
+            ids
+        };
+        let ledger_text = serde_json::json!({ "written": sorted(&ledger.written), "excluded": sorted(&ledger.excluded) });
+        if let Some(parent) = ledger_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| format!("Cannot keep the sync state: {error}"))?;
+        }
+        crate::atomic::write(&ledger_path, ledger_text.to_string().as_bytes()).map_err(|error| format!("Cannot keep the sync state: {error}"))?;
+        let entries = citations::bib::parse(&text).entries.len();
+        Ok(Reply::Synced {
+            report: addon_api::SyncReport {
+                changed_since_edit: report.kept_edits.iter().filter(|(_, changed)| *changed).map(|(key, _)| key.clone()).collect(),
+                kept_edits: report.kept_edits.into_iter().map(|(key, _)| key).collect(),
+                added: report.added,
+                updated: report.updated,
+                kept_cited: report.kept_cited,
+                removed: report.removed,
+                elsewhere: report.elsewhere,
+                entries,
+            },
+        })
+    }
+
+    /// Shows a PDF from outside the project beside the document, for reading
+    /// only. The build's PDF stays one click away.
+    pub(super) fn open_reference_pdf(&mut self, path: &str, page: Option<usize>, cx: &mut Context<Self>) -> Result<Reply, String> {
+        let path = PathBuf::from(path);
+        if !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pdf")) || !path.is_file() {
+            return Err(format!("{} is no PDF file.", path.display()));
+        }
+        let view = match &self.reference_pdf {
+            Some((_, view)) => view.clone(),
+            // Its own PDFium worker, only once a reference is opened.
+            None => cx.new(crate::pdf_view::PdfView::new),
+        };
+        view.update(cx, |view, cx| view.load_file(path.clone(), cx));
+        if let Some(page) = page.filter(|page| *page > 1) {
+            let target = view.clone();
+            cx.spawn(async move |_, cx| {
+                // The pages are known once the worker read the file.
+                for _ in 0..20 {
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    if target.update(cx, |view, cx| {
+                        let ready = view.page_count() >= page;
+                        if ready {
+                            view.go_to_page(page - 1, cx);
+                        }
+                        ready
+                    }) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        self.reference_pdf = Some((path.clone(), view));
+        self.showing_reference = true;
+        if self.layout == super::PaneLayout::EditorOnly {
+            self.layout = super::PaneLayout::Split;
+        }
+        cx.notify();
+        Ok(Reply::Text { text: format!("Opened {}.", path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()) })
+    }
+
+    /// Declares a bibliography in the file that declares the others, else
+    /// the main file, as that file writes them (`citations::declare`).
+    pub(super) fn addon_declare_bibliography(&mut self, relative: &str, cx: &mut Context<Self>) -> Result<Reply, String> {
+        let path = self.addon_file(relative)?;
+        let index = self.citations.clone();
+        let file = index.project.bibliographies.first().map(|bibliography| bibliography.declared_in.clone()).or_else(|| index.project.main.clone()).ok_or("The project has no main document.")?;
+        let language = citations::project::Language::of(&file).ok_or("The main document is no LaTeX or Typst file.")?;
+        let folder = file.parent().unwrap_or(Path::new(""));
+        let real = |path: &Path| path.canonicalize().map(crate::platform::plain_path).unwrap_or_else(|_| path.to_path_buf());
+        let target = real(&path);
+        let name = target.strip_prefix(real(folder)).unwrap_or(&target).to_string_lossy().replace('\\', "/");
+        let (text, open) = match self.document_at(&file, cx) {
+            Some(index) => (self.documents[index].view.read(cx).state.buffer().to_string(), Some(self.documents[index].view.clone())),
+            None => (std::fs::read_to_string(&file).map_err(|error| format!("Cannot read {}: {error}", file.display()))?, None),
+        };
+        let Some(new) = citations::declare::declare(&text, language, &name)? else {
+            return Ok(Reply::Text { text: format!("{name} is declared already.") });
+        };
+        // Only the inserted part changes, so undo and the cursor keep their place.
+        let start = text.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+        let end_old = text.len() - text.bytes().rev().zip(new.bytes().rev()).take_while(|(a, b)| a == b).count().min(text.len() - start);
+        let end_new = new.len() - (text.len() - end_old);
+        match open {
+            Some(view) => view.update(cx, |view, cx| view.edit_from_outside(start..end_old, &new[start..end_new], cx)),
+            None => crate::atomic::write(&file, new.as_bytes()).map_err(|error| format!("Cannot write {}: {error}", file.display()))?,
+        }
+        self.schedule_citations(cx);
+        Ok(Reply::Text { text: format!("Declared {name} in {}.", self.relative_to_project(&file)) })
     }
 
     pub(super) fn answer_bib_entries(&self, panel: Entity<AddonPanel>, id: u64, cx: &mut Context<Self>) {
@@ -1080,6 +1278,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn add_ons_open_only_https_and_their_own_links() {
+        let manifest: addon_api::Manifest = toml::from_str(
+            "id = \"z\"\nname = \"Z\"\nversion = \"1\"\nauthor = \"A\"\napi = 2\nprogram = \"z\"\nurl_schemes = [\"zotero\", \"file\"]\n",
+        )
+        .unwrap();
+        assert!(super::may_open_url(&manifest, "zotero://select/library/items/ABCD1234"));
+        assert!(super::may_open_url(&manifest, "https://doi.org/10.1/x"));
+        assert!(!super::may_open_url(&manifest, "file:///etc/passwd"));
+        assert!(!super::may_open_url(&manifest, "http://example.org"));
+        assert!(!super::may_open_url(&manifest, "mailto:a@b.c"));
+        assert!(!super::may_open_url(&manifest, "zotero:"));
+    }
+
+    #[test]
     fn copies_get_a_free_name() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("figure.png");
@@ -1133,4 +1345,20 @@ mod tests {
         assert_eq!(pdf_page_width(Some(10)), 100);
         assert_eq!(pdf_page_width(Some(99_999)), PDF_PAGE_WIDTH_MAX);
     }
+}
+
+/// One of the editor's icons, by a name an add-on sent.
+pub(super) fn known_icon(name: &str) -> Option<&'static str> {
+    if name.is_empty() { None } else { crate::assets::known_icon(name) }
+}
+
+/// `https:` links, and links of the add-on's own program as its manifest names them.
+pub(super) fn may_open_url(manifest: &addon_api::Manifest, url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    !rest.is_empty()
+        && !url.chars().any(char::is_control)
+        && (scheme == "https" || manifest.url_schemes.iter().any(|allowed| allowed.eq_ignore_ascii_case(&scheme) && !matches!(scheme.as_str(), "file" | "javascript" | "data" | "http")))
 }

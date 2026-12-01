@@ -1,0 +1,345 @@
+//! An MCP server over stdio that lets an agent use the editor as a person
+//! would: start it, type, press keys, run actions, click, read its state and
+//! look at screenshots. It talks to an editor built with the cargo feature
+//! `automation` (see `crates/app/src/automation.rs`), which no release has.
+//!
+//! Register it with Claude Code, from the repo:
+//!   cargo build --release --manifest-path tools/editor-mcp/Cargo.toml
+//!   claude mcp add editor -- "$PWD/tools/editor-mcp/target/release/editor-mcp"
+
+use std::{
+    io::{self, BufRead, BufReader, Write},
+    net::TcpStream,
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+
+const PROTOCOL: &str = "2025-06-18";
+
+fn main() {
+    let stdin = io::stdin();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(id) = message.get("id").cloned() else {
+            // A notification, such as `notifications/initialized`.
+            continue;
+        };
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let result = match message.get("method").and_then(Value::as_str).unwrap_or("") {
+            "initialize" => Ok(json!({
+                "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "editor", "version": env!("CARGO_PKG_VERSION") },
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/call" => Ok(call(params.get("name").and_then(Value::as_str).unwrap_or(""), params.get("arguments").cloned().unwrap_or(json!({})))),
+            method => Err(json!({ "code": -32601, "message": format!("unknown method {method}") })),
+        };
+        let reply = match result {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+        };
+        let mut out = io::stdout().lock();
+        writeln!(out, "{reply}").ok();
+        out.flush().ok();
+    }
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    let mut properties = properties;
+    properties["wait_ms"] = json!({ "type": "integer", "description": "Wait this long before acting, for the editor to catch up (max 10000)." });
+    json!({ "name": name, "description": description, "inputSchema": { "type": "object", "properties": properties, "required": required } })
+}
+
+fn tools() -> Vec<Value> {
+    vec![
+        tool(
+            "editor_launch",
+            "Start the editor (a build with --features automation) on a project folder or file. Returns once it listens. Its output and any crash go to a log that editor_log reads. Quit an installed Editor first: a second editor hands the project to the first and ends.",
+            json!({
+                "project": { "type": "string", "description": "Folder or file to open." },
+                "build": { "type": "boolean", "description": "Build it first with `cargo build -p app --features addons,automation`." },
+                "binary": { "type": "string", "description": "The editor program. Default: target/debug/editor of the repo this tool lives in." },
+            }),
+            &[],
+        ),
+        tool(
+            "editor_state",
+            "The open project, the active document with its text and cursor, the picker with its rows, an open dialog (which takes the keys), the status line and the window size.",
+            json!({}),
+            &[],
+        ),
+        tool("editor_log", "The end of the editor's log since editor_launch. After a crash, the panic message and the frames in this repo's crates first.", json!({ "lines": { "type": "integer", "description": "How many lines from the end, 80 by default." } }), &[]),
+        tool("editor_quit", "Quit the editor cleanly, so that its next start shows no crash report.", json!({}), &[]),
+        tool("editor_type", "Type text into what has focus, as keystrokes. Newlines press Enter.", json!({ "text": { "type": "string" } }), &["text"]),
+        tool(
+            "editor_keys",
+            "Press keys, space-separated, in GPUI notation: `enter`, `escape`, `down`, `cmd-s`, `ctrl-shift-p`, `secondary-k`.",
+            json!({ "keys": { "type": "string" } }),
+            &["keys"],
+        ),
+        tool(
+            "editor_action",
+            "Run an action by name, such as `editor::Save` (see editor_actions).",
+            json!({ "name": { "type": "string" }, "data": { "type": "object", "description": "The action's fields, if it has any." } }),
+            &["name"],
+        ),
+        tool("editor_actions", "The names of all actions the editor knows.", json!({}), &[]),
+        tool(
+            "editor_click",
+            "Click at a point of the window, in logical pixels from its top left (screenshot pixels divided by its scale).",
+            json!({
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "button": { "type": "string", "enum": ["left", "right"] },
+                "count": { "type": "integer", "description": "2 for a double click." },
+                "cmd_key": { "type": "boolean", "description": "Hold Cmd (Ctrl on Windows) while clicking." },
+            }),
+            &["x", "y"],
+        ),
+        tool(
+            "editor_hover",
+            "Move the pointer to a point of the window without clicking, as for a hover card. Logical pixels.",
+            json!({ "x": { "type": "number" }, "y": { "type": "number" } }),
+            &["x", "y"],
+        ),
+        tool("editor_screenshot", "A picture of the window as the editor draws it now.", json!({}), &[]),
+        tool("editor_open", "Open a file or folder in the editor.", json!({ "path": { "type": "string" } }), &["path"]),
+    ]
+}
+
+fn text(text: impl Into<String>, error: bool) -> Value {
+    json!({ "content": [{ "type": "text", "text": text.into() }], "isError": error })
+}
+
+fn call(name: &str, arguments: Value) -> Value {
+    let wait = arguments.get("wait_ms").cloned().unwrap_or(json!(0));
+    let mut command = match name {
+        "editor_launch" => return launch(&arguments),
+        "editor_log" => return log(arguments.get("lines").and_then(Value::as_u64).unwrap_or(80) as usize),
+        "editor_quit" => return quit(),
+        "editor_state" => json!({ "cmd": "state" }),
+        "editor_type" => json!({ "cmd": "type", "text": arguments.get("text") }),
+        "editor_keys" => json!({ "cmd": "keys", "keys": arguments.get("keys") }),
+        "editor_action" => json!({ "cmd": "action", "name": arguments.get("name"), "data": arguments.get("data") }),
+        "editor_actions" => json!({ "cmd": "actions" }),
+        "editor_click" => json!({ "cmd": "click", "x": arguments.get("x"), "y": arguments.get("y"), "button": arguments.get("button"), "count": arguments.get("count"), "cmd_key": arguments.get("cmd_key") }),
+        "editor_hover" => json!({ "cmd": "move", "x": arguments.get("x"), "y": arguments.get("y") }),
+        "editor_screenshot" => {
+            let path = std::env::temp_dir().join(format!("editor-screenshot-{}.png", std::process::id()));
+            json!({ "cmd": "screenshot", "path": path.to_string_lossy() })
+        }
+        "editor_open" => json!({ "cmd": "open", "path": arguments.get("path") }),
+        other => return text(format!("unknown tool {other}"), true),
+    };
+    command["wait_ms"] = wait;
+    match send(&command) {
+        Err(error) => text(error, true),
+        Ok(answer) => match answer.get("error") {
+            Some(error) => text(error.as_str().unwrap_or("failed").to_string(), true),
+            None => {
+                let value = answer.get("ok").cloned().unwrap_or(Value::Null);
+                if name == "editor_screenshot" {
+                    let path = value.get("path").and_then(Value::as_str).unwrap_or("");
+                    return match std::fs::read(path) {
+                        Ok(bytes) => json!({ "content": [
+                            { "type": "image", "data": base64(&bytes), "mimeType": "image/png" },
+                            { "type": "text", "text": value.to_string() },
+                        ] }),
+                        Err(error) => text(format!("cannot read the screenshot: {error}"), true),
+                    };
+                }
+                text(if value.is_null() { "done".to_string() } else { serde_json::to_string_pretty(&value).unwrap_or_default() }, false)
+            }
+        },
+    }
+}
+
+/// Where the editor writes `automation.json`, as `crates/app/src/storage.rs` decides.
+fn data_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("EDITOR_DATA_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    if cfg!(target_os = "macos") {
+        return Some(home?.join("Library/Application Support/io.github.sudo-oliver.editor"));
+    }
+    if cfg!(windows) {
+        return Some(std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| Some(home?.join("AppData\\Roaming")))?.join("Editor"));
+    }
+    Some(std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| Some(home?.join(".config")))?.join("editor"))
+}
+
+fn endpoint() -> Result<(u16, String, u32), String> {
+    let file = data_dir().ok_or("no data folder")?.join("automation.json");
+    let text = std::fs::read_to_string(&file).map_err(|_| "No editor with automation runs. Use editor_launch, or start a build with --features automation.".to_string())?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    let port = value.get("port").and_then(Value::as_u64).ok_or("automation.json has no port")? as u16;
+    let token = value.get("token").and_then(Value::as_str).ok_or("automation.json has no token")?.to_string();
+    let pid = value.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+    Ok((port, token, pid))
+}
+
+fn send(command: &Value) -> Result<Value, String> {
+    let (port, token, _) = endpoint()?;
+    let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|_| "The editor does not answer: it quit or crashed. editor_log shows why; editor_launch starts it again.".to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    let mut writer = stream.try_clone().map_err(|error| error.to_string())?;
+    writeln!(writer, "{token}\n{command}").map_err(|error| error.to_string())?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).map_err(|error| error.to_string())?;
+    serde_json::from_str(&line).map_err(|error| format!("bad answer: {error}"))
+}
+
+/// Where the output of an editor that editor_launch started goes.
+fn log_path() -> PathBuf {
+    std::env::temp_dir().join("editor-automation.log")
+}
+
+fn repo() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.ancestors().find(|dir| dir.join("crates/app").is_dir()).map(PathBuf::from)
+}
+
+fn launch(arguments: &Value) -> Value {
+    if arguments.get("build").and_then(Value::as_bool).unwrap_or(false) {
+        let Some(repo) = repo() else {
+            return text("This tool does not live in the editor's repo, so it cannot build it.", true);
+        };
+        let output = Command::new("cargo").args(["build", "-p", "app", "--features", "addons,automation"]).current_dir(&repo).stdin(Stdio::null()).output();
+        match output {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let errors = String::from_utf8_lossy(&output.stderr);
+                let tail: Vec<&str> = errors.lines().rev().take(60).collect();
+                return text(format!("The build failed:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")), true);
+            }
+            Err(error) => return text(format!("cannot run cargo: {error}"), true),
+        }
+    }
+    let binary = arguments.get("binary").and_then(Value::as_str).map(PathBuf::from).or_else(|| Some(repo()?.join("target/debug").join(if cfg!(windows) { "editor.exe" } else { "editor" })));
+    let Some(binary) = binary.filter(|binary| binary.exists()) else {
+        return text("No editor program. Use editor_launch with build: true, or run: cargo build -p app --features addons,automation", true);
+    };
+    let before = endpoint().map(|(port, ..)| port).ok();
+    let log = match std::fs::File::create(log_path()) {
+        Ok(file) => file,
+        Err(error) => return text(format!("cannot write the log {}: {error}", log_path().display()), true),
+    };
+    let mut command = Command::new(&binary);
+    if let Some(project) = arguments.get("project").and_then(Value::as_str) {
+        command.arg(project);
+    }
+    command.env("RUST_BACKTRACE", "1").stdin(Stdio::null()).stdout(log.try_clone().map(Stdio::from).unwrap_or(Stdio::null())).stderr(Stdio::from(log));
+    // Its own process group, so that the editor outlives whatever started this server.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    // No console window, and on its own as well.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000 | 0x0000_0200);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return text(format!("cannot start {}: {error}", binary.display()), true),
+    };
+    // Wait for the new editor to write its port and answer.
+    for _ in 0..150 {
+        std::thread::sleep(Duration::from_millis(200));
+        if let Ok(Some(status)) = child.try_wait() {
+            return text(format!("The editor ended at once ({status}). Another Editor may run and got the project; quit it. Log:\n{}", tail(&read_log(), 30)), true);
+        }
+        if let Ok((port, ..)) = endpoint()
+            && Some(port) != before
+            && send(&json!({ "cmd": "state" })).is_ok()
+        {
+            return text(format!("The editor runs and listens on port {port}. Its log: {}", log_path().display()), false);
+        }
+    }
+    text("The editor started but did not listen within 30 s. Was it built with --features automation?", true)
+}
+
+fn read_log() -> String {
+    std::fs::read(log_path()).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
+}
+
+fn tail(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// The panic first, with the frames in this repo, then the end of the log.
+fn log(lines: usize) -> Value {
+    let log = read_log();
+    if log.is_empty() {
+        return text(format!("The log {} is empty or missing. Only editors that editor_launch started write it.", log_path().display()), false);
+    }
+    let mut out = String::new();
+    if let Some(start) = log.find("panicked at") {
+        let panic = &log[log[..start].rfind('\n').map_or(0, |at| at + 1)..];
+        let mut lines = panic.lines();
+        out.push_str("CRASH\n");
+        out.extend(lines.by_ref().take(2).map(|line| format!("{line}\n")));
+        let mut frames = Vec::new();
+        let mut previous = "";
+        for line in panic.lines() {
+            if line.contains("./crates/") || line.contains("/crates/app/") || line.contains("/crates/citations/") || line.contains("/crates/editor_core/") {
+                frames.push(format!("{}  {}", previous.trim(), line.trim()));
+            }
+            previous = line;
+        }
+        out.push_str("Frames in this repo:\n");
+        out.push_str(&frames.join("\n"));
+        out.push_str("\n\n");
+    }
+    out.push_str(&tail(&log, lines));
+    text(out, false)
+}
+
+fn quit() -> Value {
+    let Ok((.., pid)) = endpoint() else {
+        return text("No editor with automation runs.", false);
+    };
+    let name = send(&json!({ "cmd": "actions" }))
+        .ok()
+        .and_then(|answer| answer.get("ok")?.as_array()?.iter().filter_map(Value::as_str).find(|name| name.ends_with("::Quit")).map(str::to_string))
+        .unwrap_or_else(|| "workspace::Quit".to_string());
+    // The editor may end before it answers.
+    send(&json!({ "cmd": "action", "name": name })).ok();
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(100));
+        if TcpStream::connect(("127.0.0.1", endpoint().map(|(port, ..)| port).unwrap_or(0))).is_err() {
+            return text(format!("The editor (process {pid}) quit."), false);
+        }
+    }
+    text("The editor did not quit within 5 s. Unsaved changes may ask first: see editor_screenshot.", true)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let number = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(TABLE[(number >> (18 - 6 * index) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_pads() {
+        assert_eq!(super::base64(b"Man"), "TWFu");
+        assert_eq!(super::base64(b"Ma"), "TWE=");
+        assert_eq!(super::base64(b"M"), "TQ==");
+    }
+}

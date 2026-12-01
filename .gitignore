@@ -6,3 +6,4 @@
 
 # Private to-do notes
 /tasks.txt
+tools/*/target

@@ -63,6 +63,9 @@ pub struct Config {
     pub engine: Option<Engine>,
     pub trigger: Trigger,
     pub debounce_ms: u64,
+    /// How add-ons make keys for new bibliography entries, such as
+    /// `{author}{year}{word}`. Keys already in use never change.
+    pub citation_key: Option<String>,
     /// Whether `.editor.toml` names the trigger, which then wins over the
     /// user's choice for all projects.
     #[serde(skip)]
@@ -76,6 +79,7 @@ impl Default for Config {
             engine: None,
             trigger: Trigger::Save,
             debounce_ms: 300,
+            citation_key: None,
             trigger_set: false,
         }
     }
