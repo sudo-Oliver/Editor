@@ -17,6 +17,7 @@ use crate::{
     process::{self, Group},
     config::Engine,
     explain, fontmap,
+    frame::{self, FramePreview},
     parse::{self, Diagnostic, Severity},
     preamble::{self, Preamble, State},
     tidy,
@@ -59,6 +60,9 @@ pub struct BuildRequest {
     pub engine: Engine,
     /// Discards LaTeX's state from earlier runs first.
     pub clean: bool,
+    /// A line of the main file: a Beamer deck then builds only the frame that
+    /// holds it, if it can. Counted from 0.
+    pub frame: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +74,8 @@ pub struct BuildOutcome {
     pub duration: Duration,
     /// The PDF of an earlier build, when this build produced none.
     pub last_good_pdf: Option<PathBuf>,
+    /// Set when the PDF holds one frame of the deck rather than all of it.
+    pub frame: Option<FramePreview>,
 }
 
 #[derive(Clone, Debug)]
@@ -207,6 +213,15 @@ async fn build(
     }
 
     let is_latex = matches!(request.engine, Engine::PdfLatex | Engine::LuaLatex);
+    // A frame alone needs the deck's last state, for its references and numbers.
+    if let Some(line) = request.frame
+        && is_latex
+        && !request.clean
+        && output_directory.join(format!("{stem}.aux")).is_file()
+        && let Some(outcome) = build_frame(request, line, &cwd, &output_directory, events, cancelled, group).await?
+    {
+        return Some(outcome);
+    }
     let log_path = output_directory.join(format!("{stem}.log"));
     let mut cleaned = request.clean;
     // Only pdfLaTeX uses a format, so after a switch to another LaTeX the old one is of no use.
@@ -338,7 +353,84 @@ async fn build(
         synctex: (request.engine.has_synctex() && synctex.is_file()).then_some(synctex),
         diagnostics,
         duration: started.elapsed(),
+        frame: None,
     })
+}
+
+/// What a frame build copies from the deck's last build: references, the
+/// contents, the navigation and the bibliography.
+const FRAME_STATE: &[&str] = &["aux", "toc", "nav", "snm", "out", "bbl"];
+
+/// Builds the frame of the main file that holds `line`. `None` inside means
+/// the whole deck must be built instead, and `None` outside a cancelled build.
+async fn build_frame(
+    request: &BuildRequest,
+    line: usize,
+    cwd: &Path,
+    output_directory: &Path,
+    events: &mpsc::Sender<BuildEvent>,
+    cancelled: &mut oneshot::Receiver<()>,
+    group: &Running,
+) -> Option<Option<BuildOutcome>> {
+    let started = Instant::now();
+    let started_at = SystemTime::now();
+    let stem = request.main.file_stem().map_or_else(|| "main".into(), |stem| stem.to_string_lossy().into_owned());
+    let Ok(text) = std::fs::read_to_string(&request.main) else {
+        return Some(None);
+    };
+    let Some(lines) = frame::frame_at(&text, line) else {
+        return Some(None);
+    };
+    let Some(document) = frame::frame_document(&text, lines) else {
+        return Some(None);
+    };
+    let job = format!("{stem}{}", frame::JOB_SUFFIX);
+    let copy = output_directory.join(format!("{job}.tex"));
+    if std::fs::write(&copy, document).is_err() {
+        return Some(None);
+    }
+    for extension in FRAME_STATE {
+        let (from, to) = (output_directory.join(format!("{stem}.{extension}")), output_directory.join(format!("{job}.{extension}")));
+        if std::fs::copy(&from, &to).is_err() {
+            std::fs::remove_file(&to).ok();
+        }
+    }
+    // The copy has the main file's preamble, so the deck's format fits it. Only
+    // one that has made a good PDF is used, and none is built for a frame.
+    let format = (request.engine == Engine::PdfLatex)
+        .then(|| Preamble::of(&copy, output_directory))
+        .flatten()
+        .filter(|format| format.state() == State::Trusted)
+        .map(|format| format.name());
+    let mut invocation = latex_invocation(request.engine, &format!("{OUTPUT_DIRECTORY}/{job}.tex"), format.as_deref(), false, false);
+    invocation.args.insert(0, format!("-jobname={job}"));
+    let run = run_process(&invocation, cwd, events, cancelled, group).await?;
+    let pdf = output_directory.join(format!("{job}.pdf"));
+    // Something the frame needs from the rest of the body, or a real error: the
+    // whole deck tells which, with the errors where they belong.
+    if !run.success || !written_since(&pdf, started_at) {
+        return Some(None);
+    }
+    let log = std::fs::read(output_directory.join(format!("{job}.log"))).unwrap_or_default();
+    let mut diagnostics = parse::parse_latex_log(&String::from_utf8_lossy(&log), cwd);
+    // One run is all a frame gets, and the deck's build takes care of the reruns.
+    diagnostics.retain(|diagnostic| !(diagnostic.severity == Severity::Warning && diagnostic.message.contains("Rerun")));
+    for diagnostic in &mut diagnostics {
+        if diagnostic.file.as_deref() == Some(copy.as_path()) {
+            diagnostic.file = Some(request.main.clone());
+        }
+    }
+    explain::locate(&mut diagnostics, &request.main);
+    let synctex = output_directory.join(format!("{job}.synctex.gz"));
+    Some(Some(BuildOutcome {
+        success: true,
+        pdf: Some(pdf),
+        synctex: synctex.is_file().then_some(synctex),
+        diagnostics,
+        duration: started.elapsed(),
+        last_good_pdf: None,
+        frame: Some(FramePreview { lines, copy }),
+    }))
 }
 
 fn written_since(path: &Path, since: SystemTime) -> bool {
@@ -409,6 +501,7 @@ fn failure(message: String, started: Instant) -> BuildOutcome {
         pdf: None,
         synctex: None,
         last_good_pdf: None,
+        frame: None,
         diagnostics: vec![Diagnostic {
             file: None,
             line: None,
@@ -774,7 +867,7 @@ mod tests {
         let main = root.join("main.typ");
         std::fs::write(&main, "= Hello\n").unwrap();
         let manager = BuildManager::new();
-        let request = BuildRequest { root: root.clone(), main: main.clone(), engine: Engine::Typst, clean: false };
+        let request = BuildRequest { root: root.clone(), main: main.clone(), engine: Engine::Typst, clean: false, frame: None };
 
         let BuildEvent::Finished(outcome) = block_on(finish(manager.start(request.clone()))) else {
             panic!("the build did not finish");
@@ -850,7 +943,7 @@ mod tests {
         let main = root.join(name);
         std::fs::write(&main, source).unwrap();
         prepare(&root);
-        let request = BuildRequest { root, main, engine, clean };
+        let request = BuildRequest { root, main, engine, clean, frame: None };
         let BuildEvent::Finished(outcome) = block_on(finish(BuildManager::new().start(request))) else {
             panic!("the build did not finish");
         };
@@ -943,7 +1036,7 @@ mod tests {
 
     fn latex_project_builds(root: &Path, main: &Path, times: usize) -> Vec<BuildOutcome> {
         let manager = BuildManager::new();
-        let request = BuildRequest { root: root.to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false };
+        let request = BuildRequest { root: root.to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false, frame: None };
         (0..times)
             .map(|_| match block_on(finish(manager.start(request.clone()))) {
                 BuildEvent::Finished(outcome) => outcome,
@@ -1023,7 +1116,7 @@ mod tests {
         std::fs::write(&main, "#foo(\n").unwrap();
         std::fs::create_dir_all(root.join(".build")).unwrap();
         std::fs::write(root.join(".build/main.pdf"), "old").unwrap();
-        let request = BuildRequest { root, main, engine: Engine::Typst, clean: false };
+        let request = BuildRequest { root, main, engine: Engine::Typst, clean: false, frame: None };
         let BuildEvent::Finished(outcome) = block_on(finish(BuildManager::new().start(request))) else {
             panic!("the build did not finish");
         };
@@ -1050,7 +1143,7 @@ mod speed {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         for edit in 0..8 {
             std::fs::write(&main, DOCUMENT.replace("EDIT", &format!("edit {edit}"))).unwrap();
-            let request = BuildRequest { root: directory.path().to_path_buf(), main: main.clone(), engine: Engine::PdfLatex, clean: false };
+            let request = BuildRequest { root: directory.path().to_path_buf(), main: main.clone(), engine: Engine::PdfLatex, clean: false, frame: None };
             let mut events = manager.start(request);
             let outcome = runtime.block_on(async {
                 let mut outcome = None;
@@ -1072,7 +1165,11 @@ mod direct_latex {
     use super::*;
 
     fn compile(manager: &BuildManager, main: &Path) -> BuildOutcome {
-        let request = BuildRequest { root: main.parent().unwrap().to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false };
+        compile_frame(manager, main, None)
+    }
+
+    fn compile_frame(manager: &BuildManager, main: &Path, frame: Option<usize>) -> BuildOutcome {
+        let request = BuildRequest { root: main.parent().unwrap().to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false, frame };
         let mut events = manager.start(request);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
@@ -1181,5 +1278,45 @@ mod direct_latex {
             let text = pdf_text(outcome.pdf.as_ref().unwrap());
             assert!(text.contains("made-up words") && text.contains("a made-up quantity"), "{text}");
         }
+    }
+
+    /// One frame of a deck, with its overlays, its number in the deck and the
+    /// references to other frames; its errors and SyncTeX name the main file.
+    #[test]
+    #[ignore]
+    fn a_frame_builds_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().canonicalize().unwrap().join("main.tex");
+        let mut source = String::from("\\documentclass{beamer}\n\\setbeamertemplate{footline}[frame number]\n\\begin{document}\n");
+        for slide in 0..20 {
+            source.push_str(&format!("\\begin{{frame}}{{Slide {slide}}}\\label{{s{slide}}}\nSee \\ref{{s3}}.\\pause{{}} More.\n\\end{{frame}}\n"));
+        }
+        source.push_str("\\end{document}\n");
+        std::fs::write(&main, &source).unwrap();
+        let manager = BuildManager::new();
+        let deck = compile(&manager, &main);
+        assert!(deck.success && deck.frame.is_none());
+        // Line 3 + 3 * 12 + 1 is inside the 13th frame.
+        let outcome = compile_frame(&manager, &main, Some(40));
+        let preview = outcome.frame.clone().expect("a frame build");
+        assert_eq!(preview.lines, crate::FrameLines { first: 39, last: 41 });
+        let text = pdf_text(outcome.pdf.as_ref().unwrap());
+        assert_eq!(text.matches("Slide 12").count(), 2, "{text}");
+        assert!(!text.contains("Slide 11") && text.contains("See 4") && text.contains("13 / 20"), "{text}");
+        let synctex = synctex_inputs(outcome.synctex.as_ref().unwrap());
+        assert!(synctex.contains("main-frame.tex"), "{synctex}");
+        // Outside any frame, the whole deck.
+        let outcome = compile_frame(&manager, &main, Some(0));
+        assert!(outcome.frame.is_none() && pdf_text(outcome.pdf.as_ref().unwrap()).contains("Slide 19"));
+        // An error inside the frame names the main file, through the deck's build.
+        std::fs::write(&main, source.replace("Slide 12}", "Slide 12}\\fracc")).unwrap();
+        let outcome = compile_frame(&manager, &main, Some(40));
+        let error = outcome.diagnostics.iter().find(|diagnostic| diagnostic.severity == Severity::Error);
+        assert!(!outcome.success && error.is_some_and(|error| error.file.as_deref() == Some(main.as_path())), "{:?}", outcome.diagnostics);
+    }
+
+    fn synctex_inputs(path: &Path) -> String {
+        let output = std::process::Command::new("gunzip").arg("-c").arg(path).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).lines().filter(|line| line.starts_with("Input:")).collect::<Vec<_>>().join("\n")
     }
 }

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use build::{BuildEvent, BuildManager, BuildOutcome, BuildRequest, Config, Diagnostic, Engine, Fix, Loaded, Severity, Trigger, find_main};
+use build::{BuildEvent, BuildManager, BuildOutcome, BuildRequest, Config, Diagnostic, Engine, Fix, FramePreview, Loaded, Severity, Trigger, find_main};
 use addon_api::{ActiveFile, DiagnosticInfo, Reply, Request, SearchHit};
 use editor_core::{
     Selection, Symbol, SymbolKind,
@@ -578,6 +578,11 @@ pub struct Workspace {
     last_main: Option<PathBuf>,
     /// The main file of the PDF on screen.
     pdf_main: Option<PathBuf>,
+    /// Set while the PDF on screen holds only the frame being written. `last_pdf`
+    /// stays the whole deck, for exports and add-ons.
+    frame_preview: Option<FramePreview>,
+    /// The line whose frame the queued build is for, if it builds a frame.
+    queued_frame: Option<usize>,
     settings: Settings,
     settings_path: Option<PathBuf>,
     /// The user's shortcuts, from `keymap.json`.
@@ -890,6 +895,8 @@ impl Workspace {
             last_pdf: None,
             last_main: None,
             pdf_main: None,
+            frame_preview: None,
+            queued_frame: None,
             settings,
             settings_path,
             keymap: Keymap::default(),
@@ -2333,7 +2340,14 @@ impl Workspace {
     }
 
     fn recompile(&mut self, cx: &mut Context<Self>) {
+        self.recompile_frame(None, cx);
+    }
+
+    /// Builds the document, or with `frame`, a line of the active file, only
+    /// the Beamer frame that holds it, when that file is the main file.
+    fn recompile_frame(&mut self, frame: Option<usize>, cx: &mut Context<Self>) {
         self.debounce_task = None;
+        self.queued_frame = None;
         let Some(root) = self.root.clone() else {
             self.set_status("Open a folder first.", cx);
             return;
@@ -2370,7 +2384,8 @@ impl Workspace {
         self.building = true;
         self.build_log.clear();
         self.status = Some(format!("Compiling with {}…", engine.label()).into());
-        let mut events = self.build.start(BuildRequest { root, main, engine, clean });
+        let frame = frame.filter(|_| active.as_deref() == Some(main.as_path()));
+        let mut events = self.build.start(BuildRequest { root, main, engine, clean, frame });
         self.addon_build_started(cx);
         self.build_task = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = events.recv().await {
@@ -2398,7 +2413,10 @@ impl Workspace {
         };
         let active = self.active_view().and_then(|view| view.read(cx).path.clone());
         let main = build::find_main(root, &self.config, active.as_deref());
-        if main.is_some_and(|main| main != *last_main) {
+        // Another file of the deck shows nothing of the frame on screen.
+        let left_frame = self.frame_preview.is_some() && active.as_ref() != Some(last_main);
+        if left_frame || main.is_some_and(|main| main != *last_main) {
+            self.frame_preview = None;
             self.recompile(cx);
         }
     }
@@ -2461,8 +2479,42 @@ impl Workspace {
         if self.markdown_view(cx).is_some() {
             return;
         }
+        let frame = self.active_view().map(|view| {
+            let state = &view.read(cx).state;
+            state.buffer().offset_to_line(state.selections().primary().head)
+        });
         if self.building {
             self.build_queued = true;
+            self.queued_frame = frame;
+        } else {
+            self.recompile_frame(frame, cx);
+        }
+    }
+
+    /// The whole deck again once the cursor leaves the frame on screen, or its
+    /// file. A frame that grew keeps its preview.
+    fn leave_frame_preview(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) {
+        let Some(preview) = &self.frame_preview else {
+            return;
+        };
+        let view = view.read(cx);
+        let line = view.state.buffer().offset_to_line(view.state.selections().primary().head);
+        let lines = preview.lines;
+        if view.path.is_some() && view.path == self.pdf_main && (lines.first..=lines.last).contains(&line) {
+            return;
+        }
+        let grown = (view.path.is_some() && view.path == self.pdf_main)
+            .then(|| build::frame_at(&view.state.buffer().to_string(), line))
+            .flatten()
+            .filter(|found| found.first == lines.first);
+        if let (Some(found), Some(preview)) = (grown, &mut self.frame_preview) {
+            preview.lines = found;
+            return;
+        }
+        self.frame_preview = None;
+        if self.building {
+            self.build_queued = true;
+            self.queued_frame = None;
         } else {
             self.recompile(cx);
         }
@@ -2514,7 +2566,11 @@ impl Workspace {
         self.status = Some(
             format!(
                 "{} in {:.1} s",
-                if outcome.success { "Compiled" } else { "Failed" },
+                match (outcome.success, outcome.frame.is_some()) {
+                    (true, true) => "Compiled this slide",
+                    (true, false) => "Compiled",
+                    (false, _) => "Failed",
+                },
                 outcome.duration.as_secs_f32(),
             )
             .into(),
@@ -2532,7 +2588,13 @@ impl Workspace {
         self.addon_build_finished(success, cx);
         self.addon_diagnostics_changed(cx);
         let same_document = self.pdf_main == self.last_main;
+        let frame = outcome.frame;
         self.preview_state = match (outcome.pdf, outcome.last_good_pdf) {
+            (Some(pdf), _) if frame.is_some() => {
+                self.pdf_main = self.last_main.clone();
+                self.pdf.update(cx, |view, cx| view.load_file(pdf, cx));
+                PreviewState::Current
+            }
             (Some(pdf), _) => {
                 self.last_pdf = Some(pdf.clone());
                 self.pdf_main = self.last_main.clone();
@@ -2554,9 +2616,20 @@ impl Workspace {
                 PreviewState::Empty
             }
         };
+        // The frame's copy has the main file's lines, so SyncTeX leads to the main file.
+        let renamed = frame.as_ref().map(|frame| frame.copy.clone()).zip(self.last_main.clone());
+        self.frame_preview = frame;
         self.synctex_task = outcome.synctex.map(|path| {
             cx.spawn(async move |this, cx| {
-                let synctex = cx.background_spawn(async move { SyncTex::open(&path) }).await;
+                let synctex = cx
+                    .background_spawn(async move {
+                        let mut synctex = SyncTex::open(&path)?;
+                        if let Some((copy, main)) = renamed {
+                            synctex.rename_input(&copy, &main);
+                        }
+                        Ok::<_, std::io::Error>(synctex)
+                    })
+                    .await;
                 this.update(cx, |this, cx| match synctex {
                     Ok(synctex) => {
                         this.synctex = Some(synctex);
@@ -2571,7 +2644,8 @@ impl Workspace {
             })
         });
         if std::mem::take(&mut self.build_queued) {
-            self.recompile(cx);
+            let frame = self.queued_frame.take();
+            self.recompile_frame(frame, cx);
         }
         cx.notify();
     }
@@ -2874,6 +2948,9 @@ impl Workspace {
     /// cursor, so it has to stay cheap until the line changes.
     fn cursor_changed(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) {
         self.addon_context_changed(cx);
+        if self.active_view().as_ref() == Some(view) {
+            self.leave_frame_preview(view, cx);
+        }
         if !self.settings.auto_scroll_pdf || self.active_view().as_ref() != Some(view) {
             return;
         }
@@ -3066,6 +3143,17 @@ impl Workspace {
         }
         if !self.pdf.read(cx).has_document() {
             self.set_status("No PDF to present yet. Compile first.", cx);
+            return;
+        }
+        // The talk needs every slide, not the one being written.
+        if self.frame_preview.take().is_some() {
+            self.set_status("Building the whole deck…", cx);
+            cx.spawn_in(window, async move |this, cx| {
+                if Self::rebuild_for_export(&this, cx).await {
+                    this.update_in(cx, |this, window, cx| this.start_presentation(window, cx)).ok();
+                }
+            })
+            .detach();
             return;
         }
         let entered_fullscreen = !window.is_fullscreen();

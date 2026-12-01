@@ -4,6 +4,7 @@ mod blg;
 mod config;
 mod explain;
 mod fontmap;
+mod frame;
 mod packages;
 mod parse;
 mod preamble;
@@ -13,6 +14,7 @@ mod tidy;
 mod tools;
 
 pub use config::{Config, Engine, Trigger, find_main, write_main};
+pub use frame::{FrameLines, FramePreview, frame_at, is_beamer};
 pub use explain::{Explanation, explain};
 pub use packages::{Fix, Loaded, PackageFinding, ProjectUsage, check, loaded};
 pub use parse::{Diagnostic, Severity, parse_latex_log, parse_pandoc, parse_tectonic, parse_typst};

@@ -116,6 +116,17 @@ impl SyncTex {
         synctex
     }
 
+    /// Names `to` wherever the build read `from`: a copy built in place of a
+    /// source file, with the same lines, then leads to and from the source.
+    pub fn rename_input(&mut self, from: &Path, to: &Path) {
+        let (from, to) = (normalize(from), normalize(to));
+        for path in self.inputs.values_mut() {
+            if same_path(path, &from) {
+                *path = to.clone();
+            }
+        }
+    }
+
     fn tag_of(&self, file: &Path) -> Option<u32> {
         let file = normalize(file);
         self.inputs
@@ -273,6 +284,15 @@ mod tests {
         let location = synctex.forward(Path::new("/p/sub/part.tex"), 1).unwrap();
         assert_eq!(location.page, 0);
         assert!((location.y + location.height - 10000000.0 / SP_PER_POINT).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_renamed_input_leads_both_ways() {
+        let mut synctex = SyncTex::parse(SAMPLE);
+        synctex.rename_input(Path::new("/p/.build/../main.tex"), Path::new("/q/deck.tex"));
+        assert!(synctex.forward(Path::new("/p/main.tex"), 3).is_none());
+        assert_eq!(synctex.forward(Path::new("/q/deck.tex"), 3).unwrap().page, 0);
+        assert_eq!(synctex.backward(0, 600.0, 600.0).unwrap().file, Path::new("/q/deck.tex"));
     }
 
     #[test]
