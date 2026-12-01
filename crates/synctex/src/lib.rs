@@ -135,6 +135,20 @@ impl SyncTex {
             .map(|(tag, _)| *tag)
     }
 
+    /// The zero-based pages that one-based `lines` of a file reach, in order.
+    pub fn pages(&self, file: &Path, lines: std::ops::RangeInclusive<usize>) -> Vec<usize> {
+        let Some(tag) = self.tag_of(file) else {
+            return Vec::new();
+        };
+        let node = |index: &u32| &self.nodes[*index as usize];
+        let start = self.leaves.partition_point(|index| (node(index).tag, node(index).line) < (tag, *lines.start()));
+        let end = self.leaves.partition_point(|index| (node(index).tag, node(index).line) <= (tag, *lines.end()));
+        let mut pages: Vec<usize> = self.leaves[start..end].iter().map(|index| node(index).page).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    }
+
     /// Finds where a one-based source line ends up. A line without output, such
     /// as a blank one, uses the next line of the file that has output.
     pub fn forward(&self, file: &Path, line: usize) -> Option<PdfLocation> {
@@ -293,6 +307,15 @@ mod tests {
         assert!(synctex.forward(Path::new("/p/main.tex"), 3).is_none());
         assert_eq!(synctex.forward(Path::new("/q/deck.tex"), 3).unwrap().page, 0);
         assert_eq!(synctex.backward(0, 600.0, 600.0).unwrap().file, Path::new("/q/deck.tex"));
+    }
+
+    #[test]
+    fn the_pages_of_lines_are_listed_once() {
+        let synctex = SyncTex::parse(SAMPLE);
+        assert_eq!(synctex.pages(Path::new("/p/main.tex"), 1..=20), [0, 1]);
+        assert_eq!(synctex.pages(Path::new("/p/main.tex"), 9..=9), [1]);
+        assert!(synctex.pages(Path::new("/p/main.tex"), 4..=8).is_empty());
+        assert!(synctex.pages(Path::new("/p/none.tex"), 1..=20).is_empty());
     }
 
     #[test]

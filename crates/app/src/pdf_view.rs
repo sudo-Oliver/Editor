@@ -39,6 +39,8 @@ const LINK_MARGIN: f32 = 16.0;
 const LINK_FLASH_HEIGHT: f32 = 14.0;
 const SELECTION_COLOR: u32 = 0x4a9cd466;
 const LINK_HOVER_COLOR: u32 = 0x4a9cd426;
+/// The height of the edge that marks a page as too full.
+const MARK_EDGE: f32 = 4.0;
 /// How far a wheel or trackpad moves to turn a slide.
 const SLIDE_SCROLL: f32 = 60.0;
 /// The swing of a trackpad after one slide turn must not turn the next.
@@ -61,6 +63,8 @@ struct PaintList {
     selection: Vec<Bounds<Pixels>>,
     hovered_link: Option<Bounds<Pixels>>,
     highlight: Option<Bounds<Pixels>>,
+    /// The bottom edges of the pages that are marked as too full.
+    marked: Vec<Bounds<Pixels>>,
 }
 
 #[derive(Clone, Copy)]
@@ -129,6 +133,8 @@ pub struct PdfView {
     scroll_animation: Option<ScrollAnimation>,
     highlight: Option<PdfLocation>,
     highlight_task: Option<Task<()>>,
+    /// Pages whose content runs past the bottom, zero-based and sorted.
+    marked_pages: Vec<usize>,
     error: Option<String>,
     load_task: Option<Task<()>>,
     _events_task: Option<Task<()>>,
@@ -174,6 +180,7 @@ impl PdfView {
             scroll_animation: None,
             highlight: None,
             highlight_task: None,
+            marked_pages: Vec::new(),
             error: None,
             load_task: None,
             _events_task: None,
@@ -346,6 +353,15 @@ impl PdfView {
     pub fn toggle_invert(&mut self, cx: &mut Context<Self>) {
         self.invert = !self.invert;
         cx.notify();
+    }
+
+    /// Marks pages whose content runs past the bottom, such as slides that
+    /// Beamer cut off. Presenting never shows the marks.
+    pub fn mark_pages(&mut self, pages: Vec<usize>, cx: &mut Context<Self>) {
+        if self.marked_pages != pages {
+            self.marked_pages = pages;
+            cx.notify();
+        }
     }
 
     /// Scrolls to a location and flashes it.
@@ -740,7 +756,7 @@ impl PdfView {
             window.drop_image(image).ok();
         }
         if self.pages.is_empty() {
-            return PaintList { pages: Vec::new(), selection: Vec::new(), hovered_link: None, highlight: None };
+            return PaintList { pages: Vec::new(), selection: Vec::new(), hovered_link: None, highlight: None, marked: Vec::new() };
         }
         if self.presenting {
             return self.prepare_slide(bounds, window);
@@ -759,6 +775,7 @@ impl PdfView {
         let mut selection_bounds = Vec::new();
         let mut hovered_link = None;
         let mut highlight = None;
+        let mut marked = Vec::new();
         let mut next_top = PAGE_GAP;
         for page in 0..self.pages.len() {
             let top = next_top;
@@ -776,6 +793,10 @@ impl PdfView {
                 bounds.left() + px(self.page_left(page, bounds.size.width)) - self.scroll.x,
                 bounds.top() + px(top) - self.scroll.y,
             );
+            if self.marked_pages.binary_search(&page).is_ok() {
+                let edge = MARK_EDGE.min(height);
+                marked.push(Bounds::new(point(origin.x, origin.y + px(height - edge)), size(px(width), px(edge))));
+            }
             paint.push((
                 Bounds::new(origin, size(px(width), px(height))),
                 self.images.get(&page).map(|image| image.image.clone()),
@@ -806,7 +827,7 @@ impl PdfView {
         let first = visible.first().copied().unwrap_or(0);
         let last = visible.last().copied().unwrap_or(0);
         self.keep_near(first, last, window.scale_factor());
-        PaintList { pages: paint, selection: selection_bounds, hovered_link, highlight }
+        PaintList { pages: paint, selection: selection_bounds, hovered_link, highlight, marked }
     }
 
     fn prepare_slide(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> PaintList {
@@ -822,7 +843,7 @@ impl PdfView {
         );
         let image = self.images.get(&page).map(|image| image.image.clone());
         self.keep_near(page, page, window.scale_factor());
-        PaintList { pages: vec![(slide, image)], selection: Vec::new(), hovered_link: None, highlight: None }
+        PaintList { pages: vec![(slide, image)], selection: Vec::new(), hovered_link: None, highlight: None, marked: Vec::new() }
     }
 
     /// Lets go of pages far from `first..=last` and asks for the ones in it.
@@ -1001,6 +1022,9 @@ impl Render for PdfView {
                             }
                             if let Some(highlight) = list.highlight {
                                 window.paint_quad(fill(highlight, rgba(0xf5bb7766)));
+                            }
+                            for edge in list.marked {
+                                window.paint_quad(fill(edge, theme::color(theme::palette().warning)));
                             }
                         });
                     },

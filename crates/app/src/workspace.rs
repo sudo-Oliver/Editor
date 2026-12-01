@@ -2616,6 +2616,9 @@ impl Workspace {
                 PreviewState::Empty
             }
         };
+        if outcome.synctex.is_none() {
+            self.pdf.update(cx, |pdf, cx| pdf.mark_pages(Vec::new(), cx));
+        }
         // The frame's copy has the main file's lines, so SyncTeX leads to the main file.
         let renamed = frame.as_ref().map(|frame| frame.copy.clone()).zip(self.last_main.clone());
         self.frame_preview = frame;
@@ -2633,6 +2636,7 @@ impl Workspace {
                 this.update(cx, |this, cx| match synctex {
                     Ok(synctex) => {
                         this.synctex = Some(synctex);
+                        this.mark_full_slides(cx);
                         this.follow_cursor(cx);
                     }
                     Err(error) => {
@@ -2946,6 +2950,26 @@ impl Workspace {
 
     /// Runs whenever the document notifies, which covers every way of moving the
     /// cursor, so it has to stay cheap until the line changes.
+    /// Marks the slides in the PDF that Beamer cut off, all their overlays.
+    fn mark_full_slides(&mut self, cx: &mut Context<Self>) {
+        let mut pages = Vec::new();
+        if let Some(synctex) = &self.synctex {
+            for diagnostic in self.diagnostics.iter().filter(|diagnostic| diagnostic.message.starts_with(build::SLIDE_OVERFLOW)) {
+                let (Some(file), Some(line)) = (diagnostic.file.as_deref(), diagnostic.line) else {
+                    continue;
+                };
+                let open = self.documents.iter().map(|document| document.view.read(cx)).find(|view| view.path.as_deref() == Some(file));
+                let text = open.map(|view| view.state.buffer().to_string()).or_else(|| std::fs::read_to_string(file).ok());
+                if let Some(frame) = text.and_then(|text| build::frame_in(&text, line.saturating_sub(1))) {
+                    pages.extend(synctex.pages(file, frame.first + 1..=frame.last + 1));
+                }
+            }
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        self.pdf.update(cx, |pdf, cx| pdf.mark_pages(pages, cx));
+    }
+
     fn cursor_changed(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) {
         self.addon_context_changed(cx);
         if self.active_view().as_ref() == Some(view) {

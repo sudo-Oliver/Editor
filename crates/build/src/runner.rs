@@ -324,7 +324,8 @@ async fn build(
         }
     }
     if is_latex || request.engine == Engine::Tectonic {
-        explain::locate(&mut diagnostics, &request.main);
+        frame::mark_overflows(&mut diagnostics, &request.main);
+    explain::locate(&mut diagnostics, &request.main);
     }
     if !run.success && !diagnostics.iter().any(|diagnostic| diagnostic.severity == Severity::Error) {
         // No error was parsed, so the first line of stderr is the best explanation.
@@ -420,6 +421,7 @@ async fn build_frame(
             diagnostic.file = Some(request.main.clone());
         }
     }
+    frame::mark_overflows(&mut diagnostics, &request.main);
     explain::locate(&mut diagnostics, &request.main);
     let synctex = output_directory.join(format!("{job}.synctex.gz"));
     Some(Some(BuildOutcome {
@@ -1313,6 +1315,22 @@ mod direct_latex {
         let outcome = compile_frame(&manager, &main, Some(40));
         let error = outcome.diagnostics.iter().find(|diagnostic| diagnostic.severity == Severity::Error);
         assert!(!outcome.success && error.is_some_and(|error| error.file.as_deref() == Some(main.as_path())), "{:?}", outcome.diagnostics);
+    }
+
+    /// Beamer cuts off a slide silently; the warning lands on the frame.
+    #[test]
+    #[ignore]
+    fn a_too_full_slide_is_named_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().canonicalize().unwrap().join("main.tex");
+        let items: String = (0..40).map(|item| format!("\\item<{}-> n{item}", 1 + item / 20)).collect();
+        std::fs::write(&main, format!("\\documentclass{{beamer}}\n\\begin{{document}}\n\\begin{{frame}}{{Fine}}\nShort.\n\\end{{frame}}\n\\begin{{frame}}{{Full}}\n\\begin{{itemize}}\n{items}\n\\end{{itemize}}\n\\end{{frame}}\n\\end{{document}}\n")).unwrap();
+        let outcome = compile(&BuildManager::new(), &main);
+        assert!(outcome.success);
+        let full: Vec<&Diagnostic> = outcome.diagnostics.iter().filter(|diagnostic| diagnostic.message.starts_with("The slide runs")).collect();
+        assert_eq!(full.len(), 1, "{:?}", outcome.diagnostics);
+        assert_eq!(full[0].line, Some(6));
+        assert_eq!(explain::explain(full[0]).unwrap().title, "The slide is too full");
     }
 
     fn synctex_inputs(path: &Path) -> String {

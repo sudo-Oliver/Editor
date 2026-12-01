@@ -8,10 +8,17 @@
 //! sections, the frame numbers and the theme exactly as in the deck, and the
 //! main build's `.aux` and friends resolve references to other frames.
 
-use std::path::PathBuf;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+use crate::{Diagnostic, Severity};
 
 /// What the frame build's files are named after, behind the main file's name.
 pub(crate) const JOB_SUFFIX: &str = "-frame";
+/// How the warning about a slide that Beamer cut off starts.
+pub const SLIDE_OVERFLOW: &str = "The slide runs";
 /// The label a frame gets when it has none of its own.
 const LABEL: &str = "editor-frame";
 const BEGIN_DOCUMENT: &str = "\\begin{document}";
@@ -70,7 +77,18 @@ pub fn frame_at(text: &str, line: usize) -> Option<FrameLines> {
         return None;
     }
     let lines: Vec<&str> = text.lines().collect();
-    let body = begin_document(&lines)? + 1;
+    frame_around(&lines, begin_document(&lines)? + 1, line)
+}
+
+/// The frame that holds `line` in a file of a Beamer document, which may be a
+/// part without a class of its own.
+pub fn frame_in(text: &str, line: usize) -> Option<FrameLines> {
+    let lines: Vec<&str> = text.lines().collect();
+    frame_around(&lines, begin_document(&lines).map_or(0, |line| line + 1), line)
+}
+
+/// The frame that holds `line`, looking from the line `body` on.
+fn frame_around(lines: &[&str], body: usize, line: usize) -> Option<FrameLines> {
     let mut open = None;
     for (index, source) in lines.iter().enumerate().skip(body) {
         let mut rest = code(source);
@@ -98,6 +116,59 @@ pub fn frame_at(text: &str, line: usize) -> Option<FrameLines> {
         }
     }
     None
+}
+
+/// Beamer cuts off a slide's content that does not fit, and TeX only notes an
+/// overfull box at the frame's end. Such a note becomes one warning on the
+/// frame's first line, for all its overlays together.
+pub(crate) fn mark_overflows(diagnostics: &mut Vec<Diagnostic>, main: &Path) {
+    let is_overflow = |diagnostic: &Diagnostic| {
+        diagnostic.severity == Severity::Warning && diagnostic.message.starts_with("Overfull \\vbox (") && diagnostic.line.is_some()
+    };
+    if !diagnostics.iter().any(is_overflow) || !std::fs::read_to_string(main).is_ok_and(|text| is_beamer(&text)) {
+        return;
+    }
+    let mut sources: HashMap<PathBuf, Option<String>> = HashMap::new();
+    // The first warning of each frame, with the most any overlay ran over.
+    let mut seen: HashMap<(PathBuf, usize), (usize, f32)> = HashMap::new();
+    let mut drop = Vec::new();
+    for (index, diagnostic) in diagnostics.iter_mut().enumerate() {
+        if !is_overflow(diagnostic) {
+            continue;
+        }
+        let (Some(file), Some(line)) = (diagnostic.file.clone(), diagnostic.line) else {
+            continue;
+        };
+        let source = sources.entry(file.clone()).or_insert_with(|| std::fs::read_to_string(&file).ok());
+        let Some(source) = source.as_deref() else {
+            continue;
+        };
+        let Some(frame) = frame_in(source, line.saturating_sub(1)) else {
+            continue;
+        };
+        let amount = diagnostic.message["Overfull \\vbox (".len()..].split("pt").next().and_then(|amount| amount.parse::<f32>().ok()).unwrap_or(0.0);
+        let key = (file, frame.first);
+        match seen.get_mut(&key) {
+            Some((_, most)) => {
+                *most = most.max(amount);
+                drop.push(index);
+            }
+            None => {
+                seen.insert(key, (index, amount));
+            }
+        }
+    }
+    for ((_, first), (index, amount)) in seen {
+        let diagnostic = &mut diagnostics[index];
+        diagnostic.line = Some(first + 1);
+        diagnostic.column = None;
+        diagnostic.message = format!("{SLIDE_OVERFLOW} {} pt past the bottom", amount.ceil().max(1.0));
+    }
+    let mut index = 0;
+    diagnostics.retain(|_| {
+        index += 1;
+        !drop.contains(&(index - 1))
+    });
 }
 
 /// The main file as a document of the frame alone, or None when the frame's
@@ -181,6 +252,43 @@ mod tests {
         assert_eq!(lines[5], "\\begin{frame}[label=editor-frame]{One}");
         let fragile = frame_document(DECK, FrameLines { first: 9, last: 10 }).unwrap();
         assert!(fragile.contains("\\begin{frame}[label=editor-frame,fragile]{Code}"));
+    }
+
+    #[test]
+    fn an_overfull_frame_becomes_one_warning_on_its_first_line() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("main.tex");
+        std::fs::write(&main, DECK).unwrap();
+        let part = directory.path().join("part.tex");
+        std::fs::write(&part, "\\begin{frame}{In a part}\n  long\n\\end{frame}\n").unwrap();
+        let overfull = |file: &Path, line: usize, amount: &str| Diagnostic {
+            file: Some(file.to_path_buf()),
+            line: Some(line),
+            severity: Severity::Warning,
+            message: format!("Overfull \\vbox ({amount}pt too high)"),
+            ..Default::default()
+        };
+        let mut diagnostics = vec![
+            overfull(&main, 8, "12.5"),
+            overfull(&main, 8, "30.1"),
+            overfull(&part, 3, "4"),
+            Diagnostic { message: "Overfull \\hbox (3pt too wide)".into(), line: Some(7), ..overfull(&main, 7, "1") },
+        ];
+        mark_overflows(&mut diagnostics, &main);
+        let found: Vec<(Option<usize>, &str)> = diagnostics.iter().map(|diagnostic| (diagnostic.line, diagnostic.message.as_str())).collect();
+        assert_eq!(
+            found,
+            [
+                (Some(6), "The slide runs 31 pt past the bottom"),
+                (Some(1), "The slide runs 4 pt past the bottom"),
+                (Some(7), "Overfull \\hbox (3pt too wide)"),
+            ]
+        );
+        // Outside Beamer, an overfull box stays what it is.
+        std::fs::write(&main, DECK.replace("beamer", "article")).unwrap();
+        let mut diagnostics = vec![overfull(&main, 8, "12.5")];
+        mark_overflows(&mut diagnostics, &main);
+        assert!(diagnostics[0].message.starts_with("Overfull"));
     }
 
     #[test]

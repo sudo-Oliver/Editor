@@ -211,6 +211,12 @@ fn explain_latex(message: &str, context: Option<&str>) -> Option<Explanation> {
             fix: Some(Fix::UpdateLatex),
         });
     }
+    if message.starts_with(crate::SLIDE_OVERFLOW) {
+        return found(
+            "The slide is too full",
+            "Beamer cuts off what does not fit, without an error. Shorten the slide, split it into two frames, or add [shrink] to the frame.",
+        );
+    }
     if message.starts_with("Overfull") {
         return found("A line sticks out past the margin", "This does not stop the build. Rephrase the text or make the image or table smaller.");
     }
