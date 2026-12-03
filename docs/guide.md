@@ -109,6 +109,18 @@ Git runs only while the panel is open, never when a folder opens. Hooks and filt
 
 `.md` files get a live preview next to the text instead of a PDF: tables, images, the title from the front matter, and display formulas typeset with the installed LaTeX. The preview follows the cursor, and a double click jumps to the source. The toolbar inserts tables, code, images, symbols and `[@key]` citations; a `bibliography:` in the front matter feeds the citation picker. Word, HTML and PDF exports go through Pandoc.
 
+## Slides
+
+A Beamer deck, a Typst file of 16:9 pages or a Markdown file whose front matter says `slides: true` is a deck. New project offers a template for each.
+
+- While writing, the PDF shows one slide and turns with the cursor; only the frame being written is built. The slide icon above the PDF switches back to scrolling. A slide that Beamer cuts off at the bottom is named in the problems.
+- The play button above the PDF presents. With a second screen, the audience sees the slide full screen, and this screen shows the current and next slide, the notes, the clock and the elapsed time. Swap screens moves the slides to the other screen.
+- Keys: space or the arrows turn, Home and End go to the first and last slide, a number and Enter jumps, G or Tab shows all slides, B and W blank the screen, hold L for the laser pointer, T resets the timer, Esc ends. Links in the PDF work while presenting.
+- Notes: `\note{...}` in Beamer, `#note[...]` in the Typst template, `::: notes` in Markdown. They show only on the presenter screen. Beamer's `show notes on second screen` works too.
+- A talk starts again at the slide where the last one ended; Home goes back to the first.
+- File > Download > Handout (PDF) builds a Beamer deck with every step of a slide on one page. The source is not changed.
+- Markdown slides need Pandoc. Each `---` and each `#` heading starts a slide. They build with Beamer when LaTeX is installed, with Typst otherwise.
+
 ## Citations and references
 
 The editor reads every `.bib` and Hayagriva file of the project, also across files that `\input` or `#include` each other.

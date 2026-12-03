@@ -60,6 +60,15 @@ When it is done, download `Editor-windows-setup` from the run and unpack it.
 - [ ] The logo and the project title open the hub; the bar still moves and maximizes the window.
 - [ ] Set up git in the git panel installs git without an administrator.
 
+## 6b. Slides
+
+- [ ] New project > LaTeX slides: the PDF shows one slide that follows the cursor.
+- [ ] Play with one screen: full screen, space and arrows turn, Esc ends.
+- [ ] Play with a second screen: slides full screen on it, presenter view with notes, clock and timer here; Swap screens and End presentation work; closing either window ends the talk.
+- [ ] B, W, L, G and a number plus Enter work on both screens.
+- [ ] File > Download > Handout (PDF) saves one page per frame; main.tex is unchanged.
+- [ ] Markdown slides with Pandoc and TeX Live, then without TeX Live (Typst).
+
 ## 7. Git and the keychain
 
 - [ ] Signing in to GitHub in the git panel works, and the login is still there after a restart (Credential Manager).

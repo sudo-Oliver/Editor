@@ -40,20 +40,22 @@ Branched from `main`; for live tests merge it into a detached worktree of
 the `use build::`/`use addon_api::` lines of `workspace.rs` take both sides,
 `assets.rs` adds "slide" to the add-on branch's icon list).
 
-- Done: 0 frame-only build, 0b overflow check, 0c `[fragile]` lint and fix,
-  0d shared TeX folders (`tex_folders` in `.editor.toml`, root menu of
-  Files), 1 outline, 2 slide view.
-- Slide view (`pdf_view.rs` `slide_view`, `workspace.rs` `update_slide_view`,
-  `full_slide`): a deck (`build::is_deck`) shows one fitted page that turns
-  with the cursor to the last page of its frame; the slide icon in the PDF
-  toolbar switches to scrolling for the session. A frame build keeps the
-  deck's warnings about other frames.
-- Open from 2: the live test only checked that the deck opens in the slide
-  view (one page, toggle on, zoom buttons gone). Still to check by MCP:
-  cursor in the "Steps" frame shows the third overlay, toggle back to
-  scrolling, warnings of "Full" stay during a frame build.
-- Next: 3 Beamer completions, 4 Beamer package hints, 5 templates, 6 build
-  speed; Phase 2 (presenter view, notes, handout) not started.
+- Done: every item of the plan, phases 1 to 3.
+  - Writing: frame-only build, overflow check, `[fragile]` lint and fix,
+    shared TeX folders, outline, slide view, Beamer completions and package
+    hints, templates (LaTeX, Typst, Markdown), precompiled preamble for decks.
+  - Presenting (`presenter.rs`): audience and presenter windows on two
+    screens (`Talk`, `TalkWindow`, `workspace.rs` `open_talk`/`end_talk`),
+    notes from `\note`, `#note`, `::: notes` or note pages
+    (`build::notes`), talk keys, overview grid, laser, black/white, resume
+    (`talks.json` in the data dir).
+  - Handout: `BuildRequest.handout` builds `.build/<main>-handout.tex`, which
+    passes `handout` to Beamer and inputs the deck.
+  - Markdown: front matter `slides: true` (`build::is_markdown_deck`) builds
+    with Pandoc, Beamer when pdflatex exists, Typst pages otherwise.
+- Untested by hand: two screens, the Pandoc paths (no Pandoc on the Mac;
+  ignored test `a_markdown_deck_builds_one_page_per_slide`), live checks by
+  MCP (the `automation` feature lives on `exp/addons`).
 
 ## Rules for the project
 
@@ -184,5 +186,5 @@ releases.
 | [pdf-panel.md](plans/pdf-panel.md) | PDF panel: selection, links, auto-follow |
 | [performance-audit.md](plans/performance-audit.md) | Performance and bloat audit |
 | [latex-package-suggestions.md](plans/latex-package-suggestions.md) | Suggestions for any LaTeX package |
-| [slides.md](plans/slides.md) | Slides: Beamer and Typst decks |
+| [slides.md](plans/slides.md) | Slides: Beamer, Typst and Markdown decks |
 | [fix-keystroke-panic.md](plans/fix-keystroke-panic.md) | Fix for the `secondary-a` keystroke panic |
