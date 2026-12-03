@@ -231,6 +231,100 @@ const EMPTY_TYPST: &str = "#set page(paper: \"a4\")
 = Introduction
 ";
 
+/// Beamer 16:9 with nothing beyond what BasicTeX holds: the figure is drawn
+/// with TikZ, which comes with Beamer's own pgf.
+const SLIDES_LATEX: &str = r"\documentclass[aspectratio=169]{beamer}
+\usepackage{tikz}
+\usetheme{default}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}[frame number]
+
+\title{Title of the Talk}
+\author{Your Name}
+\date{\today}
+
+\begin{document}
+
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\begin{frame}{Outline}
+  \tableofcontents
+\end{frame}
+
+\section{Introduction}
+
+\begin{frame}{First Slide}
+  \begin{itemize}[<+->]
+    \item Each point appears on its own step.
+    \item Present with the play button above the PDF.
+  \end{itemize}
+  \note{Speaker notes go here. Only the presenter view shows them.}
+\end{frame}
+
+\begin{frame}{Two Columns}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Text}
+        Words on the left, a figure on the right.
+      \end{block}
+      \alert{Overfull slides are marked in the editor.}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \centering
+      \begin{tikzpicture}
+        \foreach \x/\h in {0/1.2, 1/2.4, 2/1.8, 3/3.0}
+          \fill[blue!60] (\x * 0.8, 0) rectangle ++(0.6, \h);
+        \draw (0, 0) -- (3.2, 0);
+      \end{tikzpicture}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\end{document}
+";
+
+/// Plain Typst, with no package from the internet, so that it works offline
+/// the first time.
+const SLIDES_TYPST: &str = r#"#set page(paper: "presentation-16-9", margin: (x: 2cm, y: 1.5cm), numbering: "1", number-align: right)
+#set text(size: 22pt)
+
+// One slide: a title and its content on a page of its own.
+#let slide(title: none, body) = {
+  pagebreak(weak: true)
+  if title != none {
+    text(size: 30pt, weight: "bold", title)
+    v(0.6em)
+  }
+  body
+}
+
+// Speaker notes: the presenter view shows them, the slides never do.
+#let note(body) = none
+
+#slide[
+  #align(center + horizon)[
+    #text(size: 40pt, weight: "bold")[Title of the Talk] \
+    Your Name \
+    #datetime.today().display()
+  ]
+]
+
+#slide(title: [First Slide])[
+  - Write a slide with `#slide(title: [...])[...]`.
+  - Present with the play button above the PDF.
+  #note[Speaker notes go here.]
+]
+
+#slide(title: [Two Columns])[
+  #grid(columns: (1fr, 1fr), gutter: 1cm,
+    [Words on the left, a figure on the right.],
+    align(center, rect(width: 80%, height: 4cm, fill: blue.lighten(60%))),
+  )
+]
+"#;
+
 const WELCOME_LATEX: &str = "\\documentclass{article}
 \\usepackage{amsmath}
 
@@ -325,6 +419,8 @@ fn builtins() -> Vec<Template> {
     vec![
         template("Empty LaTeX", TemplateLanguage::Latex, "A main.tex with an article to start from.", &[("main.tex", EMPTY_LATEX)]),
         template("Empty Typst", TemplateLanguage::Typst, "A main.typ with a title and a heading.", &[("main.typ", EMPTY_TYPST)]),
+        template("LaTeX slides", TemplateLanguage::Latex, "A Beamer deck in 16:9 with steps, columns and notes.", &[("main.tex", SLIDES_LATEX)]),
+        template("Typst slides", TemplateLanguage::Typst, "A deck in 16:9 in plain Typst, no packages needed.", &[("main.typ", SLIDES_TYPST)]),
         template("Empty project", TemplateLanguage::Other, "No files at all.", &[]),
     ]
 }
@@ -769,6 +865,15 @@ mod tests {
         assert_eq!(fs::read_to_string(target.join("main.typ")).unwrap(), "= Hi");
         assert!(!target.join(TEMPLATE_FILE).exists());
         assert!(target.join(".gitignore").is_file());
+    }
+
+    #[test]
+    fn slide_templates_open_as_decks() {
+        for template in builtins().into_iter().filter(|template| template.name.ends_with("slides")) {
+            let TemplateSource::Builtin(files) = template.source else { unreachable!() };
+            let (name, text) = files[0];
+            assert!(build::is_deck(Path::new(name), text), "{}", template.name);
+        }
     }
 
     #[test]
