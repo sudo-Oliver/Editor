@@ -22,6 +22,8 @@ pub enum TriggerKind {
     Label,
     /// A name after `#` in Typst.
     Code,
+    /// A Beamer overlay specification after `\only<` and its kin.
+    Overlay,
 }
 
 /// A place that takes suggestions. `start` is where the replaced text begins in
@@ -74,6 +76,9 @@ fn latex_trigger(before: &str) -> Option<Trigger> {
     if has_latex_comment(before) {
         return None;
     }
+    if let Some(start) = overlay_start(before) {
+        return Some(Trigger { kind: TriggerKind::Overlay, start, prefer: None });
+    }
     let name = before.trim_end_matches(|ch: char| ch.is_ascii_alphabetic());
     if let Some(rest) = name.strip_suffix('\\') {
         let escaped = !(rest.len() - rest.trim_end_matches('\\').len()).is_multiple_of(2);
@@ -117,6 +122,38 @@ fn latex_trigger(before: &str) -> Option<Trigger> {
     let prefer = matches!(name, "eqref").then_some("eq:");
     Some(Trigger { kind, start: key.len(), prefer })
 }
+
+/// Where an overlay specification begins, at its `<`, when the cursor is in
+/// one after a command or environment that takes it.
+fn overlay_start(before: &str) -> Option<usize> {
+    let spec = before.trim_end_matches(|ch: char| ch.is_ascii_digit() || matches!(ch, '+' | '-' | ',' | '.' | '(' | ')'));
+    let command = spec.strip_suffix('<')?;
+    let name = &command[command.trim_end_matches(|ch: char| ch.is_ascii_alphabetic()).len()..];
+    let takes = command[..command.len() - name.len()].ends_with('\\') && OVERLAY_COMMANDS.contains(&name);
+    // `\begin{itemize}[<+->]` gives every item the specification, and
+    // `\begin{frame}<2->` limits an environment to some steps.
+    let group = command.strip_suffix('[').unwrap_or(command).trim_end();
+    let environment = group.strip_suffix('}').and_then(|inner| inner.rfind("\\begin{").map(|open| &inner[open..])).is_some_and(|begin| !begin.contains('}'));
+    let default = command.ends_with('[') && group.ends_with('}');
+    (takes || default || environment).then_some(spec.len() - 1)
+}
+
+/// The commands that take an overlay specification right after their name.
+const OVERLAY_COMMANDS: &[&str] = &[
+    "only", "uncover", "onslide", "visible", "invisible", "alt", "temporal", "alert", "structure", "item", "pause", "action", "textbf", "textit", "emph",
+    "color", "textcolor", "includegraphics", "frame", "note", "hyperlink",
+];
+
+/// Overlay specifications, the most used first.
+const OVERLAYS: &[(&str, &str)] = &[
+    ("<+->", "from the next step on"),
+    ("<2->", "from step 2 on"),
+    ("<1>", "only on step 1"),
+    ("<1-2>", "on steps 1 to 2"),
+    ("<.->", "from this step on"),
+    ("<+(1)->", "one step later"),
+    ("<+-|alert@+>", "uncover and highlight"),
+];
 
 /// The command before its `[…]` options, as in `\zcref[S]`.
 fn strip_options(command: &str) -> &str {
@@ -231,7 +268,7 @@ fn candidates<'a>(
         TriggerKind::Command => Some(SymbolKind::Command),
         TriggerKind::Label => Some(SymbolKind::Label),
         TriggerKind::Code => Some(SymbolKind::Binding),
-        TriggerKind::Environment => None,
+        TriggerKind::Environment | TriggerKind::Overlay => None,
     };
     let mut candidates: Vec<Candidate> = symbols
         .filter(|symbol| Some(symbol.kind) == wanted)
@@ -242,8 +279,12 @@ fn candidates<'a>(
         .collect();
     let fixed = |label: &'a str, template: &'a str| Candidate { label, template: Some(template), detail: "" };
     match (language, kind) {
+        (_, TriggerKind::Overlay) if loaded.provides("\\only") => {
+            candidates.extend(OVERLAYS.iter().map(|(spec, detail)| Candidate { label: spec, template: Some(spec), detail }));
+        }
         (_, TriggerKind::Environment) => {
-            candidates.extend(LATEX_ENVIRONMENTS.iter().map(|name| fixed(name, name)));
+            let environments = LATEX_ENVIRONMENTS.iter().filter(|name| loaded.provides_environment(name));
+            candidates.extend(environments.map(|name| fixed(name, name)));
             let packages = extra.environments.iter().map(|(name, package)| Candidate { label: name, template: Some(name), detail: package });
             candidates.extend(packages);
         }
@@ -372,6 +413,35 @@ const LATEX_COMMANDS: &[&str] = &[
     "\\binom{${}}{${}}",
     "\\overline{${}}",
     "\\tilde{${}}",
+    // Beamer, offered only in a deck.
+    "\\frametitle{${}}",
+    "\\framesubtitle{${}}",
+    "\\pause",
+    "\\only<${}>{${}}",
+    "\\uncover<${}>{${}}",
+    "\\onslide<${}>",
+    "\\visible<${}>{${}}",
+    "\\invisible<${}>{${}}",
+    "\\alt<${}>{${}}{${}}",
+    "\\alert{${}}",
+    "\\structure{${}}",
+    "\\usetheme{${}}",
+    "\\usecolortheme{${}}",
+    "\\usefonttheme{${}}",
+    "\\useinnertheme{${}}",
+    "\\useoutertheme{${}}",
+    "\\setbeamertemplate{${}}{${}}",
+    "\\setbeamercolor{${}}{${}}",
+    "\\setbeameroption{${}}",
+    "\\titlepage",
+    "\\institute{${}}",
+    "\\logo{${}}",
+    "\\titlegraphic{${}}",
+    "\\note{${}}",
+    "\\againframe{${}}",
+    "\\AtBeginSection[]{${}}",
+    "\\insertframenumber",
+    "\\inserttotalframenumber",
 ];
 
 const LATEX_ENVIRONMENTS: &[&str] = &[
@@ -402,6 +472,17 @@ const LATEX_ENVIRONMENTS: &[&str] = &[
     "definition",
     "minipage",
     "thebibliography",
+    // Beamer, offered only in a deck.
+    "frame",
+    "block",
+    "alertblock",
+    "exampleblock",
+    "columns",
+    "column",
+    "overlayarea",
+    "overprint",
+    "onlyenv",
+    "semiverbatim",
 ];
 
 const TYPST_CODE: &[&str] = &[
@@ -674,6 +755,33 @@ mod tests {
         let symbols = [Symbol { kind: SymbolKind::Command, name: "\\frac".to_string() }];
         let items = suggestions(Language::Latex, TriggerKind::Command, "\\fra", symbols.iter(), &Loaded::default(), &Extra::default(), LabelHints::default());
         assert_eq!(items.iter().filter(|entry| entry.label == "\\frac").count(), 1);
+    }
+
+    #[test]
+    fn beamer_shows_only_in_a_deck() {
+        let class = |name: &str| build::loaded(&build::ProjectUsage { classes: vec![name.to_string()], ..Default::default() });
+        let (deck, article) = (class("beamer"), class("article"));
+        let at = |loaded: &Loaded, kind, prefix| labels(&suggestions(Language::Latex, kind, prefix, std::iter::empty(), loaded, &Extra::default(), LabelHints::default())).join(" ");
+        assert!(at(&deck, TriggerKind::Command, "\\framet").contains("\\frametitle"));
+        assert!(!at(&article, TriggerKind::Command, "\\framet").contains("\\frametitle"));
+        assert!(at(&deck, TriggerKind::Environment, "alertb").contains("alertblock"));
+        assert!(!at(&article, TriggerKind::Environment, "alertb").contains("alertblock"));
+        assert!(at(&article, TriggerKind::Environment, "itemi").contains("itemize"));
+        assert!(at(&deck, TriggerKind::Overlay, "<").contains("<+->"));
+        assert!(at(&deck, TriggerKind::Overlay, "<2").starts_with("<2->"));
+        assert_eq!(at(&article, TriggerKind::Overlay, "<"), "");
+    }
+
+    #[test]
+    fn overlay_specifications_trigger_after_their_commands() {
+        for before in ["\\only<", "x \\uncover<2", "\\item<+-", "\\begin{itemize}[<", "\\begin{frame}<2-"] {
+            let trigger = at(Language::Latex, before).map(|(kind, rest)| (kind, rest.to_string()));
+            assert_eq!(trigger.as_ref().map(|(kind, _)| *kind), Some(TriggerKind::Overlay), "{before}");
+            assert!(trigger.unwrap().1.starts_with('<'), "{before}");
+        }
+        for before in ["$a<", "\\only<2>", "\\section<", "% \\only<"] {
+            assert_ne!(at(Language::Latex, before).map(|(kind, _)| kind), Some(TriggerKind::Overlay), "{before}");
+        }
     }
 
     #[test]

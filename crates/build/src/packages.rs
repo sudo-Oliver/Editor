@@ -127,8 +127,29 @@ const PACKAGES: &[Package] = &[
 /// Classes that provide nothing from the table themselves.
 const KNOWN_CLASSES: &[&str] = &["article", "report", "book", "letter", "scrartcl", "scrreprt", "scrbook"];
 
+/// Classes with commands of their own, and the packages they load. Never
+/// suggested as a `\usepackage`.
+const CLASSES: &[Package] = &[package(
+    "beamer",
+    &[
+        "\\frametitle", "\\framesubtitle", "\\pause", "\\only", "\\uncover", "\\onslide", "\\visible", "\\invisible", "\\alt", "\\temporal",
+        "\\alert", "\\structure", "\\usetheme", "\\usecolortheme", "\\usefonttheme", "\\useinnertheme", "\\useoutertheme", "\\setbeamertemplate",
+        "\\setbeamercolor", "\\setbeamerfont", "\\setbeamersize", "\\setbeameroption", "\\titlepage", "\\note", "\\AtBeginSection",
+        "\\AtBeginSubsection", "\\againframe", "\\institute", "\\logo", "\\titlegraphic", "\\insertframenumber",
+        "\\inserttotalframenumber", "\\insertsection", "\\beamerdefaultoverlayspecification", "\\framebreak", "\\action",
+    ],
+    &["frame", "block", "alertblock", "exampleblock", "columns", "column", "overlayarea", "overprint", "onlyenv", "altenv", "actionenv", "visibleenv", "uncoverenv", "invisibleenv", "semiverbatim"],
+    // amsmath, amssymb and amsthm unless `notheorems`, which only makes a hint less likely.
+    &["graphicx", "xcolor", "hyperref", "amsmath", "amssymb", "amsthm"],
+    false,
+)];
+
 fn known(name: &str) -> Option<&'static Package> {
     PACKAGES.iter().find(|package| package.name == name)
+}
+
+fn known_class(name: &str) -> Option<&'static Package> {
+    CLASSES.iter().find(|class| class.name == name)
 }
 
 pub(crate) fn package_for_command(command: &str) -> Option<&'static str> {
@@ -172,11 +193,12 @@ pub enum PackageFinding {
 /// Every package that the project has for certain, or `None` when it may load
 /// more than this table can know.
 fn certainly_loaded(usage: &ProjectUsage) -> Option<HashSet<&'static str>> {
-    if usage.has_own_style_files || usage.classes.is_empty() || !usage.classes.iter().all(|class| KNOWN_CLASSES.contains(&class.as_str())) {
+    let known_class = |class: &String| KNOWN_CLASSES.contains(&class.as_str()) || known_class(class).is_some();
+    if usage.has_own_style_files || usage.classes.is_empty() || !usage.classes.iter().all(known_class) {
         return None;
     }
     let mut loaded = HashSet::new();
-    let mut waiting = Vec::new();
+    let mut waiting: Vec<&Package> = usage.classes.iter().filter_map(|class| self::known_class(class)).collect();
     for name in &usage.packages {
         waiting.push(known(name)?);
     }
@@ -229,7 +251,7 @@ impl Loaded {
         static PROVIDERS: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
         let providers = PROVIDERS.get_or_init(|| {
             let mut providers: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
-            for package in PACKAGES {
+            for package in PACKAGES.iter().chain(CLASSES) {
                 for command in package.commands {
                     providers.entry(command).or_default().push(package.name);
                 }
@@ -237,6 +259,15 @@ impl Loaded {
             providers
         });
         providers.get(command).is_none_or(|packages| packages.iter().any(|package| loaded.contains(package)))
+    }
+
+    /// Whether `environment` works, like `provides` for commands.
+    pub fn provides_environment(&self, environment: &str) -> bool {
+        let Some(loaded) = &self.0 else {
+            return true;
+        };
+        let mut providers = PACKAGES.iter().chain(CLASSES).filter(|package| package.environments.contains(&environment)).peekable();
+        providers.peek().is_none() || providers.any(|package| loaded.contains(package.name))
     }
 }
 
@@ -254,6 +285,7 @@ pub fn check(usage: &ProjectUsage) -> Vec<PackageFinding> {
             for item in items {
                 let provided = PACKAGES
                     .iter()
+                    .chain(CLASSES)
                     .filter(|other| other.commands.contains(item) || other.environments.contains(item))
                     .any(|other| loaded.contains(other.name));
                 if provided || usage.defined.contains(*item) {
@@ -351,8 +383,20 @@ mod tests {
 
     #[test]
     fn silent_about_missing_packages_with_an_unknown_class() {
-        assert_eq!(check(&usage("beamer", &[], &["\\toprule"], &[])), []);
         assert_eq!(check(&usage("mythesis", &[], &["\\toprule"], &[])), []);
+    }
+
+    #[test]
+    fn beamer_is_a_known_class() {
+        assert_eq!(check(&usage("beamer", &[], &["\\toprule"], &[])), [missing("booktabs", "\\toprule")]);
+        // What beamer loads itself needs no hint.
+        assert_eq!(check(&usage("beamer", &[], &["\\includegraphics", "\\textcolor", "\\href", "\\mathbb", "\\pause"], &["align", "proof", "frame"])), []);
+        let deck = loaded(&usage("beamer", &[], &[], &[]));
+        assert!(deck.provides("\\frametitle") && deck.provides_environment("frame") && deck.provides_environment("itemize"));
+        // Beamer's own commands are never suggested to an article, nor as a package.
+        let article = loaded(&usage("article", &[], &[], &[]));
+        assert!(!article.provides("\\frametitle") && !article.provides_environment("frame") && article.provides_environment("itemize"));
+        assert_eq!(check(&usage("article", &[], &["\\pause"], &["frame"])), []);
     }
 
     #[test]
