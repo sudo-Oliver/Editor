@@ -2405,7 +2405,7 @@ impl Workspace {
         self.status = Some(format!("Compiling with {}…", engine.label()).into());
         let frame = frame.filter(|_| active.as_deref() == Some(main.as_path()));
         let tex_folders = build::tex_folders(&root, &self.config);
-        let mut events = self.build.start(BuildRequest { root, main, engine, clean, frame, tex_folders });
+        let mut events = self.build.start(BuildRequest { root, main, engine, clean, frame, tex_folders, handout: false });
         self.addon_build_started(cx);
         self.build_task = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = events.recv().await {
@@ -4125,6 +4125,59 @@ impl Workspace {
         });
     }
 
+    /// Beamer's handout of the deck, built beside it in the output folder
+    /// from a file that sets the class option. The deck's source stays as it is.
+    fn download_handout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(root), Some(main), Some(engine)) = (self.root.clone(), self.pdf_main.clone(), self.engine) else {
+            self.show_notice("There are no slides yet", "Compile the slides, then download the handout.", window, cx);
+            return;
+        };
+        self.start_export(window, cx, async move |this, cx| {
+            if !Self::save_for_export(&this, cx).await {
+                return;
+            }
+            // The deck's own build goes first: both use the same runner.
+            loop {
+                match this.read_with(cx, |this, _| this.building) {
+                    Ok(true) => cx.background_executor().timer(Duration::from_millis(100)).await,
+                    Ok(false) => break,
+                    Err(_) => return,
+                }
+            }
+            show_status(&this, cx, "Building the handout…");
+            let Ok(mut events) = this.update(cx, |this, _| {
+                let tex_folders = build::tex_folders(&root, &this.config);
+                this.build.start(BuildRequest { root: root.clone(), main: main.clone(), engine, clean: false, frame: None, tex_folders, handout: true })
+            }) else {
+                return;
+            };
+            let mut outcome = None;
+            while let Some(event) = events.recv().await {
+                if let BuildEvent::Finished(finished) = event {
+                    outcome = Some(finished);
+                }
+            }
+            let pdf = match outcome {
+                Some(outcome) if outcome.success && outcome.pdf.is_some() => outcome.pdf.unwrap_or_default(),
+                Some(outcome) => {
+                    let reason = outcome.diagnostics.iter().find(|diagnostic| diagnostic.severity == Severity::Error).map(|diagnostic| diagnostic.message.clone());
+                    let detail = reason.unwrap_or_else(|| "LaTeX made no handout.".to_string());
+                    return fail_export(&this, cx, &format!("The handout did not build. {detail}")).await;
+                }
+                None => return show_status(&this, cx, "The handout build was stopped."),
+            };
+            let name = pdf.file_name().map_or_else(|| "handout.pdf".to_string(), |name| name.to_string_lossy().into_owned());
+            let Some(target) = Self::ask_target(&this, cx, root, name).await else {
+                return show_status(&this, cx, "");
+            };
+            let destination = target.clone();
+            match cx.background_spawn(async move { export::copy_pdf(&pdf, &destination) }).await {
+                Ok(()) => show_status(&this, cx, &format!("Handout saved to {}", target.display())),
+                Err(error) => fail_export(&this, cx, &error).await,
+            }
+        });
+    }
+
     /// Saves and builds, and tells whether the build worked.
     async fn rebuild_for_export(this: &WeakEntity<Self>, cx: &mut AsyncWindowContext) -> bool {
         let started = this.update(cx, |this, cx| {
@@ -5658,6 +5711,14 @@ impl Workspace {
         {
             let save = entries.len() - 1;
             entries.insert(save, entry("Convert to UTF-8", "", |this, _, cx| this.with_active(cx, |view, cx| view.convert_to_utf8(cx))));
+        }
+        // Beamer slides also give a handout, one page per frame.
+        if menu == Menu::File
+            && self.pdf_is_deck
+            && matches!(self.engine, Some(Engine::PdfLatex | Engine::LuaLatex))
+            && let Some(pdf) = entries.iter().position(|entry| entry.label == "PDF…")
+        {
+            entries.insert(pdf + 1, entry("Handout (PDF)…", "", |this, window, cx| this.download_handout(window, cx)));
         }
         #[cfg(feature = "collab")]
         self.add_collab_entries(menu, &mut entries);

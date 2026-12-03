@@ -63,8 +63,9 @@ pub(crate) fn remove_orphans(cwd: &Path, output_directory: &Path, current: &str)
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let stem = output_stem(&name)?.to_string();
-            // The frame build belongs to the main file.
-            (stem != current && stem.strip_suffix(crate::frame::JOB_SUFFIX) != Some(current)).then_some((name, stem))
+            // The frame build and the handout belong to the main file.
+            let own = [crate::frame::JOB_SUFFIX, crate::runner::HANDOUT_SUFFIX].iter().any(|suffix| stem.strip_suffix(suffix) == Some(current));
+            (stem != current && !own).then_some((name, stem))
         })
         .collect();
     let mut stems: Vec<String> = outputs.iter().map(|(_, stem)| stem.clone()).collect();

@@ -65,6 +65,17 @@ pub struct BuildRequest {
     pub frame: Option<usize>,
     /// Full paths of folders outside the project where LaTeX also looks.
     pub tex_folders: Vec<PathBuf>,
+    /// Builds Beamer's handout, one page per frame without overlays, as
+    /// `<main>-handout.pdf`. The main file stays as it is.
+    pub handout: bool,
+}
+
+/// The job of a handout is the main file's name with this after it.
+pub(crate) const HANDOUT_SUFFIX: &str = "-handout";
+
+/// The file that builds the handout: the class option first, then the deck.
+pub fn handout_source(main_name: &str) -> String {
+    format!("\\PassOptionsToClass{{handout}}{{beamer}}\n\\input{{{main_name}}}\n")
 }
 
 #[derive(Clone, Debug)]
@@ -196,14 +207,26 @@ async fn build(
         return Some(failure(format!("Cannot create {}: {error}", output_directory.display()), started));
     }
     tidy::keep_out_of_backups(&output_directory);
-    let stem = request.main.file_stem().map_or_else(|| "main".into(), |stem| stem.to_string_lossy().into_owned());
+    let mut stem = request.main.file_stem().map_or_else(|| "main".into(), |stem| stem.to_string_lossy().into_owned());
     tidy::remove_orphans(&cwd, &output_directory, &stem);
-    let input = match request.engine {
+    let mut input = match request.engine {
         Engine::Typst => request.main.strip_prefix(&request.root).unwrap_or(&request.main),
         _ => Path::new(request.main.file_name().unwrap_or_default()),
     }
     .to_string_lossy()
     .into_owned();
+    // A file of its own in the output folder sets the option and reads the deck.
+    if request.handout {
+        if !matches!(request.engine, Engine::PdfLatex | Engine::LuaLatex) {
+            return Some(failure("A handout needs Beamer slides built with pdfLaTeX or LuaLaTeX.".to_string(), started));
+        }
+        stem = format!("{stem}{HANDOUT_SUFFIX}");
+        let source = output_directory.join(format!("{stem}.tex"));
+        if let Err(error) = std::fs::write(&source, handout_source(&input)) {
+            return Some(failure(format!("Cannot write {}: {error}", source.display()), started));
+        }
+        input = format!("{OUTPUT_DIRECTORY}/{stem}.tex");
+    }
 
     let plain = invocation(request.engine, &input, &stem, None, false, false);
     if find_tool(plain.tool).is_none() {
@@ -223,6 +246,7 @@ async fn build(
     }
     // A frame alone needs the deck's last state, for its references and numbers.
     if let Some(line) = request.frame
+        && !request.handout
         && is_latex
         && !request.clean
         && output_directory.join(format!("{stem}.aux")).is_file()
@@ -236,7 +260,7 @@ async fn build(
     if request.clean || matches!(request.engine, Engine::LuaLatex | Engine::Tectonic) {
         preamble::remove_formats(&output_directory, None);
     }
-    let mut format = if request.engine == Engine::PdfLatex && !request.clean {
+    let mut format = if request.engine == Engine::PdfLatex && !request.clean && !request.handout {
         prepare_format(request, &cwd, &output_directory, &input, events, cancelled, group).await?
     } else {
         None
@@ -900,7 +924,7 @@ mod tests {
         let main = root.join("main.typ");
         std::fs::write(&main, "= Hello\n").unwrap();
         let manager = BuildManager::new();
-        let request = BuildRequest { root: root.clone(), main: main.clone(), engine: Engine::Typst, clean: false, frame: None, tex_folders: Vec::new() };
+        let request = BuildRequest { root: root.clone(), main: main.clone(), engine: Engine::Typst, clean: false, frame: None, tex_folders: Vec::new(), handout: false };
 
         let BuildEvent::Finished(outcome) = block_on(finish(manager.start(request.clone()))) else {
             panic!("the build did not finish");
@@ -976,7 +1000,7 @@ mod tests {
         let main = root.join(name);
         std::fs::write(&main, source).unwrap();
         prepare(&root);
-        let request = BuildRequest { root, main, engine, clean, frame: None, tex_folders: Vec::new() };
+        let request = BuildRequest { root, main, engine, clean, frame: None, tex_folders: Vec::new(), handout: false };
         let BuildEvent::Finished(outcome) = block_on(finish(BuildManager::new().start(request))) else {
             panic!("the build did not finish");
         };
@@ -1069,7 +1093,7 @@ mod tests {
 
     fn latex_project_builds(root: &Path, main: &Path, times: usize) -> Vec<BuildOutcome> {
         let manager = BuildManager::new();
-        let request = BuildRequest { root: root.to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false, frame: None, tex_folders: Vec::new() };
+        let request = BuildRequest { root: root.to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false, frame: None, tex_folders: Vec::new(), handout: false };
         (0..times)
             .map(|_| match block_on(finish(manager.start(request.clone()))) {
                 BuildEvent::Finished(outcome) => outcome,
@@ -1149,7 +1173,7 @@ mod tests {
         std::fs::write(&main, "#foo(\n").unwrap();
         std::fs::create_dir_all(root.join(".build")).unwrap();
         std::fs::write(root.join(".build/main.pdf"), "old").unwrap();
-        let request = BuildRequest { root, main, engine: Engine::Typst, clean: false, frame: None, tex_folders: Vec::new() };
+        let request = BuildRequest { root, main, engine: Engine::Typst, clean: false, frame: None, tex_folders: Vec::new(), handout: false };
         let BuildEvent::Finished(outcome) = block_on(finish(BuildManager::new().start(request))) else {
             panic!("the build did not finish");
         };
@@ -1176,7 +1200,7 @@ mod speed {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         for edit in 0..8 {
             std::fs::write(&main, DOCUMENT.replace("EDIT", &format!("edit {edit}"))).unwrap();
-            let request = BuildRequest { root: directory.path().to_path_buf(), main: main.clone(), engine: Engine::PdfLatex, clean: false, frame: None, tex_folders: Vec::new() };
+            let request = BuildRequest { root: directory.path().to_path_buf(), main: main.clone(), engine: Engine::PdfLatex, clean: false, frame: None, tex_folders: Vec::new(), handout: false };
             let mut events = manager.start(request);
             let outcome = runtime.block_on(async {
                 let mut outcome = None;
@@ -1201,9 +1225,15 @@ mod direct_latex {
         compile_frame(manager, main, None)
     }
 
+    fn request_for(main: &Path, frame: Option<usize>) -> BuildRequest {
+        BuildRequest { root: main.parent().unwrap().to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false, frame, tex_folders: Vec::new(), handout: false }
+    }
+
     fn compile_frame(manager: &BuildManager, main: &Path, frame: Option<usize>) -> BuildOutcome {
-        let request = BuildRequest { root: main.parent().unwrap().to_path_buf(), main: main.to_path_buf(), engine: Engine::PdfLatex, clean: false, frame, tex_folders: Vec::new() };
-        let mut events = manager.start(request);
+        finish(manager.start(request_for(main, frame)))
+    }
+
+    fn finish(mut events: mpsc::Receiver<BuildEvent>) -> BuildOutcome {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let mut outcome = None;
@@ -1229,6 +1259,31 @@ mod direct_latex {
     /// Needs MacTeX and poppler: cargo test -p build direct_latex -- --ignored
     #[test]
     #[ignore]
+    fn a_handout_has_one_page_per_frame_and_leaves_the_source_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("talk.tex");
+        let source = "\\documentclass{beamer}\n\\begin{document}\n\\begin{frame}{Steps}\n\\only<1>{First}\\only<2>{Second}\\only<3>{Third}\n\\end{frame}\n\\begin{frame}{End}\nDone\n\\end{frame}\n\\end{document}\n";
+        std::fs::write(&main, source).unwrap();
+        let manager = BuildManager::new();
+        let deck = compile(&manager, &main);
+        assert!(deck.success, "{:?}", deck.diagnostics);
+        let request = BuildRequest { handout: true, ..request_for(&main, None) };
+        let handout = finish(manager.start(request));
+        assert!(handout.success, "{:?}", handout.diagnostics);
+        let pdf = handout.pdf.unwrap();
+        assert_eq!(pdf.file_name().unwrap(), "talk-handout.pdf");
+        assert_eq!(pdf_text(&pdf).matches('\u{c}').count(), 2);
+        // Beamer shows every overlay on a handout's page.
+        assert!(["First", "Second", "Third"].iter().all(|step| pdf_text(&pdf).contains(step)));
+        assert_eq!(pdf_text(deck.pdf.as_ref().unwrap()).matches('\u{c}').count(), 4);
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), source);
+        // The deck's next build keeps the handout.
+        assert!(compile(&manager, &main).success);
+        assert!(pdf.is_file());
+    }
+
+    #[test]
+    #[ignore]
     fn a_theme_in_a_shared_folder_is_found() {
         let directory = tempfile::tempdir().unwrap();
         let (deck, theme) = (directory.path().join("lecture-1"), directory.path().join("lecture-theme"));
@@ -1240,7 +1295,7 @@ mod direct_latex {
         let manager = BuildManager::new();
         let alone = compile(&manager, &main);
         assert!(!alone.success, "the theme is only in the shared folder");
-        let request = |frame| BuildRequest { root: deck.clone(), main: main.clone(), engine: Engine::PdfLatex, clean: false, frame, tex_folders: vec![theme.clone()] };
+        let request = |frame| BuildRequest { root: deck.clone(), main: main.clone(), engine: Engine::PdfLatex, clean: false, frame, tex_folders: vec![theme.clone()], handout: false };
         for frame in [None, None, Some(4)] {
             let outcome = match block_on_finish(manager.start(request(frame))) {
                 Some(outcome) => outcome,
