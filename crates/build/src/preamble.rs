@@ -129,6 +129,12 @@ impl Preamble {
         };
         let name = self.name();
         let own = [format!("{name}.fmt"), format!("{name}.log"), format!("{name}.fls"), format!("{name}.inputs")];
+        // Beamer's preamble makes PDF objects, so pdfTeX opens a PDF that stays
+        // empty. Pages in it would mean the preamble typeset something.
+        let empty_pdf = self.directory.join(format!("{name}.pdf"));
+        if fs::metadata(&empty_pdf).is_ok_and(|metadata| metadata.len() == 0) {
+            fs::remove_file(&empty_pdf).ok();
+        }
         entries.flatten().any(|entry| {
             let is_own = own.iter().any(|file| entry.file_name() == file.as_str());
             let is_new = entry.metadata().and_then(|metadata| metadata.modified()).is_ok_and(|time| time >= started);

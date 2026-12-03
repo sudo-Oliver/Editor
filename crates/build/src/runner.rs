@@ -1421,6 +1421,39 @@ mod direct_latex {
         assert!(compile(&BuildManager::new(), &main).success);
     }
 
+    /// A lecture of 60 frames with steps and drawings: a full build after an
+    /// edit, against the frame alone.
+    #[test]
+    #[ignore = "prints a timing, run with --ignored --nocapture"]
+    fn deck_build_timing() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().canonicalize().unwrap().join("main.tex");
+        let frames: String = (0..60)
+            .map(|index| {
+                let section = if index % 10 == 0 { format!("\\section{{Part {index}}}\n") } else { String::new() };
+                format!("{section}\\begin{{frame}}{{Slide {index}}}\n\\begin{{itemize}}[<+->]\\item One $x^{index}$ \\item Two \\item Three\\end{{itemize}}\n\\begin{{tikzpicture}}\\draw (0,0) circle ({});\\end{{tikzpicture}}\n\\end{{frame}}\n", 1 + index % 3)
+            })
+            .collect();
+        let deck = |extra: &str| format!("\\documentclass{{beamer}}\n\\usetheme{{Madrid}}\n\\usepackage{{tikz}}\n\\title{{Lecture}}\n\\begin{{document}}\n\\begin{{frame}}\\titlepage\\end{{frame}}\n\\begin{{frame}}{{Outline}}\\tableofcontents\\end{{frame}}\n{frames}{extra}\\end{{document}}\n");
+        let manager = BuildManager::new();
+        std::fs::write(&main, deck("")).unwrap();
+        for _ in 0..3 {
+            assert!(compile(&manager, &main).success);
+        }
+        let line = deck("").lines().position(|line| line.contains("Slide 30")).unwrap();
+        for round in 0..3 {
+            std::fs::write(&main, deck(&format!("% edit {round}\n"))).unwrap();
+            let started = Instant::now();
+            assert!(compile(&manager, &main).success);
+            let full = started.elapsed();
+            let started = Instant::now();
+            let outcome = compile_frame(&manager, &main, Some(line));
+            assert!(outcome.success && outcome.frame.is_some());
+            assert!(std::fs::read_dir(directory.path().join(OUTPUT_DIRECTORY)).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().ends_with(".fmt")));
+            println!("full {:.0} ms, frame {:.0} ms", full.as_secs_f64() * 1e3, started.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+
     fn synctex_inputs(path: &Path) -> String {
         let output = std::process::Command::new("gunzip").arg("-c").arg(path).output().unwrap();
         String::from_utf8_lossy(&output.stdout).lines().filter(|line| line.starts_with("Input:")).collect::<Vec<_>>().join("\n")
