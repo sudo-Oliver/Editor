@@ -6,9 +6,9 @@ use std::{
 };
 
 use gpui::{
-    Bounds, ClipboardItem, Context, Corners, EventEmitter, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, Render, RenderImage, ScrollEvent, Task, Window, canvas, div, fill,
-    point, prelude::*, px, rgba, size,
+    BorderStyle, Bounds, ClipboardItem, Context, Corners, EventEmitter, FocusHandle, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Render, RenderImage, ScrollEvent, Task,
+    Window, canvas, div, fill, point, prelude::*, px, quad, rgba, size,
 };
 use pdf::{LinkTarget, PageContent, PageRequest, PdfEvent, PdfWorker, Recolor, Rect};
 use synctex::PdfLocation;
@@ -50,7 +50,30 @@ pub enum PdfViewEvent {
     /// A secondary click at a position in PDF points on a zero-based page.
     BackwardSearch { page: usize, x: f32, y: f32 },
     Failed(String),
+    /// The talk went to another slide, by a key, a click or a link.
+    SlideTurned(usize),
+    /// Where the laser pointer is on a slide in PDF points, or None once it left.
+    Pointer(Option<(usize, f32, f32)>),
 }
+
+/// Which part of a page shows as the slide. Beamer's notes on a second screen
+/// put the slide on the left half of a page and its notes on the right.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Half {
+    #[default]
+    Whole,
+    Left,
+    Right,
+}
+
+/// Pages at least this much wider than tall hold a slide and its notes side by side.
+const NOTES_BESIDE_RATIO: f32 = 2.2;
+/// Space around the thumbnails of the overview.
+const GRID_GAP: f32 = 16.0;
+/// The width a thumbnail of the overview aims for.
+const GRID_CELL: f32 = 280.0;
+const LASER_RADIUS: f32 = 9.0;
+const LASER_COLOR: u32 = 0xff3b30ee;
 
 struct PageImage {
     image: Arc<RenderImage>,
@@ -59,7 +82,11 @@ struct PageImage {
 }
 
 struct PaintList {
-    pages: Vec<(Bounds<Pixels>, Option<Arc<RenderImage>>)>,
+    /// Each page, where its part on screen is cut out, and its image.
+    pages: Vec<(Bounds<Pixels>, Bounds<Pixels>, Option<Arc<RenderImage>>)>,
+    /// The slide picked in the overview.
+    chosen: Option<Bounds<Pixels>>,
+    laser: Option<gpui::Point<Pixels>>,
     selection: Vec<Bounds<Pixels>>,
     hovered_link: Option<Bounds<Pixels>>,
     highlight: Option<Bounds<Pixels>>,
@@ -163,6 +190,20 @@ pub struct PdfView {
     slide_place: (f32, f32),
     slide_scroll: f32,
     slide_turned_at: Option<Instant>,
+    /// The part of the page that shows as the slide.
+    half: Half,
+    /// Shows slides only, as the next slide of the presenter view: no keys, no clicks.
+    passive: bool,
+    /// The color that hides the slides, for a black or white screen.
+    blank: Option<u32>,
+    /// The mouse moves the laser pointer.
+    laser_mode: bool,
+    laser: Option<(usize, f32, f32)>,
+    /// The slide a talk was on when its overview opened, while it shows.
+    overview: Option<usize>,
+    overview_reveal: bool,
+    /// The digits of a slide number to go to.
+    typed: String,
 }
 
 impl EventEmitter<PdfViewEvent> for PdfView {}
@@ -208,6 +249,14 @@ impl PdfView {
             slide_place: (0.0, 0.0),
             slide_scroll: 0.0,
             slide_turned_at: None,
+            half: Half::Whole,
+            passive: false,
+            blank: None,
+            laser_mode: false,
+            laser: None,
+            overview: None,
+            overview_reveal: false,
+            typed: String::new(),
         };
         match PdfWorker::spawn(&library_directory()) {
             Ok((worker, mut events)) => {
@@ -352,9 +401,16 @@ impl PdfView {
             self.press = None;
             self.hovered_link = None;
             self.slide_scroll = 0.0;
-        } else if !self.slide_view {
-            (self.zoom, self.fit_width) = self.before_present;
-            self.pending_scroll = Some(ScrollRequest { page: self.present_page, y: 0.0, placement: Placement::Top(PAGE_GAP) });
+        } else {
+            self.overview = None;
+            self.blank = None;
+            self.laser_mode = false;
+            self.laser = None;
+            self.typed.clear();
+            if !self.slide_view {
+                (self.zoom, self.fit_width) = self.before_present;
+                self.pending_scroll = Some(ScrollRequest { page: self.present_page, y: 0.0, placement: Placement::Top(PAGE_GAP) });
+            }
         }
         self.presenting = on;
         self.scroll_animation = None;
@@ -387,9 +443,158 @@ impl PdfView {
     fn turn_slide(&mut self, forward: bool, cx: &mut Context<Self>) {
         let last = self.pages.len().saturating_sub(1);
         let page = if forward { (self.present_page + 1).min(last) } else { self.present_page.saturating_sub(1) };
-        if page != self.present_page {
+        // In the overview the keys only pick a slide, the talk stays on its own.
+        if self.overview.is_some() {
             self.present_page = page;
+            self.overview_reveal = true;
             cx.notify();
+            return;
+        }
+        self.show_slide(page, cx);
+    }
+
+    /// Goes to a slide and tells the talk, which the other screens follow.
+    pub fn show_slide(&mut self, page: usize, cx: &mut Context<Self>) {
+        if page >= self.pages.len() || page == self.present_page {
+            return;
+        }
+        self.present_page = page;
+        self.typed.clear();
+        cx.notify();
+        if self.presenting {
+            cx.emit(PdfViewEvent::SlideTurned(page));
+        }
+    }
+
+    /// Beamer's notes on a second screen give pages twice as wide as a slide.
+    pub fn notes_beside(&self) -> bool {
+        self.pages.first().is_some_and(|(width, height)| notes_page(*width, *height))
+    }
+
+    fn shown_half(&self) -> Half {
+        match self.half {
+            Half::Whole if self.presenting && self.notes_beside() => Half::Left,
+            half => half,
+        }
+    }
+
+    /// The size of the slide on a page, which is half of it beside notes.
+    fn slide_size(&self, page: usize) -> (f32, f32) {
+        let (width, height) = self.pages[page];
+        if self.shown_half() == Half::Whole { (width, height) } else { (width / 2.0, height) }
+    }
+
+    /// Where the slide starts on its page, in PDF points from the left.
+    fn half_offset(&self, page: usize) -> f32 {
+        if self.shown_half() == Half::Right { self.pages[page].0 / 2.0 } else { 0.0 }
+    }
+
+    pub fn set_half(&mut self, half: Half, cx: &mut Context<Self>) {
+        if self.half != half {
+            self.half = half;
+            cx.notify();
+        }
+    }
+
+    pub fn set_passive(&mut self, passive: bool) {
+        self.passive = passive;
+    }
+
+    pub fn set_blank(&mut self, blank: Option<u32>, cx: &mut Context<Self>) {
+        if self.blank != blank {
+            self.blank = blank;
+            cx.notify();
+        }
+    }
+
+    pub fn blank(&self) -> Option<u32> {
+        self.blank
+    }
+
+    pub fn laser_mode(&self) -> bool {
+        self.laser_mode
+    }
+
+    fn toggle_laser(&mut self, cx: &mut Context<Self>) {
+        self.laser_mode = !self.laser_mode;
+        if !self.laser_mode && self.laser.take().is_some() {
+            cx.emit(PdfViewEvent::Pointer(None));
+        }
+        cx.notify();
+    }
+
+    /// The laser pointer of another screen of the talk.
+    pub fn set_laser(&mut self, laser: Option<(usize, f32, f32)>, cx: &mut Context<Self>) {
+        if self.laser != laser {
+            self.laser = laser;
+            cx.notify();
+        }
+    }
+
+    fn toggle_overview(&mut self, cx: &mut Context<Self>) {
+        if self.overview.is_some() {
+            self.close_overview(false, cx);
+        } else if self.presenting && !self.pages.is_empty() {
+            self.overview = Some(self.present_page);
+            self.overview_reveal = true;
+            self.typed.clear();
+            self.zoomed_at = Some(Instant::now());
+            self.schedule_settle(cx);
+            cx.notify();
+        }
+    }
+
+    /// Closes the overview, going to the slide picked in it, or back to where the talk was.
+    fn close_overview(&mut self, go: bool, cx: &mut Context<Self>) {
+        let Some(from) = self.overview.take() else {
+            return;
+        };
+        let picked = self.present_page;
+        self.present_page = from;
+        if go {
+            self.show_slide(picked, cx);
+        }
+        self.zoomed_at = Some(Instant::now());
+        self.schedule_settle(cx);
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.presenting || self.passive || event.keystroke.modifiers.modified() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && self.overview.is_none() {
+            if self.typed.len() < 4 {
+                self.typed.push_str(key);
+                cx.notify();
+            }
+            cx.stop_propagation();
+        } else if key == "backspace" && !self.typed.is_empty() {
+            self.typed.pop();
+            cx.notify();
+            cx.stop_propagation();
+        } else if key == "enter" {
+            if self.overview.is_some() {
+                self.close_overview(true, cx);
+            } else if let Ok(number) = self.typed.parse::<usize>() {
+                self.typed.clear();
+                self.show_slide(number.clamp(1, self.pages.len().max(1)) - 1, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    /// Escape closes the overview or the slide number first, and only then the talk.
+    fn on_escape(&mut self, cx: &mut Context<Self>) {
+        if self.overview.is_some() {
+            self.close_overview(false, cx);
+        } else if !self.typed.is_empty() {
+            self.typed.clear();
+            cx.notify();
+        } else {
+            cx.propagate();
         }
     }
 
@@ -537,6 +742,11 @@ impl PdfView {
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(theme::code_line_height()));
+        if self.overview.is_some() {
+            self.scroll.y -= delta.y;
+            cx.notify();
+            return;
+        }
         if self.one_page() {
             if self.slide_turned_at.is_some_and(|at| at.elapsed() < SLIDE_PAUSE) {
                 return;
@@ -576,20 +786,19 @@ impl PdfView {
         Some((last, top - self.pages[last].1 * self.zoom - PAGE_GAP))
     }
 
-    /// None during a talk, where the pages are not where scrolling puts them.
     fn page_point(&self, position: gpui::Point<Pixels>) -> Option<PagePoint> {
-        if self.presenting {
-            return None;
-        }
         let bounds = self.bounds?;
-        if self.slide_view {
+        if self.overview.is_some() {
+            return self.grid_point(position);
+        }
+        if self.one_page() {
             let page = self.present_page.min(self.pages.len().checked_sub(1)?);
             let (left, top) = self.slide_place;
             let x = (f32::from(position.x - bounds.left()) - left) / self.zoom;
             let y = (f32::from(position.y - bounds.top()) - top) / self.zoom;
-            let (width, height) = self.pages[page];
+            let (width, height) = self.slide_size(page);
             let inside = x >= 0.0 && x <= width && y >= 0.0 && y <= height;
-            return Some(PagePoint { page, x, y, inside });
+            return Some(PagePoint { page, x: x + self.half_offset(page), y, inside });
         }
         let content_x = f32::from(position.x - bounds.left() + self.scroll.x);
         let content_y = f32::from(position.y - bounds.top() + self.scroll.y);
@@ -629,10 +838,22 @@ impl PdfView {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.passive {
+            return;
+        }
         window.focus(&self.focus, cx);
         let Some(point) = self.page_point(event.position) else {
             return;
         };
+        // A click in a talk follows a link or turns the slide, on release.
+        if self.presenting {
+            if point.inside && self.overview.is_none() {
+                self.request_content(point.page);
+            }
+            let link = if point.inside && self.overview.is_none() { self.link_at(&point) } else { None };
+            self.press = Some(Press { position: event.position, point, link, moved: false });
+            return;
+        }
         if event.modifiers.secondary(cx) {
             if point.inside {
                 cx.emit(PdfViewEvent::BackwardSearch { page: point.page, x: point.x, y: point.y });
@@ -646,9 +867,27 @@ impl PdfView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.passive {
+            return;
+        }
         let Some(point) = self.page_point(event.position) else {
             return;
         };
+        if self.overview.is_some() {
+            return;
+        }
+        if self.laser_mode {
+            let laser = point.inside.then_some((point.page, point.x, point.y));
+            if self.laser != laser {
+                self.laser = laser;
+                cx.emit(PdfViewEvent::Pointer(laser));
+                cx.notify();
+            }
+        }
+        // A talk selects no text.
+        if event.pressed_button == Some(MouseButton::Left) && self.presenting {
+            return;
+        }
         if event.pressed_button == Some(MouseButton::Left) {
             self.drag(event.position, point, cx);
             return;
@@ -692,11 +931,18 @@ impl PdfView {
         if press.moved {
             return;
         }
+        if self.overview.is_some() {
+            self.present_page = press.point.page;
+            self.close_overview(true, cx);
+            return;
+        }
         let target = press.link.and_then(|link| {
             Some(self.content.get(&press.point.page)?.links.get(link)?.target.clone())
         });
-        if let Some(target) = target {
-            self.open_link(target, cx);
+        match target {
+            Some(target) => self.open_link(target, cx),
+            None if self.presenting => self.turn_slide(true, cx),
+            None => {}
         }
     }
 
@@ -706,6 +952,10 @@ impl PdfView {
                 if let Some(position) = self.view_position() {
                     self.forward.clear();
                     push_position(&mut self.back, position);
+                }
+                if self.one_page() {
+                    self.show_slide(page, cx);
+                    return;
                 }
                 let placement = Placement::Top(if y.is_some() { LINK_MARGIN } else { PAGE_GAP });
                 self.pending_scroll = Some(ScrollRequest { page, y: y.unwrap_or(0.0), placement });
@@ -811,7 +1061,18 @@ impl PdfView {
             window.drop_image(image).ok();
         }
         if self.pages.is_empty() {
-            return PaintList { pages: Vec::new(), selection: Vec::new(), hovered_link: None, highlight: None, marked: Vec::new() };
+            return PaintList {
+                pages: Vec::new(),
+                chosen: None,
+                laser: None,
+                selection: Vec::new(),
+                hovered_link: None,
+                highlight: None,
+                marked: Vec::new(),
+            };
+        }
+        if self.overview.is_some() {
+            return self.prepare_grid(bounds, window);
         }
         if self.one_page() {
             return self.prepare_slide(bounds, window);
@@ -848,17 +1109,15 @@ impl PdfView {
                 bounds.left() + px(self.page_left(page, bounds.size.width)) - self.scroll.x,
                 bounds.top() + px(top) - self.scroll.y,
             );
-            paint.push((
-                Bounds::new(origin, size(px(width), px(height))),
-                self.images.get(&page).map(|image| image.image.clone()),
-            ));
+            let page_bounds = Bounds::new(origin, size(px(width), px(height)));
+            paint.push((page_bounds, page_bounds, self.images.get(&page).map(|image| image.image.clone())));
             self.decorate(page, origin, &mut selection_bounds, &mut hovered_link, &mut highlight, &mut marked);
         }
 
         let first = visible.first().copied().unwrap_or(0);
         let last = visible.last().copied().unwrap_or(0);
         self.keep_near(first, last, window.scale_factor());
-        PaintList { pages: paint, selection: selection_bounds, hovered_link, highlight, marked }
+        PaintList { pages: paint, chosen: None, laser: None, selection: selection_bounds, hovered_link, highlight, marked }
     }
 
     fn prepare_slide(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> PaintList {
@@ -870,19 +1129,86 @@ impl PdfView {
         let page = self.present_page.min(self.pages.len() - 1);
         self.present_page = page;
         let viewport = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        let (zoom, left, top) = fit_page(self.pages[page], viewport);
+        let (width, height) = self.slide_size(page);
+        let (zoom, left, top) = fit_page((width, height), viewport);
         self.zoom = zoom;
         self.slide_place = (left, top);
-        let (width, height) = self.pages[page];
         let origin = point(bounds.left() + px(left), bounds.top() + px(top));
         let slide = Bounds::new(origin, size(px(width * zoom), px(height * zoom)));
+        // Beside notes the whole page is drawn and cut to its half.
+        let page_origin = point(origin.x - px(self.half_offset(page) * zoom), origin.y);
+        let (page_width, page_height) = self.pages[page];
+        let page_bounds = Bounds::new(page_origin, size(px(page_width * zoom), px(page_height * zoom)));
         let image = self.images.get(&page).map(|image| image.image.clone());
         let (mut selection, mut hovered_link, mut highlight, mut marked) = (Vec::new(), None, None, Vec::new());
         if !self.presenting {
-            self.decorate(page, origin, &mut selection, &mut hovered_link, &mut highlight, &mut marked);
+            self.decorate(page, page_origin, &mut selection, &mut hovered_link, &mut highlight, &mut marked);
         }
+        let laser = self
+            .laser
+            .filter(|(laser_page, _, _)| *laser_page == page)
+            .map(|(_, x, y)| point(page_origin.x + px(x * zoom), page_origin.y + px(y * zoom)));
         self.keep_near(page, page, window.scale_factor());
-        PaintList { pages: vec![(slide, image)], selection, hovered_link, highlight, marked }
+        PaintList { pages: vec![(page_bounds, slide, image)], chosen: None, laser, selection, hovered_link, highlight, marked }
+    }
+
+    /// Columns, the size of a thumbnail and its zoom in the overview of a talk.
+    fn grid(&self, view_width: f32) -> (usize, f32, f32, f32) {
+        grid_layout(view_width, self.slide_size(0))
+    }
+
+    fn grid_point(&self, position: gpui::Point<Pixels>) -> Option<PagePoint> {
+        let bounds = self.bounds?;
+        let (columns, cell_width, cell_height, _) = self.grid(f32::from(bounds.size.width));
+        let x = f32::from(position.x - bounds.left());
+        let y = f32::from(position.y - bounds.top() + self.scroll.y);
+        let page = grid_cell(x, y, columns, cell_width, cell_height)?;
+        (page < self.pages.len()).then_some(PagePoint { page, x: 0.0, y: 0.0, inside: true })
+    }
+
+    /// The overview of a talk: every slide as a thumbnail, rendered only once it shows.
+    fn prepare_grid(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> PaintList {
+        let (columns, cell_width, cell_height, zoom) = self.grid(f32::from(bounds.size.width));
+        self.zoom = zoom;
+        self.scroll_animation = None;
+        let count = self.pages.len();
+        self.present_page = self.present_page.min(count - 1);
+        let row_height = cell_height + GRID_GAP;
+        let view_height = f32::from(bounds.size.height);
+        let content_height = count.div_ceil(columns) as f32 * row_height + GRID_GAP;
+        if std::mem::take(&mut self.overview_reveal) {
+            let top = GRID_GAP + (self.present_page / columns) as f32 * row_height;
+            let scroll = f32::from(self.scroll.y);
+            if top < scroll || top + cell_height > scroll + view_height {
+                self.scroll.y = px(top - (view_height - cell_height) / 2.0);
+            }
+        }
+        self.scroll.x = px(0.);
+        self.scroll.y = self.scroll.y.clamp(px(0.), px((content_height - view_height).max(0.0)));
+        let scroll = f32::from(self.scroll.y);
+        let first_row = ((scroll - GRID_GAP) / row_height).floor().max(0.0) as usize;
+        let last_row = ((scroll + view_height) / row_height).floor() as usize;
+        let first = (first_row * columns).min(count - 1);
+        let last = ((last_row + 1) * columns).min(count) - 1;
+        let mut pages = Vec::new();
+        let mut chosen = None;
+        for page in first..=last {
+            let (row, column) = (page / columns, page % columns);
+            let origin = point(
+                bounds.left() + px(GRID_GAP + column as f32 * (cell_width + GRID_GAP)),
+                bounds.top() + px(GRID_GAP + row as f32 * row_height - scroll),
+            );
+            let cell = Bounds::new(origin, size(px(cell_width), px(cell_height)));
+            let (page_width, page_height) = self.pages[page];
+            let page_origin = point(origin.x - px(self.half_offset(page) * zoom), origin.y);
+            let page_bounds = Bounds::new(page_origin, size(px(page_width * zoom), px(page_height * zoom)));
+            pages.push((page_bounds, cell, self.images.get(&page).map(|image| image.image.clone())));
+            if page == self.present_page {
+                chosen = Some(cell);
+            }
+        }
+        self.keep_near(first, last, window.scale_factor());
+        PaintList { pages, chosen, laser: None, selection: Vec::new(), hovered_link: None, highlight: None, marked: Vec::new() }
     }
 
     /// The selection, the link under the pointer, the flash and the mark of a
@@ -1050,6 +1376,8 @@ impl Render for PdfView {
         let has_pages = !self.pages.is_empty();
         let over_link = self.hovered_link.is_some();
         let presenting = self.presenting;
+        let blank = self.blank.filter(|_| presenting && self.overview.is_none());
+        let typed = (!self.typed.is_empty()).then(|| format!("Go to slide {}", self.typed));
         // The keys that turn slides in a talk turn them in the slide view too.
         let one_page = self.one_page();
         div()
@@ -1066,6 +1394,17 @@ impl Render for PdfView {
             .on_action(cx.listener(|this, _: &actions::PdfForward, _, cx| this.go_forward(cx)))
             .on_action(cx.listener(|this, _: &actions::PdfNextPage, _, cx| this.turn_slide(true, cx)))
             .on_action(cx.listener(|this, _: &actions::PdfPreviousPage, _, cx| this.turn_slide(false, cx)))
+            .when(presenting && !self.passive, |element| {
+                element
+                    .on_key_down(cx.listener(Self::on_key_down))
+                    .on_action(cx.listener(|this, _: &actions::FirstSlide, _, cx| this.show_slide(0, cx)))
+                    .on_action(cx.listener(|this, _: &actions::LastSlide, _, cx| {
+                        this.show_slide(this.pages.len().saturating_sub(1), cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::SlideOverview, _, cx| this.toggle_overview(cx)))
+                    .on_action(cx.listener(|this, _: &actions::LaserPointer, _, cx| this.toggle_laser(cx)))
+                    .on_action(cx.listener(|this, _: &actions::ExitPresentation, _, cx| this.on_escape(cx)))
+            })
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1084,15 +1423,25 @@ impl Render for PdfView {
                     move |bounds, window, cx| view.update(cx, |view, _| view.prepare_paint(bounds, window)),
                     |bounds, list, window, _| {
                         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                            for (page, image) in list.pages {
-                                match image {
+                            for (page, shown, image) in list.pages {
+                                window.with_content_mask(Some(gpui::ContentMask { bounds: shown }), |window| match image {
                                     Some(image) => {
-                                        window
-                                            .paint_image(bounds, page, Corners::default(), image, 0, false)
-                                            .ok();
+                                        window.paint_image(shown, page, Corners::default(), image, 0, false).ok();
                                     }
-                                    None => window.paint_quad(fill(page, theme::color(0xffffff))),
-                                }
+                                    None => window.paint_quad(fill(shown, theme::color(0xffffff))),
+                                });
+                            }
+                            if let Some(chosen) = list.chosen {
+                                let around = chosen.dilate(px(3.));
+                                let accent = theme::color(theme::palette().accent);
+                                window.paint_quad(quad(around, px(4.), gpui::transparent_black(), px(3.), accent, BorderStyle::default()));
+                            }
+                            if let Some(laser) = list.laser {
+                                let dot = Bounds::new(
+                                    point(laser.x - px(LASER_RADIUS), laser.y - px(LASER_RADIUS)),
+                                    size(px(LASER_RADIUS * 2.0), px(LASER_RADIUS * 2.0)),
+                                );
+                                window.paint_quad(quad(dot, px(LASER_RADIUS), rgba(LASER_COLOR), px(0.), gpui::transparent_black(), BorderStyle::default()));
                             }
                             for rect in list.selection {
                                 window.paint_quad(fill(rect, rgba(SELECTION_COLOR)));
@@ -1111,6 +1460,22 @@ impl Render for PdfView {
                 )
                 .size_full(),
             )
+            .when_some(blank, |element, blank| {
+                element.child(div().absolute().top_0().left_0().size_full().bg(rgba(blank)))
+            })
+            .when_some(typed, |element, typed| {
+                element.child(
+                    div().absolute().bottom(px(24.)).left_0().right_0().flex().justify_center().child(
+                        div()
+                            .px(px(14.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .bg(rgba(0x2b2b2bdd))
+                            .text_color(theme::color(0xffffff))
+                            .child(typed),
+                    ),
+                )
+            })
             .when_some(message, |element, message| {
                 element.child(
                     div()
@@ -1129,9 +1494,65 @@ impl Render for PdfView {
     }
 }
 
+/// A page of Beamer's notes on a second screen: the slide and its notes side by side.
+fn notes_page(width: f32, height: f32) -> bool {
+    height > 0.0 && width / height >= NOTES_BESIDE_RATIO
+}
+
+/// Columns, cell width, cell height and zoom of the overview for a slide size.
+fn grid_layout(view_width: f32, (width, height): (f32, f32)) -> (usize, f32, f32, f32) {
+    let columns = ((view_width - GRID_GAP) / (GRID_CELL + GRID_GAP)).floor().clamp(2.0, 8.0) as usize;
+    let cell_width = ((view_width - GRID_GAP * (columns + 1) as f32) / columns as f32).max(1.0);
+    let zoom = cell_width / width.max(1.0);
+    (columns, cell_width, height * zoom, zoom)
+}
+
+/// The slide under a point of the overview, none in the gaps between them.
+fn grid_cell(x: f32, y: f32, columns: usize, cell_width: f32, cell_height: f32) -> Option<usize> {
+    let (x, y) = (x - GRID_GAP, y - GRID_GAP);
+    if x < 0.0 || y < 0.0 {
+        return None;
+    }
+    let (column, row) = ((x / (cell_width + GRID_GAP)) as usize, (y / (cell_height + GRID_GAP)) as usize);
+    let inside = x - column as f32 * (cell_width + GRID_GAP) <= cell_width && y - row as f32 * (cell_height + GRID_GAP) <= cell_height;
+    (inside && column < columns).then_some(row * columns + column)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_pages_are_told_from_wide_slides() {
+        // Beamer's 4:3 and 16:9 slides, and the same with notes on the second screen.
+        assert!(!notes_page(364.2, 273.2));
+        assert!(!notes_page(455.2, 256.1));
+        assert!(notes_page(728.5, 273.2));
+        assert!(notes_page(910.4, 256.1));
+        assert!(!notes_page(100.0, 0.0));
+    }
+
+    #[test]
+    fn the_overview_fills_the_width_and_finds_the_slide_clicked() {
+        let (columns, cell_width, cell_height, zoom) = grid_layout(1200.0, (400.0, 300.0));
+        assert_eq!(columns, 4);
+        assert!((GRID_GAP * 5.0 + cell_width * 4.0 - 1200.0).abs() < 0.01);
+        assert!((cell_height - 300.0 * zoom).abs() < 0.01);
+        // A narrow view still shows two columns, a wide one at most eight.
+        assert_eq!(grid_layout(300.0, (400.0, 300.0)).0, 2);
+        assert_eq!(grid_layout(10_000.0, (400.0, 300.0)).0, 8);
+        let at = |column: usize, row: usize| {
+            (GRID_GAP + column as f32 * (cell_width + GRID_GAP) + 5.0, GRID_GAP + row as f32 * (cell_height + GRID_GAP) + 5.0)
+        };
+        let (x, y) = at(0, 0);
+        assert_eq!(grid_cell(x, y, columns, cell_width, cell_height), Some(0));
+        let (x, y) = at(3, 2);
+        assert_eq!(grid_cell(x, y, columns, cell_width, cell_height), Some(11));
+        // The gaps and the margin choose nothing.
+        assert_eq!(grid_cell(GRID_GAP / 2.0, 50.0, columns, cell_width, cell_height), None);
+        assert_eq!(grid_cell(GRID_GAP + cell_width + GRID_GAP / 2.0, 50.0, columns, cell_width, cell_height), None);
+        assert_eq!(grid_cell(1199.0 + cell_width, 50.0, columns, cell_width, cell_height), None);
+    }
 
     #[test]
     fn a_slide_fits_whole_and_sits_in_the_middle() {

@@ -48,6 +48,7 @@ use crate::{
     keymap::{self, Keymap},
     markdown_preview::{MarkdownPreview, MarkdownPreviewEvent},
     pdf_view::{PdfView, PdfViewEvent, ZOOM_STEP},
+    presenter::{self, Talk, TalkEvent, TalkWindow},
     nvim_themes, package_commands,
     picker::{self, FontSlot, Picker, PickerItem, PickerKind},
     package_check::{self, PackageHint},
@@ -197,6 +198,15 @@ struct PresentState {
 
 /// How long the exit button of a talk stays after the mouse stops.
 const PRESENT_CONTROLS_TIME: Duration = Duration::from_secs(2);
+
+/// A talk on two screens, in windows of its own.
+struct TalkState {
+    talk: Entity<Talk>,
+    windows: Vec<gpui::WindowHandle<TalkWindow>>,
+    /// The deck the talk shows, to remember its last slide.
+    document: Option<PathBuf>,
+    _subscriptions: Vec<Subscription>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
@@ -514,6 +524,7 @@ pub struct Workspace {
     logo_hovered: bool,
     _home_subscription: Subscription,
     presenting: Option<PresentState>,
+    talk: Option<TalkState>,
     show_logs: bool,
     show_outline: bool,
     file_panel_width: Pixels,
@@ -675,6 +686,7 @@ impl Workspace {
         let pdf_subscription = cx.subscribe_in(&pdf, window, |this, _, event, window, cx| match event {
             PdfViewEvent::BackwardSearch { page, x, y } => this.backward_search(*page, *x, *y, window, cx),
             PdfViewEvent::Failed(message) => this.set_status(message.clone(), cx),
+            PdfViewEvent::SlideTurned(_) | PdfViewEvent::Pointer(_) => {}
         });
         // Edits live in memory only, so closing must not lose them.
         let quit_subscription = cx.on_app_quit(|this, cx| {
@@ -847,6 +859,7 @@ impl Workspace {
             logo_hovered: false,
             _home_subscription: home_subscription,
             presenting: None,
+            talk: None,
             show_logs: false,
             show_outline: true,
             file_panel_width: px(217.5),
@@ -2634,6 +2647,8 @@ impl Workspace {
         self.update_slide_view(cx);
         if outcome.synctex.is_none() {
             self.pdf.update(cx, |pdf, cx| pdf.mark_pages(Vec::new(), cx));
+            // A LaTeX talk gets the build once SyncTeX has its notes.
+            self.refresh_talk(cx);
         }
         // The frame's copy has the main file's lines, so SyncTeX leads to the main file.
         let renamed = frame.as_ref().map(|frame| frame.copy.clone()).zip(self.last_main.clone());
@@ -2653,6 +2668,7 @@ impl Workspace {
                     Ok(synctex) => {
                         this.synctex = Some(synctex);
                         this.mark_full_slides(cx);
+                        this.refresh_talk(cx);
                         this.follow_cursor(cx);
                     }
                     Err(error) => {
@@ -3270,20 +3286,182 @@ impl Workspace {
             .detach();
             return;
         }
+        if self.talk.is_some() {
+            return;
+        }
+        let count = self.pdf.read(cx).page_count();
+        let resume = self.pdf_main.as_deref().and_then(presenter::remembered_slide).filter(|page| *page > 0 && *page < count);
+        let page = resume.unwrap_or_else(|| self.pdf.read(cx).current_page().min(count.saturating_sub(1)));
+        if let Some(page) = resume {
+            self.set_status(format!("Resumed at slide {}. Home goes to the first slide.", page + 1), cx);
+        }
+        if self.open_talk(page, window, cx) {
+            return;
+        }
         let entered_fullscreen = !window.is_fullscreen();
         if entered_fullscreen {
             window.toggle_fullscreen();
         }
         self.presenting = Some(PresentState { entered_fullscreen, controls_shown: false, hide_controls_task: None });
-        self.pdf.update(cx, |pdf, cx| pdf.set_presenting(true, cx));
+        self.pdf.update(cx, |pdf, cx| {
+            pdf.set_presenting(true, cx);
+            pdf.go_to_page(page, cx);
+        });
         self.focus_main(window, cx);
         cx.notify();
+    }
+
+    /// With a second screen, the audience sees the slides there and the
+    /// speaker gets the presenter view on the screen of the editor.
+    fn open_talk(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let displays = cx.displays();
+        if displays.len() < 2 {
+            return false;
+        }
+        let Some(pdf) = self.last_pdf.clone() else {
+            return false;
+        };
+        let here = window.display(cx).map(|display| display.id());
+        let presenter_display = displays.iter().find(|display| Some(display.id()) == here).unwrap_or(&displays[0]).clone();
+        let Some(audience_display) = displays.iter().find(|display| display.id() != presenter_display.id()).cloned() else {
+            return false;
+        };
+        let notes = self.slide_notes(cx);
+        let talk = cx.new(|cx| Talk::new(pdf, page, notes, cx));
+        let workspace = cx.entity().downgrade();
+        let mut windows = Vec::new();
+        // The audience first, so that the speaker's window ends up in front with the keys.
+        for (display, presenter) in [(audience_display, false), (presenter_display, true)] {
+            let options = gpui::WindowOptions {
+                display_id: Some(display.id()),
+                window_bounds: Some(gpui::WindowBounds::Fullscreen(display.bounds())),
+                titlebar: None,
+                focus: presenter,
+                ..Default::default()
+            };
+            let (talk, workspace) = (talk.clone(), workspace.clone());
+            match cx.open_window(options, move |window, cx| cx.new(|cx| TalkWindow::new(talk, presenter, workspace, window, cx))) {
+                Ok(handle) => windows.push(handle),
+                Err(error) => {
+                    for handle in windows {
+                        handle.update(cx, |_, window, _| window.remove_window()).ok();
+                    }
+                    self.set_status(format!("Cannot open the second screen: {error}"), cx);
+                    return false;
+                }
+            }
+        }
+        let turned = cx.subscribe(&talk, |this, _, event, cx| match event {
+            TalkEvent::Turned(page) => {
+                let page = *page;
+                this.pdf.update(cx, |pdf, cx| pdf.go_to_page(page, cx));
+            }
+        });
+        // Closing either window, as the system allows, ends the talk.
+        let ids: Vec<_> = windows.iter().map(|handle| handle.window_id()).collect();
+        let closed = cx.on_window_closed(move |cx, closed| {
+            if ids.contains(&closed) {
+                workspace.update(cx, |this, cx| this.end_talk(cx)).ok();
+            }
+        });
+        self.talk = Some(TalkState { talk, windows, document: self.pdf_main.clone(), _subscriptions: vec![turned, closed] });
+        cx.notify();
+        true
+    }
+
+    /// Ends a talk on two screens and closes its windows.
+    pub fn end_talk(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.talk.take() else {
+            return;
+        };
+        let page = state.talk.read(cx).page();
+        if let Some(document) = &state.document {
+            presenter::remember_slide(document, page);
+        }
+        for handle in state.windows {
+            handle.update(cx, |_, window, _| window.remove_window()).ok();
+        }
+        self.pdf.update(cx, |pdf, cx| pdf.go_to_page(page, cx));
+        cx.notify();
+    }
+
+    /// The speaker's view and the audience's trade screens.
+    pub fn swap_talk(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &self.talk else {
+            return;
+        };
+        for handle in state.windows.clone() {
+            handle
+                .update(cx, |view, window, cx| {
+                    let presenter = !view.is_presenter();
+                    view.set_presenter(presenter, window, cx);
+                })
+                .ok();
+        }
+    }
+
+    /// A new build of the deck reaches the talk, with its notes.
+    fn refresh_talk(&mut self, cx: &mut Context<Self>) {
+        let (Some(state), Some(pdf)) = (&self.talk, self.last_pdf.clone()) else {
+            return;
+        };
+        let talk = state.talk.clone();
+        let notes = self.slide_notes(cx);
+        talk.update(cx, |talk, cx| talk.reload(pdf, notes, cx));
+    }
+
+    /// The speaker's notes of each slide: `\note` from the frames SyncTeX
+    /// puts on the page, or the notes of the Typst slides.
+    fn slide_notes(&self, cx: &App) -> Vec<String> {
+        let Some(main) = &self.pdf_main else {
+            return Vec::new();
+        };
+        let text_of = |file: &Path| {
+            let open = self.documents.iter().map(|document| document.view.read(cx)).find(|view| view.path.as_deref() == Some(file));
+            open.map(|view| view.state.buffer().to_string()).or_else(|| std::fs::read_to_string(file).ok())
+        };
+        if main.extension().is_some_and(|extension| extension == "typ") {
+            return text_of(main).map(|text| build::notes::typst_notes(&text)).unwrap_or_default();
+        }
+        let Some(synctex) = &self.synctex else {
+            return Vec::new();
+        };
+        let count = self.pdf.read(cx).page_count();
+        let mut texts: HashMap<PathBuf, Option<String>> = HashMap::new();
+        (0..count)
+            .map(|page| {
+                for location in synctex.lines_on(page) {
+                    let text = texts.entry(location.file.clone()).or_insert_with(|| text_of(&location.file));
+                    let Some(text) = text else {
+                        continue;
+                    };
+                    if let Some(frame) = build::frame_in(text, location.line.saturating_sub(1)) {
+                        return build::notes::latex_notes(text, frame);
+                    }
+                }
+                String::new()
+            })
+            .collect()
+    }
+
+    /// B or W while presenting on one screen.
+    fn toggle_blank(&mut self, color: u32, cx: &mut Context<Self>) {
+        if self.presenting.is_none() {
+            return;
+        }
+        self.pdf.update(cx, |pdf, cx| {
+            let blank = if pdf.blank() == Some(color) { None } else { Some(color) };
+            pdf.set_blank(blank, cx);
+        });
     }
 
     fn exit_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.presenting.take() else {
             return;
         };
+        if let Some(document) = &self.pdf_main {
+            presenter::remember_slide(document, self.pdf.read(cx).current_page());
+        }
         if state.entered_fullscreen && window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -9448,6 +9626,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenGitPanel, window, cx| this.open_git_panel(window, cx)))
             .on_action(cx.listener(|this, _: &StartPresentation, window, cx| this.start_presentation(window, cx)))
             .on_action(cx.listener(|this, _: &ExitPresentation, window, cx| this.exit_presentation(window, cx)))
+            .on_action(cx.listener(|this, _: &BlackScreen, _, cx| this.toggle_blank(presenter::BLACK, cx)))
+            .on_action(cx.listener(|this, _: &WhiteScreen, _, cx| this.toggle_blank(presenter::WHITE, cx)))
             .on_action(cx.listener(|this, _: &ToggleLogs, _, cx| {
                 this.toggle_logs();
                 cx.notify();

@@ -64,11 +64,26 @@ pub fn plain_path(path: PathBuf) -> PathBuf {
     build::plain_path(path)
 }
 
+/// The hour and minute of the wall clock, for the presenter view.
+pub fn clock() -> (u32, u32) {
+    imp::clock()
+}
+
 #[cfg(not(windows))]
 mod imp {
     use std::{os::unix::ffi::OsStrExt, path::Path, process::Command};
 
     pub const NAME: &str = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
+
+    pub fn clock() -> (u32, u32) {
+        // SAFETY: time(NULL) only reads the clock, localtime_r fills the struct it is given.
+        let mut local: libc::tm = unsafe { std::mem::zeroed() };
+        let now = unsafe { libc::time(std::ptr::null_mut()) };
+        if unsafe { libc::localtime_r(&now, &mut local) }.is_null() {
+            return (0, 0);
+        }
+        (local.tm_hour as u32, local.tm_min as u32)
+    }
 
     pub fn free_bytes(path: &Path) -> Option<u64> {
         let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -96,6 +111,13 @@ mod imp {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
     pub const NAME: &str = "Windows";
+
+    pub fn clock() -> (u32, u32) {
+        // SAFETY: GetLocalTime only fills the struct it is given.
+        let mut local: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut local) };
+        (local.wHour as u32, local.wMinute as u32)
+    }
 
     pub fn free_bytes(path: &Path) -> Option<u64> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();

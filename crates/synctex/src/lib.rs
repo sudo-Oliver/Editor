@@ -183,6 +183,24 @@ impl SyncTex {
         })
     }
 
+    /// The source lines that put something on a zero-based page, each once, in
+    /// the order of the records.
+    pub fn lines_on(&self, page: usize) -> Vec<SourceLocation> {
+        let candidates = if self.pages_in_order {
+            let start = self.nodes.partition_point(|node| node.page < page);
+            let end = self.nodes.partition_point(|node| node.page <= page);
+            &self.nodes[start..end]
+        } else {
+            &self.nodes[..]
+        };
+        let mut seen = std::collections::HashSet::new();
+        candidates
+            .iter()
+            .filter(|node| node.page == page && seen.insert((node.tag, node.line)))
+            .filter_map(|node| Some(SourceLocation { file: self.inputs.get(&node.tag)?.clone(), line: node.line }))
+            .collect()
+    }
+
     /// Finds the source line for a position on a zero-based page.
     pub fn backward(&self, page: usize, x: f32, y: f32) -> Option<SourceLocation> {
         let candidates = if self.pages_in_order {

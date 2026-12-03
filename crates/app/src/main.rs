@@ -34,6 +34,7 @@ mod package_check;
 mod package_commands;
 mod pdf_text;
 mod pdf_view;
+mod presenter;
 mod picker;
 mod platform;
 mod problems;
@@ -135,7 +136,14 @@ fn main() {
             })
             .detach();
             cx.activate(true);
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            // A talk opens windows of its own; only the editor's window ends the app.
+            let main = window.window_id();
+            cx.on_window_closed(move |cx, closed| {
+                if closed == main {
+                    cx.quit();
+                }
+            })
+            .detach();
         });
 }
 

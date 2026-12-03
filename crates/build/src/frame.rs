@@ -54,7 +54,7 @@ pub struct FramePreview {
 }
 
 /// A line without its comment.
-fn code(line: &str) -> &str {
+pub(crate) fn code(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
