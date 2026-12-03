@@ -87,6 +87,9 @@ pub fn is_beamer(text: &str) -> bool {
 /// Whether a main file is a slide deck: a Beamer document, or Typst with a
 /// presentation page.
 pub fn is_deck(path: &Path, text: &str) -> bool {
+    if path.extension().is_some_and(|extension| extension == "md" || extension == "markdown") {
+        return is_markdown_deck(text);
+    }
     if path.extension().is_some_and(|extension| extension == "typ") {
         return text.lines().map(|line| line.split("//").next().unwrap_or_default()).any(|line| {
             line.find("paper").is_some_and(|at| {
@@ -96,6 +99,18 @@ pub fn is_deck(path: &Path, text: &str) -> bool {
         });
     }
     is_beamer(text)
+}
+
+/// A Markdown file whose front matter says `slides: true`: it builds into
+/// slides and presents like a Beamer deck.
+pub fn is_markdown_deck(text: &str) -> bool {
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return false;
+    }
+    lines.take_while(|line| !matches!(line.trim_end(), "---" | "...")).any(|line| {
+        line.strip_prefix("slides:").is_some_and(|value| matches!(value.trim().trim_matches(['"', '\'']), "true" | "yes" | "on"))
+    })
 }
 
 /// The frame of a Beamer document that holds `line`.
@@ -366,6 +381,15 @@ fn label_frame(line: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_markdown_deck_says_so_in_its_front_matter() {
+        assert!(is_markdown_deck("---\ntitle: Talk\nslides: true\n---\n# One\n"));
+        assert!(is_markdown_deck("---\nslides: yes\n...\n"));
+        assert!(!is_markdown_deck("---\ntitle: Notes\n---\nslides: true\n"));
+        assert!(!is_markdown_deck("# One\n\n---\n\n# Two\n"));
+        assert!(is_deck(Path::new("talk.md"), "---\nslides: true\n---\n"));
+    }
 
     const DECK: &str = "\\documentclass[aspectratio=169]{beamer}\n\\title{T}\n\\begin{document}\n\\begin{frame}\\titlepage\\end{frame}\n\\section{A}\n\\begin{frame}{One}\n  text % \\end{frame}\n\\end{frame}\n\n\\begin{frame}[fragile]{Code}\n\\end{frame}\n\\end{document}\n";
 

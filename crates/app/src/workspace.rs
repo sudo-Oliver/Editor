@@ -2389,6 +2389,11 @@ impl Workspace {
             Engine::Tectonic => Tool::Tectonic,
             Engine::PdfLatex | Engine::LuaLatex => Tool::MacTex,
         };
+        if engine == Engine::Pandoc && build::find_tool("pandoc").is_none() && !self.toolchain.read(cx).installing(Tool::Pandoc) {
+            self.last_build_succeeded = false;
+            let size = toolchain::size(Tool::Pandoc.megabytes().unwrap_or(0));
+            return self.set_status(format!("A PDF from Markdown needs Pandoc, a free converter ({size}). Install it under Settings > Writing tools."), cx);
+        }
         if let Some(pending) = self.toolchain.read(cx).pending(compiler) {
             // `tool_installed` compiles once it is there.
             self.last_build_succeeded = false;
@@ -2447,7 +2452,11 @@ impl Workspace {
         if self.config.engine.is_some() || self.active_language(cx) != Some(Language::Markdown) {
             return None;
         }
-        self.active_view()
+        // A deck builds into slides instead. Its front matter is at the top.
+        let view = self.active_view()?;
+        let buffer = view.read(cx).state.buffer();
+        let top = buffer.slice(0..buffer.line_start(40));
+        (!build::is_markdown_deck(&top)).then_some(view)
     }
 
     fn schedule_markdown(&mut self, cx: &mut Context<Self>) {
@@ -3422,6 +3431,9 @@ impl Workspace {
         };
         if main.extension().is_some_and(|extension| extension == "typ") {
             return text_of(main).map(|text| build::notes::typst_notes(&text)).unwrap_or_default();
+        }
+        if main.extension().is_some_and(|extension| extension == "md" || extension == "markdown") {
+            return text_of(main).map(|text| build::notes::markdown_notes(&text)).unwrap_or_default();
         }
         let Some(synctex) = &self.synctex else {
             return Vec::new();

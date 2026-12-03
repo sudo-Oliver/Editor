@@ -325,6 +325,29 @@ const SLIDES_TYPST: &str = r#"#set page(paper: "presentation-16-9", margin: (x: 
 ]
 "#;
 
+/// A Markdown deck: `slides: true` makes it slides, each `---` and each
+/// `#` heading starts one. It builds with Pandoc, into Beamer with LaTeX or
+/// into Typst without it.
+const SLIDES_MARKDOWN: &str = "---
+title: Title of the Talk
+author: Your Name
+slides: true
+---
+
+# First Slide
+
+- A line of three dashes or a heading starts a new slide.
+- Present with the play button above the PDF.
+
+::: notes
+Speaker notes go here. Only the presenter view shows them.
+:::
+
+# Second Slide
+
+Words, **bold**, *italic* and `code` work as everywhere in Markdown.
+";
+
 const WELCOME_LATEX: &str = "\\documentclass{article}
 \\usepackage{amsmath}
 
@@ -421,6 +444,7 @@ fn builtins() -> Vec<Template> {
         template("Empty Typst", TemplateLanguage::Typst, "A main.typ with a title and a heading.", &[("main.typ", EMPTY_TYPST)]),
         template("LaTeX slides", TemplateLanguage::Latex, "A Beamer deck in 16:9 with steps, columns and notes.", &[("main.tex", SLIDES_LATEX)]),
         template("Typst slides", TemplateLanguage::Typst, "A deck in 16:9 in plain Typst, no packages needed.", &[("main.typ", SLIDES_TYPST)]),
+        template("Markdown slides", TemplateLanguage::Other, "A deck written in Markdown, built with Pandoc.", &[("slides.md", SLIDES_MARKDOWN)]),
         template("Empty project", TemplateLanguage::Other, "No files at all.", &[]),
     ]
 }

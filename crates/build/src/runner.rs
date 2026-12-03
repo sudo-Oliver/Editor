@@ -215,6 +215,13 @@ async fn build(
     }
     .to_string_lossy()
     .into_owned();
+    let deck = request.engine == Engine::Pandoc && std::fs::read_to_string(&request.main).is_ok_and(|text| frame::is_markdown_deck(&text));
+    if deck && find_tool("pdflatex").is_none() {
+        let slides = output_directory.join(MARKDOWN_SLIDES);
+        if let Err(error) = std::fs::write(&slides, MARKDOWN_SLIDES_SOURCE) {
+            return Some(failure(format!("Cannot write {}: {error}", slides.display()), started));
+        }
+    }
     // A file of its own in the output folder sets the option and reads the deck.
     if request.handout {
         if !matches!(request.engine, Engine::PdfLatex | Engine::LuaLatex) {
@@ -228,7 +235,7 @@ async fn build(
         input = format!("{OUTPUT_DIRECTORY}/{stem}.tex");
     }
 
-    let plain = invocation(request.engine, &input, &stem, None, false, false);
+    let plain = invocation(request.engine, deck, &input, &stem, None, false, false);
     if find_tool(plain.tool).is_none() {
         return Some(failure(format!("{} is not installed.", plain.tool), started));
     }
@@ -278,7 +285,7 @@ async fn build(
         // The first build of a project goes to latexmk at once, since it may need
         // a bibliography, which a run of LaTeX alone would only find out.
         let first = !output_directory.join(format!("{stem}.aux")).is_file();
-        let direct = invocation(request.engine, &input, &stem, name.as_deref(), cleaned || first, font_map);
+        let direct = invocation(request.engine, deck, &input, &stem, name.as_deref(), cleaned || first, font_map);
         let reruns_by_hand = direct.tool == "pdflatex" || direct.tool == "lualatex";
         let mut runs = 0;
         let mut map_grown = false;
@@ -303,7 +310,7 @@ async fn build(
         let mut by_latexmk = direct.tool == "latexmk";
         if reruns_by_hand && find_tool("latexmk").is_some() && needs_latexmk(&cwd, &output_directory, &stem) {
             // The full font map, since latexmk's runs would make bitmaps for a missing font.
-            let full = invocation(request.engine, &input, &stem, name.as_deref(), true, false);
+            let full = invocation(request.engine, deck, &input, &stem, name.as_deref(), true, false);
             run = run_process(&full, &cwd, &request.tex_folders, events, cancelled, group).await?;
             by_latexmk = true;
         }
@@ -549,7 +556,7 @@ fn failure(message: String, started: Instant) -> BuildOutcome {
 }
 
 /// `latexmk` lets latexmk run LaTeX, when it is there, instead of LaTeX itself.
-fn invocation(engine: Engine, input: &str, stem: &str, format: Option<&str>, latexmk: bool, font_map: bool) -> Invocation {
+fn invocation(engine: Engine, deck: bool, input: &str, stem: &str, format: Option<&str>, latexmk: bool, font_map: bool) -> Invocation {
     let strings = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
     let pdf = format!("{OUTPUT_DIRECTORY}/{stem}.pdf");
     match engine {
@@ -563,6 +570,7 @@ fn invocation(engine: Engine, input: &str, stem: &str, format: Option<&str>, lat
             args: strings(&["--untrusted", "--synctex", "--keep-logs", "--outdir", OUTPUT_DIRECTORY, input]),
             env: Vec::new(),
         },
+        Engine::Pandoc if deck => markdown_slides(input, &pdf),
         Engine::Pandoc => Invocation {
             tool: "pandoc",
             args: strings(&[input, "-o", &pdf, "--pdf-engine=typst"]),
@@ -571,6 +579,25 @@ fn invocation(engine: Engine, input: &str, stem: &str, format: Option<&str>, lat
         Engine::PdfLatex | Engine::LuaLatex => latex_invocation(engine, input, format, latexmk, font_map),
     }
 }
+
+/// A Markdown deck becomes Beamer slides when LaTeX is there, and slides
+/// of the same 16:9 shape through Typst otherwise.
+fn markdown_slides(input: &str, pdf: &str) -> Invocation {
+    let mut args: Vec<String> = [input, "-o", pdf].iter().map(ToString::to_string).collect();
+    if find_tool("pdflatex").is_some() {
+        args.extend(["-t", "beamer", "--pdf-engine=pdflatex", "-V", "aspectratio=169"].map(String::from));
+        return Invocation { tool: "pandoc", args, env: vec![("max_print_line", "100000".to_string())] };
+    }
+    let slides = format!("{OUTPUT_DIRECTORY}/{MARKDOWN_SLIDES}");
+    args.extend(["--pdf-engine=typst", "-V", "papersize=presentation-16-9", "-V", "fontsize=20pt"].map(String::from));
+    args.push(format!("--include-before-body={slides}"));
+    Invocation { tool: "pandoc", args, env: Vec::new() }
+}
+
+/// What turns Typst's page into slides: each `---` and each top heading
+/// starts a new one.
+const MARKDOWN_SLIDES: &str = "markdown-slides.typ";
+const MARKDOWN_SLIDES_SOURCE: &str = "#let horizontalrule = pagebreak(weak: true)\n#show heading.where(level: 1): it => pagebreak(weak: true) + it\n";
 
 /// Builds the format if the preamble has earned one. `None` inside means a normal run,
 /// and only a cancelled build ends up as `None` outside.
@@ -1280,6 +1307,24 @@ mod direct_latex {
         // The deck's next build keeps the handout.
         assert!(compile(&manager, &main).success);
         assert!(pdf.is_file());
+    }
+
+    /// Needs Pandoc as well: cargo test -p build direct_latex -- --ignored
+    #[test]
+    #[ignore]
+    fn a_markdown_deck_builds_one_page_per_slide() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("talk.md");
+        let source = "---\ntitle: Talk\nslides: true\n---\n\n# One\n\nHello\n\n::: notes\nNot on the slide.\n:::\n\n# Two\n\nWorld\n\n---\n\nThree\n";
+        std::fs::write(&main, source).unwrap();
+        let request = BuildRequest { engine: Engine::Pandoc, ..request_for(&main, None) };
+        let outcome = finish(BuildManager::new().start(request));
+        assert!(outcome.success, "{:?}", outcome.diagnostics);
+        let text = pdf_text(outcome.pdf.as_ref().unwrap());
+        // The title page and three slides, without the notes.
+        assert_eq!(text.matches('\u{c}').count(), 4);
+        assert!(!text.contains("Not on the slide"));
+        assert_eq!(crate::notes::markdown_notes(source).len(), 4);
     }
 
     #[test]
