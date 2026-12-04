@@ -72,96 +72,185 @@ fn begin_document(lines: &[&str]) -> Option<usize> {
     lines.iter().position(|line| code(line).contains(BEGIN_DOCUMENT)).filter(|&index| code(lines[index]).trim_start().starts_with(BEGIN_DOCUMENT))
 }
 
-/// Whether the text is a Beamer presentation: its first `\\documentclass`,
-/// before `\\begin{document}`, loads the class `beamer`. Options may run over
-/// several lines and hold braces or comments.
-pub fn is_beamer(text: &str) -> bool {
+/// The class that the first `\\documentclass`, before `\\begin{document}`,
+/// loads. Options may run over several lines and hold braces or comments.
+fn document_class(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let end = begin_document(&lines).unwrap_or(lines.len());
     let preamble: String = lines[..end].iter().map(|line| code(line)).collect::<Vec<_>>().join("\n");
-    let Some(at) = preamble.find("\\documentclass") else {
+    let at = preamble.find("\\documentclass")?;
+    let rest = skip_options(preamble[at + "\\documentclass".len()..].trim_start())?;
+    rest.strip_prefix('{').and_then(|rest| rest.split_once('}')).map(|(class, _)| class.trim().to_string())
+}
+
+/// The text after a balanced `[...]` at its start, or all of it without one.
+fn skip_options(rest: &str) -> Option<&str> {
+    if !rest.starts_with('[') {
+        return Some(rest);
+    }
+    let mut depth = 0usize;
+    let close = rest.char_indices().find_map(|(index, ch)| {
+        match ch {
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        (depth == 0).then_some(index)
+    })?;
+    Some(rest[close + 1..].trim_start())
+}
+
+/// Whether the text is a Beamer presentation: its first `\\documentclass`,
+/// before `\\begin{document}`, loads the class `beamer`.
+pub fn is_beamer(text: &str) -> bool {
+    document_class(text).is_some_and(|class| class == "beamer")
+}
+
+/// LaTeX classes that make slides besides Beamer.
+const LATEX_SLIDE_CLASSES: [&str; 2] = ["beamer", "ltx-talk"];
+
+/// Whether a class file builds on a slide class, as a university's own
+/// Beamer class does with `\\LoadClass{beamer}`.
+fn class_loads_slides(text: &str) -> bool {
+    text.lines().map(code).any(|line| {
+        ["\\LoadClassWithOptions", "\\LoadClass"].iter().any(|command| {
+            line.find(command).is_some_and(|at| {
+                let rest = &line[at + command.len()..];
+                // `\LoadClass` is also the start of `\LoadClassWithOptions`.
+                !rest.starts_with("WithOptions")
+                    && skip_options(rest.trim_start())
+                        .and_then(|rest| rest.strip_prefix('{'))
+                        .and_then(|rest| rest.split_once('}'))
+                        .is_some_and(|(class, _)| LATEX_SLIDE_CLASSES.contains(&class.trim()))
+            })
+        })
+    })
+}
+
+/// Whether LaTeX at `path` makes slides: Beamer, another slide class, or a
+/// class beside the file that loads one.
+fn is_latex_deck(path: &Path, text: &str) -> bool {
+    let Some(class) = document_class(text) else {
         return false;
     };
-    let mut rest = preamble[at + "\\documentclass".len()..].trim_start();
-    if rest.starts_with('[') {
-        let mut depth = 0usize;
-        let Some(close) = rest.char_indices().find_map(|(index, ch)| {
-            match ch {
-                '[' | '{' => depth += 1,
-                ']' | '}' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            (depth == 0).then_some(index)
-        }) else {
-            return false;
-        };
-        rest = rest[close + 1..].trim_start();
+    if LATEX_SLIDE_CLASSES.contains(&class.as_str()) {
+        return true;
     }
-    rest.strip_prefix('{').and_then(|rest| rest.split_once('}')).is_some_and(|(class, _)| class.trim() == "beamer")
+    let Some(folder) = path.parent() else {
+        return false;
+    };
+    std::fs::read_to_string(folder.join(format!("{class}.cls"))).is_ok_and(|text| class_loads_slides(&text))
 }
 
 /// Typst packages that make slides, by their name on Typst Universe.
 const TYPST_SLIDE_PACKAGES: [&str; 8] = ["touying", "polylux", "minideck", "slydst", "diatypst", "typslides", "presentate", "slipst"];
 
-/// Whether Typst text makes slides: a presentation page, or a slide package
-/// imported outside comments.
-fn is_typst_deck(text: &str) -> bool {
+/// Typst text without its comments, line by line.
+fn typst_code(text: &str) -> Vec<String> {
     let mut in_block = false;
-    text.lines().any(|line| {
-        let mut code = String::new();
-        let mut rest = line;
-        loop {
-            if in_block {
-                match rest.find("*/") {
-                    Some(end) => {
-                        rest = &rest[end + 2..];
-                        in_block = false;
+    text.lines()
+        .map(|line| {
+            let mut code = String::new();
+            let mut rest = line;
+            loop {
+                if in_block {
+                    match rest.find("*/") {
+                        Some(end) => {
+                            rest = &rest[end + 2..];
+                            in_block = false;
+                        }
+                        None => break,
                     }
-                    None => break,
-                }
-            } else {
-                let block = rest.find("/*");
-                let comment = rest.find("//");
-                match (block, comment) {
-                    (Some(start), Some(line_comment)) if line_comment < start => {
-                        code.push_str(&rest[..line_comment]);
-                        break;
-                    }
-                    (Some(start), _) => {
-                        code.push_str(&rest[..start]);
-                        rest = &rest[start + 2..];
-                        in_block = true;
-                    }
-                    (None, Some(line_comment)) => {
-                        code.push_str(&rest[..line_comment]);
-                        break;
-                    }
-                    (None, None) => {
-                        code.push_str(rest);
-                        break;
+                } else {
+                    let block = rest.find("/*");
+                    let comment = rest.find("//");
+                    match (block, comment) {
+                        (Some(start), Some(line_comment)) if line_comment < start => {
+                            code.push_str(&rest[..line_comment]);
+                            break;
+                        }
+                        (Some(start), _) => {
+                            code.push_str(&rest[..start]);
+                            rest = &rest[start + 2..];
+                            in_block = true;
+                        }
+                        (None, Some(line_comment)) => {
+                            code.push_str(&rest[..line_comment]);
+                            break;
+                        }
+                        (None, None) => {
+                            code.push_str(rest);
+                            break;
+                        }
                     }
                 }
             }
-        }
+            code
+        })
+        .collect()
+}
+
+/// Whether a Typst package makes slides: a known one, or a theme of Touying
+/// or Polylux, which are packages of their own.
+fn is_slide_package(name: &str) -> bool {
+    TYPST_SLIDE_PACKAGES.contains(&name) || name.starts_with("touying-") || name.starts_with("polylux-")
+}
+
+/// Whether Typst code lines make slides: a presentation page, or a slide
+/// package imported.
+fn typst_lines_make_slides(lines: &[String]) -> bool {
+    lines.iter().any(|code| {
         let presentation = code.find("paper").is_some_and(|at| {
             let rest = code[at + "paper".len()..].trim_start();
             rest.strip_prefix(':').is_some_and(|rest| rest.trim_start().starts_with("\"presentation-"))
         });
         let package = code.trim_start().starts_with("#import").then(|| code.split_once("\"@preview/")).flatten().is_some_and(|(_, rest)| {
-            let name = rest.split(':').next().unwrap_or_default();
-            TYPST_SLIDE_PACKAGES.contains(&name)
+            is_slide_package(rest.split(':').next().unwrap_or_default())
         });
         presentation || package
     })
 }
 
-/// Whether a main file is a slide deck: a Beamer document, Typst with a
-/// presentation page or a slide package, or Slidev's Markdown.
+/// The project files a Typst line imports or includes, such as `"theme.typ"`.
+fn typst_local_file(code: &str) -> Option<&str> {
+    let rest = code.trim_start();
+    let rest = rest.strip_prefix("#import").or_else(|| rest.strip_prefix("#include"))?.trim_start();
+    let file = rest.strip_prefix('"')?.split('"').next()?;
+    (!file.starts_with('@') && file.ends_with(".typ")).then_some(file)
+}
+
+/// Whether Typst at `path` makes slides, also through a template of the
+/// project that it imports, one level deep.
+fn is_typst_deck(path: &Path, text: &str) -> bool {
+    let lines = typst_code(text);
+    if typst_lines_make_slides(&lines) {
+        return true;
+    }
+    let Some(folder) = path.parent() else {
+        return false;
+    };
+    lines.iter().filter_map(|line| typst_local_file(line)).take(16).any(|file| {
+        let file = folder.join(file.trim_start_matches('/'));
+        file != path && std::fs::read_to_string(&file).is_ok_and(|text| typst_lines_make_slides(&typst_code(&text)))
+    })
+}
+
+/// Whether a main file is a slide deck: a Beamer document or another slide
+/// class, Typst with a presentation page or a slide package, or Slidev's
+/// Markdown.
 pub fn is_deck(path: &Path, text: &str) -> bool {
     match path.extension().and_then(|extension| extension.to_str()) {
         Some("md" | "markdown") => crate::slidev::is_slidev(path, text),
-        Some("typ") => is_typst_deck(text),
-        _ => is_beamer(text),
+        Some("typ") => is_typst_deck(path, text),
+        _ => is_latex_deck(path, text),
+    }
+}
+
+/// Whether a file counts as slides: what the user chose for it, else the guess.
+pub fn deck_mode(path: &Path, text: &str, mode: Option<crate::Mode>) -> bool {
+    match mode {
+        Some(mode) => mode == crate::Mode::Slides,
+        None => is_deck(path, text),
     }
 }
 
@@ -477,7 +566,39 @@ mod tests {
         assert!(is_deck(Path::new("talk.typ"), "#import \"@preview/polylux:0.4.0\": *\n"));
         assert!(!is_deck(Path::new("paper.typ"), "/* #import \"@preview/touying:0.6.1\": *\n*/\n#set page(paper: \"a4\")\n"));
         assert!(!is_deck(Path::new("paper.typ"), "#import \"@preview/cetz:0.3.0\"\n#let x = \"presentation-16-9\"\n"));
-        assert!(!is_deck(Path::new("paper.typ"), "#import \"@preview/touying-extra:0.1.0\"\n"));
+        assert!(!is_deck(Path::new("paper.typ"), "#import \"@preview/slydst-extra:0.1.0\"\n"));
+        // Themes of Touying and Polylux are packages of their own.
+        assert!(is_deck(Path::new("talk.typ"), "#import \"@preview/touying-aqua:0.6.2\": *\n"));
+        assert!(is_deck(Path::new("talk.typ"), "#import \"@preview/polylux-metropolis:0.1.0\": *\n"));
+    }
+
+    #[test]
+    fn decks_are_found_through_the_project_class_or_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let talk = dir.path().join("talk.tex");
+        std::fs::write(dir.path().join("unitalk.cls"), "\\NeedsTeXFormat{LaTeX2e}\n% \\LoadClass{article}\n\\LoadClass[10pt]{beamer}\n").unwrap();
+        std::fs::write(dir.path().join("unipaper.cls"), "\\LoadClassWithOptions{article}\n").unwrap();
+        std::fs::write(dir.path().join("unidraft.cls"), "\\LoadClassWithOptions{beamer}\n").unwrap();
+        assert!(is_deck(&talk, "\\documentclass[t]{unitalk}\n\\begin{document}\n"));
+        assert!(is_deck(&talk, "\\documentclass{unidraft}\n"));
+        assert!(!is_deck(&talk, "\\documentclass{unipaper}\n"));
+        assert!(!is_deck(&talk, "\\documentclass{missing}\n"));
+        assert!(is_deck(&talk, "\\documentclass{ltx-talk}\n"));
+        // A script from the slides is text.
+        assert!(!is_deck(&talk, "\\documentclass{article}\n\\usepackage{beamerarticle}\n"));
+        assert!(!is_deck(&talk, "\\documentclass{beamerswitch}\n"));
+
+        let main = dir.path().join("main.typ");
+        std::fs::write(dir.path().join("theme.typ"), "#let deck(body) = {\n  set page(paper: \"presentation-16-9\")\n  body\n}\n").unwrap();
+        std::fs::write(dir.path().join("book.typ"), "#let book(body) = { set page(paper: \"a5\"); body }\n").unwrap();
+        assert!(is_deck(&main, "#import \"theme.typ\": deck\n#show: deck\n= Hi\n"));
+        assert!(!is_deck(&main, "#import \"book.typ\": book\n#show: book\n"));
+        assert!(!is_deck(&main, "// #import \"theme.typ\": deck\n"));
+        assert!(!is_deck(&main, "#import \"gone.typ\": *\n"));
+
+        assert!(deck_mode(&main, "= Plain\n", Some(crate::Mode::Slides)));
+        assert!(!deck_mode(&talk, DECK, Some(crate::Mode::Text)));
+        assert!(deck_mode(&talk, DECK, None));
     }
 
     #[test]

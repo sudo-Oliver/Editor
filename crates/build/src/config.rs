@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -58,6 +59,25 @@ pub enum Trigger {
     Type,
 }
 
+/// What a file is, when the user says so instead of the automatic guess.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// A slide deck: slide view, slide outline, presenting.
+    Slides,
+    /// A document such as a paper, a thesis or a book.
+    Text,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Slides => "slides",
+            Mode::Text => "text",
+        }
+    }
+}
+
 /// Project settings from `.editor.toml`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -70,6 +90,9 @@ pub struct Config {
     /// theme that several decks share. Relative to the project, so that they
     /// stay right in a clone that sits beside the same folders.
     pub tex_folders: Vec<PathBuf>,
+    /// Files that are slides or text whatever they look like, by their path
+    /// relative to the project, as the table `[modes]`.
+    pub modes: BTreeMap<PathBuf, Mode>,
     /// Whether `.editor.toml` names the trigger, which then wins over the
     /// user's choice for all projects.
     #[serde(skip)]
@@ -84,12 +107,22 @@ impl Default for Config {
             trigger: Trigger::Save,
             debounce_ms: 300,
             tex_folders: Vec::new(),
+            modes: BTreeMap::new(),
             trigger_set: false,
         }
     }
 }
 
 impl Config {
+    /// The mode the user chose for `path`, which lies in the project at `root`.
+    pub fn mode(&self, root: &Path, path: &Path) -> Option<Mode> {
+        let relative = path.strip_prefix(root).ok()?;
+        self.modes.get(relative).copied().or_else(|| {
+            let key = relative.to_string_lossy().replace('\\', "/");
+            self.modes.get(Path::new(&key)).copied()
+        })
+    }
+
     /// Reads `.editor.toml`. A missing file gives the defaults.
     pub fn load(root: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(root.join(".editor.toml")) {
@@ -130,6 +163,64 @@ fn with_key(text: &str, key: &str, value: Option<toml::Value>) -> String {
         lines.insert(0, line);
     }
     if lines.is_empty() { String::new() } else { lines.join("\n") + "\n" }
+}
+
+/// Sets, or with `None` removes, the mode of one file in the table `[modes]`
+/// and keeps every other line. A table left empty goes away.
+pub fn with_mode(text: &str, file: &str, mode: Option<Mode>) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let header = lines.iter().position(|line| line.trim() == "[modes]");
+    let entry = mode.map(|mode| format!("{} = \"{}\"", toml::Value::String(file.to_string()), mode.name()));
+    match header {
+        Some(header) => {
+            let end = lines[header + 1..]
+                .iter()
+                .position(|line| line.trim_start().starts_with('['))
+                .map_or(lines.len(), |offset| header + 1 + offset);
+            let existing = (header + 1..end).find(|&index| {
+                let key = lines[index].split('=').next().unwrap_or("").trim();
+                lines[index].contains('=') && toml::from_str::<toml::Table>(&format!("{key} = 0")).is_ok_and(|table| table.contains_key(file))
+            });
+            match (existing, entry) {
+                (Some(index), Some(entry)) => lines[index] = entry,
+                (Some(index), None) => {
+                    lines.remove(index);
+                    let end = end - 1;
+                    let empty = lines[header + 1..end].iter().all(|line| line.trim().is_empty());
+                    if empty {
+                        lines.drain(header..end);
+                        while header > 0 && header == lines.len() && lines[header - 1].trim().is_empty() {
+                            lines.pop();
+                        }
+                    }
+                }
+                (None, Some(entry)) => {
+                    let mut at = end;
+                    while at > header + 1 && lines[at - 1].trim().is_empty() {
+                        at -= 1;
+                    }
+                    lines.insert(at, entry);
+                }
+                (None, None) => {}
+            }
+        }
+        None => {
+            if let Some(entry) = entry {
+                if lines.last().is_some_and(|line| !line.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push("[modes]".to_string());
+                lines.push(entry);
+            }
+        }
+    }
+    if lines.iter().all(|line| line.trim().is_empty()) { String::new() } else { lines.join("\n") + "\n" }
+}
+
+/// Stores what `file`, relative to the project, is; `None` goes back to the guess.
+pub fn write_mode(root: &Path, file: &Path, mode: Option<Mode>) -> Result<(), String> {
+    let file = file.to_string_lossy().replace('\\', "/");
+    update_file(root, |text| with_mode(text, &file, mode))
 }
 
 fn update_file(root: &Path, change: impl FnOnce(&str) -> String) -> Result<(), String> {
@@ -267,6 +358,28 @@ mod tests {
         assert!(!root.join(".editor.toml").exists());
         assert_eq!(relative_path(&root, &root), PathBuf::from("."));
         assert_eq!(relative_path(&root, &root.join("a/b")), PathBuf::from("a/b"));
+    }
+
+    #[test]
+    fn modes_are_written_into_their_table_and_read_back() {
+        let text = "# shared\nmain = 'talk.tex'\n";
+        let one = with_mode(text, "talk.tex", Some(Mode::Slides));
+        assert_eq!(one, "# shared\nmain = 'talk.tex'\n\n[modes]\n\"talk.tex\" = \"slides\"\n");
+        let two = with_mode(&one, "notes/a b.typ", Some(Mode::Text));
+        let config: Config = toml::from_str(&two).unwrap();
+        assert_eq!(config.modes.get(Path::new("talk.tex")), Some(&Mode::Slides));
+        assert_eq!(config.modes.get(Path::new("notes/a b.typ")), Some(&Mode::Text));
+        assert_eq!(config.mode(Path::new("/p"), Path::new("/p/notes/a b.typ")), Some(Mode::Text));
+        assert_eq!(config.mode(Path::new("/p"), Path::new("/p/other.tex")), None);
+        let changed = with_mode(&two, "talk.tex", Some(Mode::Text));
+        assert!(changed.contains("\"talk.tex\" = \"text\"") && !changed.contains("slides"), "{changed}");
+        let back = with_mode(&with_mode(&changed, "talk.tex", None), "notes/a b.typ", None);
+        assert_eq!(back, text);
+        assert_eq!(with_mode("", "a.md", None), "");
+        assert_eq!(with_mode(&with_mode("", "a.md", Some(Mode::Slides)), "a.md", None), "");
+        // A table after `[modes]` keeps its lines.
+        let mixed = "[modes]\n\"a.tex\" = \"text\"\n\n[other]\nx = 1\n";
+        assert_eq!(with_mode(mixed, "b.tex", Some(Mode::Slides)), "[modes]\n\"a.tex\" = \"text\"\n\"b.tex\" = \"slides\"\n\n[other]\nx = 1\n");
     }
 
     #[test]

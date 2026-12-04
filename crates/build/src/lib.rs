@@ -13,10 +13,10 @@ mod runner;
 mod tidy;
 mod tools;
 
-pub use config::{Config, Engine, Trigger, find_main, relative_path, tex_folders, write_main, write_tex_folders};
+pub use config::{Config, Engine, Mode, Trigger, find_main, relative_path, tex_folders, write_main, write_mode, write_tex_folders};
 pub mod notes;
 pub mod slidev;
-pub use frame::{FrameLines, FramePreview, NEEDS_FRAGILE, SLIDE_OVERFLOW, frame_at, frame_in, fragile_edit, frames_needing_fragile, is_beamer, is_deck};
+pub use frame::{FrameLines, FramePreview, NEEDS_FRAGILE, SLIDE_OVERFLOW, frame_at, frame_in, fragile_edit, frames_needing_fragile, is_beamer, is_deck, deck_mode};
 pub use explain::{Explanation, explain};
 pub use packages::{Fix, Loaded, PackageFinding, ProjectUsage, check, loaded};
 pub use parse::{Diagnostic, Severity, parse_latex_log, parse_pandoc, parse_tectonic, parse_typst};
