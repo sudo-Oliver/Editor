@@ -9,6 +9,7 @@ mod app_location;
 mod assets;
 mod atomic;
 mod bib;
+mod citation_card;
 mod completion;
 mod editor_view;
 mod export;
@@ -120,6 +121,8 @@ fn main() {
                 move |window, cx| cx.new(|cx| workspace::Workspace::new(root, window, cx)),
             )
             .expect("window opens");
+            #[cfg(feature = "automation")]
+            workspace::automation::start(window, cx);
             cx.spawn(async move |cx| {
                 while let Some(path) = opened.recv().await {
                     let shown = window.update(cx, |workspace, window, cx| {

@@ -5,6 +5,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use addon_api::{
@@ -36,6 +37,19 @@ const MAX_APPENDED_BYTES: usize = 8 * 1024 * 1024;
 /// costs one frame, not one each.
 const BATCH: usize = 256;
 const MULTILINE_ROWS: usize = 8;
+/// After a crash the program starts again after these pauses, and after the
+/// last one it stays stopped until the user restarts it.
+const RESTART_PAUSES: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(30)];
+/// Crashes further back than this are forgiven.
+const CRASH_WINDOW: Duration = Duration::from_secs(300);
+
+/// Which pause comes after a crash, given the earlier ones; `None` when the
+/// program crashed too often to start again by itself.
+pub fn restart_pause(crashes: &mut Vec<Instant>, now: Instant) -> Option<Duration> {
+    crashes.retain(|time| now.duration_since(*time) < CRASH_WINDOW);
+    crashes.push(now);
+    RESTART_PAUSES.get(crashes.len() - 1).copied()
+}
 
 /// The list of a `Node::Dropdown` while it shows.
 struct OpenDropdown {
@@ -50,7 +64,9 @@ struct OpenDropdown {
 pub enum AddonPanelEvent {
     Request { id: u64, request: Request },
     /// A note for the status line.
-    Notify(String),
+    Notify(String, addon_api::Tone),
+    /// A line above a file, or `None` to take it away.
+    FileBanner { path: String, banner: Option<addon_api::FileBanner> },
     /// The user asked to put this text at the cursor of the document.
     InsertText(String),
     /// The program ended or was stopped, so what waits on it ends too.
@@ -59,6 +75,12 @@ pub enum AddonPanelEvent {
     DialogChanged,
     /// The program ended before it answered the shortcut.
     LookupFailed(String),
+    /// What the add-on found for a citation query.
+    CitationHits { query: String, hits: Vec<addon_api::CitationHit> },
+    /// Notes, highlights and links for a source.
+    CitationInfo { key: String, sections: Vec<addon_api::InfoSection>, actions: Vec<addon_api::InfoAction> },
+    /// The add-on offers other citations, so an open picker shows them.
+    CitationsChanged,
 }
 
 pub struct AddonPanel {
@@ -78,6 +100,7 @@ pub struct AddonPanel {
     inputs: HashMap<String, Entity<EditorView>>,
     scrolls: HashMap<String, ScrollHandle>,
     citations: Vec<CitationEntry>,
+    citations_generation: u64,
     open_dropdown: Option<OpenDropdown>,
     viewport: Size<Pixels>,
     /// Where each node with an id lies in the view, as child indexes.
@@ -92,6 +115,9 @@ pub struct AddonPanel {
     subscriptions: HashSet<EventKind>,
     /// The line at the top of the panel.
     status: Vec<StatusItem>,
+    crashes: Vec<Instant>,
+    /// Waits to start the program again after a crash.
+    restart: Option<Task<()>>,
 }
 
 impl EventEmitter<AddonPanelEvent> for AddonPanel {}
@@ -112,6 +138,7 @@ impl AddonPanel {
             inputs: HashMap::new(),
             scrolls: HashMap::new(),
             citations: Vec::new(),
+            citations_generation: 0,
             open_dropdown: None,
             viewport: size(px(0.), px(0.)),
             index: HashMap::new(),
@@ -120,11 +147,49 @@ impl AddonPanel {
             scroll_pending: false,
             subscriptions: HashSet::new(),
             status: Vec::new(),
+            crashes: Vec::new(),
+            restart: None,
         }
     }
 
+    /// Whether it starts with this project: with any, or with one that holds
+    /// a file it names, which costs one look at the disk.
     fn starts_with_project(&self) -> bool {
-        self.add_on.manifest.activation == Activation::Project && self.root.is_some()
+        let Some(root) = &self.root else {
+            return false;
+        };
+        self.add_on.manifest.activation.iter().any(|activation| match activation {
+            Activation::Project => true,
+            Activation::Contains(path) => root.join(path).exists(),
+            _ => false,
+        })
+    }
+
+    /// Starts the program for a moment its manifest names, unless it runs or
+    /// stopped with an error the user has not seen through yet.
+    fn wake(&mut self, cx: &mut Context<Self>) {
+        if self.process.is_none() && self.stopped.is_none() && self.root.is_some() {
+            self.start(cx);
+        }
+    }
+
+    /// Whether it does not run yet and would start for some file.
+    pub fn waits_for_files(&self) -> bool {
+        self.process.is_none() && self.stopped.is_none() && self.add_on.manifest.activation.iter().any(|activation| matches!(activation, Activation::File(_) | Activation::Language(_)))
+    }
+
+    /// A file of this name became the active one.
+    pub fn wake_for_file(&mut self, file_name: &str, cx: &mut Context<Self>) {
+        if self.add_on.manifest.opens_with(file_name) {
+            self.wake(cx);
+        }
+    }
+
+    /// The citation picker opened.
+    pub fn wake_for_citations(&mut self, cx: &mut Context<Self>) {
+        if self.add_on.manifest.activates(&Activation::Citations) {
+            self.wake(cx);
+        }
     }
 
     /// Starts the program now if it should not wait for the panel to show.
@@ -138,9 +203,15 @@ impl AddonPanel {
         &self.citations
     }
 
+    /// Counts up whenever the add-on offers other citations.
+    pub fn citations_generation(&self) -> u64 {
+        self.citations_generation
+    }
+
     /// Tells the add-on about a saved file, if it runs with the project or asked.
     pub fn notify_saved(&self, path: &str) {
-        if self.add_on.manifest.activation == Activation::Project || self.wants(EventKind::Saved) {
+        let with_project = self.add_on.manifest.activation.iter().any(|activation| matches!(activation, Activation::Project | Activation::Contains(_)));
+        if with_project || self.wants(EventKind::Saved) {
             self.send(HostMessage::Saved { path: path.to_string() });
         }
     }
@@ -193,9 +264,9 @@ impl AddonPanel {
         true
     }
 
-    pub fn notify_citation_picked(&self, key: &str) {
+    pub fn notify_citation_picked(&self, key: &str, cited: &str) {
         if self.citations.iter().any(|entry| entry.key == key) {
-            self.send(HostMessage::CitationPicked { key: key.to_string() });
+            self.send(HostMessage::CitationPicked { key: key.to_string(), cited: (cited != key).then(|| cited.to_string()) });
         }
     }
 
@@ -266,6 +337,7 @@ impl AddonPanel {
         self.stop();
         cx.emit(AddonPanelEvent::Stopped);
         self.stopped = None;
+        self.crashes.clear();
         self.view = Node::default();
         self.dialog = None;
         cx.emit(AddonPanelEvent::DialogChanged);
@@ -278,7 +350,25 @@ impl AddonPanel {
         cx.notify();
     }
 
+    /// Whether the program runs, waits to start or stopped, in a few words.
+    pub fn state(&self) -> String {
+        match (&self.process, &self.stopped) {
+            (Some(_), _) => "Running".to_string(),
+            (None, Some(reason)) => format!("Stopped: {reason}"),
+            (None, None) => "Starts when needed".to_string(),
+        }
+    }
+
+    /// The user starts it again, which forgives earlier crashes.
+    pub fn restart_now(&mut self, cx: &mut Context<Self>) {
+        self.stop();
+        cx.emit(AddonPanelEvent::Stopped);
+        self.crashes.clear();
+        self.start(cx);
+    }
+
     fn stop(&mut self) {
+        self.restart = None;
         self.task = None;
         self.process = None;
         self.subscriptions.clear();
@@ -288,6 +378,7 @@ impl AddonPanel {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         self.invalid = None;
+        self.restart = None;
         let (process, mut events) = match AddonProcess::start(&self.add_on) {
             Ok(started) => started,
             Err(error) => {
@@ -300,7 +391,8 @@ impl AddonPanel {
         // An add-on gets the version it was written for, and features only from 2 on.
         let api = self.add_on.manifest.api.min(API_VERSION);
         let features = if api >= 2 { FEATURES.iter().map(ToString::to_string).collect() } else { Vec::new() };
-        process.send(HostMessage::Init { api, project, host_version: env!("CARGO_PKG_VERSION").to_string(), features });
+        let data_dir = addons::data_directory(&self.add_on.manifest.id).and_then(|data| std::fs::create_dir_all(&data).ok().map(|()| data.display().to_string()));
+        process.send(HostMessage::Init { api, project, host_version: env!("CARGO_PKG_VERSION").to_string(), features, data_dir });
         self.process = Some(process);
         self.stopped = None;
         self.task = Some(cx.spawn(async move |this, cx| {
@@ -373,7 +465,13 @@ impl AddonPanel {
                     self.view_changed(cx);
                 }
             }
-            ProcessEvent::Message(AddonMessage::Notify { text, .. }) => cx.emit(AddonPanelEvent::Notify(text)),
+            ProcessEvent::Message(AddonMessage::Notify { text, tone }) => cx.emit(AddonPanelEvent::Notify(text, tone)),
+            ProcessEvent::Message(AddonMessage::SetFileBanner { path, banner }) => {
+                let permissions = &self.add_on.manifest.permissions;
+                if permissions.contains(&Permission::Citations) || permissions.contains(&Permission::EditDocuments) {
+                    cx.emit(AddonPanelEvent::FileBanner { path, banner });
+                }
+            }
             ProcessEvent::Message(AddonMessage::SetStatus { mut items }) => {
                 if self.speaks_two() {
                     // A line, not a page: a few short items.
@@ -408,10 +506,23 @@ impl AddonPanel {
             ProcessEvent::Message(AddonMessage::SetCitations { entries }) => {
                 if self.add_on.manifest.permissions.contains(&Permission::Citations) {
                     self.citations = entries;
+                    self.citations_generation += 1;
+                    cx.emit(AddonPanelEvent::CitationsChanged);
+                }
+            }
+            ProcessEvent::Message(AddonMessage::CitationInfo { key, sections, actions }) => {
+                if self.add_on.manifest.permissions.contains(&Permission::Citations) {
+                    cx.emit(AddonPanelEvent::CitationInfo { key, sections, actions });
+                }
+            }
+            ProcessEvent::Message(AddonMessage::CitationHits { query, hits }) => {
+                if self.add_on.manifest.permissions.contains(&Permission::Citations) {
+                    cx.emit(AddonPanelEvent::CitationHits { query, hits });
                 }
             }
             ProcessEvent::Message(AddonMessage::SetDialog { view }) => {
-                if self.looks_up_dois() {
+                // Dialogs for looking up a DOI, and for citation add-ons' own steps.
+                if self.looks_up_dois() || self.add_on.manifest.permissions.contains(&Permission::Citations) {
                     self.dialog_asked = false;
                     self.dialog = view;
                     self.view_changed(cx);
@@ -419,7 +530,7 @@ impl AddonPanel {
                 }
             }
             ProcessEvent::Invalid(error) => self.invalid = Some(error),
-            ProcessEvent::Exited(reason) => {
+            ProcessEvent::Exited { reason, clean } => {
                 if std::mem::take(&mut self.dialog_asked) {
                     cx.emit(AddonPanelEvent::LookupFailed(format!("{} stopped: {reason}", self.add_on.manifest.name)));
                 }
@@ -430,7 +541,22 @@ impl AddonPanel {
                 self.citations.clear();
                 self.dialog = None;
                 cx.emit(AddonPanelEvent::DialogChanged);
-                self.stopped = Some(reason);
+                let pause = if clean { None } else { restart_pause(&mut self.crashes, Instant::now()) };
+                match pause {
+                    Some(pause) => {
+                        self.stopped = Some(format!("{reason}. Starting again in {} s.", pause.as_secs()));
+                        self.restart = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(pause).await;
+                            this.update(cx, |this, cx| {
+                                if this.process.is_none() {
+                                    this.start(cx);
+                                }
+                            })
+                            .ok();
+                        }));
+                    }
+                    None => self.stopped = Some(reason),
+                }
             }
         }
     }
@@ -640,7 +766,7 @@ impl AddonPanel {
                                     element.child(div().text_color(theme::color(theme::palette().ui_muted)).child(option.description.clone()))
                                 }),
                         )
-                        .when(index == selected, |element| element.child(div().flex_none().text_color(theme::color(theme::palette().accent)).child("✓")))
+                        .when(index == selected, |element| element.child(gpui::svg().path("icons/check-circle.svg").size(px(12.)).flex_none().text_color(theme::color(theme::palette().accent))))
                 })),
         );
         div().child(deferred(backdrop).with_priority(1)).child(deferred(list).with_priority(2)).into_any_element()
@@ -837,14 +963,19 @@ impl AddonPanel {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::color(theme::palette().panel)))
                     .on_click(cx.listener(move |this, _, _, _| this.send(HostMessage::Click { id: check.clone() })))
+                    // A tick in the text color: a filled box alone reads as
+                    // either state in the paper themes.
                     .child(
                         div()
                             .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .size(px(CHECK_SIZE))
                             .rounded(px(3.))
                             .border_1()
-                            .border_color(theme::color(if *checked { theme::palette().accent } else { theme::palette().ui_muted }))
-                            .when(*checked, |style| style.bg(theme::color(theme::palette().accent))),
+                            .border_color(theme::color(theme::palette().ui_muted))
+                            .when(*checked, |style| style.child(gpui::svg().path("icons/check.svg").size(px(CHECK_SIZE - 2.)).text_color(theme::color(theme::palette().ui_text)))),
                     )
                     .child(label.clone())
                     .into_any_element()
@@ -852,7 +983,7 @@ impl AddonPanel {
             Node::Alert { text } => {
                 div().flex_none().p(px(8.)).rounded(px(4.)).bg(theme::color(theme::palette().error_panel)).font_weight(FontWeight::SEMIBOLD).child(text.clone()).into_any_element()
             }
-            Node::Divider => div().flex_none().h(px(1.)).bg(theme::color(theme::palette().panel)).into_any_element(),
+            Node::Divider => div().flex_none().h(px(1.)).bg(theme::color(theme::palette().divider)).into_any_element(),
             Node::Markdown { id, text } => match id.as_deref().and_then(|id| self.documents.get(id)) {
                 Some(document) => self.render_blocks(&document.blocks, cx),
                 // Without an id it cannot stream, so it is short and read here.
@@ -1182,7 +1313,10 @@ impl Render for AddonPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.viewport = window.viewport_size();
         // The add-on can take the dropdown away while its list shows.
-        if self.open_dropdown.as_ref().is_some_and(|open| !contains_dropdown(&self.view, &open.id) && !self.status.iter().any(|item| item.id == open.id && !item.options.is_empty())) {
+        // A dropdown of the dialog counts too.
+        if self.open_dropdown.as_ref().is_some_and(|open| {
+            !contains_dropdown(&self.view, &open.id) && !self.dialog.as_ref().is_some_and(|dialog| contains_dropdown(dialog, &open.id)) && !self.status.iter().any(|item| item.id == open.id && !item.options.is_empty())
+        }) {
             self.close_dropdown(window, cx);
         }
         // Taken out and put back, so that drawing never copies the whole view.
@@ -1228,7 +1362,7 @@ impl Render for AddonPanel {
                         .rounded(px(4.))
                         .cursor_pointer()
                         .bg(theme::color(theme::palette().divider))
-                        .on_click(cx.listener(|this, _, _, cx| this.start(cx)))
+                        .on_click(cx.listener(|this, _, _, cx| this.restart_now(cx)))
                         .child("Restart"),
                 )
             })
@@ -1239,6 +1373,15 @@ impl Render for AddonPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crashes_back_off_then_stop_and_are_forgiven_later() {
+        let start = Instant::now();
+        let mut crashes = Vec::new();
+        let pauses: Vec<_> = (0..4).map(|minute| restart_pause(&mut crashes, start + Duration::from_secs(minute * 10))).collect();
+        assert_eq!(pauses, [Some(RESTART_PAUSES[0]), Some(RESTART_PAUSES[1]), Some(RESTART_PAUSES[2]), None]);
+        assert_eq!(restart_pause(&mut crashes, start + Duration::from_secs(1000)), Some(RESTART_PAUSES[0]));
+    }
 
     fn text(id: &str, value: &str) -> Node {
         Node::Text { id: Some(id.to_string()), text: value.to_string(), muted: false }

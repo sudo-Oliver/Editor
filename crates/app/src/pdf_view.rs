@@ -1334,11 +1334,12 @@ impl PdfView {
     }
 
     /// The colors of dark pages. A light theme borrows the dark one, so that the
-    /// button always gives dark pages.
+    /// button always gives dark pages; light paper borrows dark paper.
     fn recolor(&self) -> Option<Recolor> {
         self.invert.then(|| {
             let palette = theme::palette();
-            let palette = if theme::is_light(palette.bg) { theme::Palette::OVERLEAF_DARK } else { palette };
+            let dark = if theme::look().paper { theme::Palette::PAPER_INK_DARK } else { theme::Palette::OVERLEAF_DARK };
+            let palette = if theme::is_light(palette.bg) { dark } else { palette };
             Recolor { paper: palette.bg, ink: palette.code_text }
         })
     }

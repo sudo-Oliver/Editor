@@ -86,6 +86,9 @@ pub struct Config {
     pub engine: Option<Engine>,
     pub trigger: Trigger,
     pub debounce_ms: u64,
+    /// How add-ons make keys for new bibliography entries, such as
+    /// `{author}{year}{word}`. Keys already in use never change.
+    pub citation_key: Option<String>,
     /// Folders outside the project where LaTeX also looks for files, such as a
     /// theme that several decks share. Relative to the project, so that they
     /// stay right in a clone that sits beside the same folders.
@@ -106,6 +109,7 @@ impl Default for Config {
             engine: None,
             trigger: Trigger::Save,
             debounce_ms: 300,
+            citation_key: None,
             tex_folders: Vec::new(),
             modes: BTreeMap::new(),
             trigger_set: false,

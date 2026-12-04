@@ -32,13 +32,9 @@ Open for the next session on the Mac:
   Count only MacTeX or a full TeX Live, and search `/Library/TeX/texbin`
   first. Test with BasicTeX installed.
 
-## Slides: `feat/slides` (from 2026-12-01)
+## Slides (on `main` since 2026-12-04)
 
-Slide work for after v0.1.0, plan in [plans/slides.md](plans/slides.md).
-Branched from `main`; for live tests merge it into a detached worktree of
-`exp/addons` (conflicts: `config.rs` keeps `citation_key` and `tex_folders`,
-the `use build::`/`use addon_api::` lines of `workspace.rs` take both sides,
-`assets.rs` adds "slide" to the add-on branch's icon list).
+Slides are core, plan in [plans/slides.md](plans/slides.md).
 
 - Done: every item of the plan, phases 1 to 3.
   - Writing: frame-only build, overflow check, `[fragile]` lint and fix,
@@ -63,13 +59,73 @@ the `use build::`/`use addon_api::` lines of `workspace.rs` take both sides,
     a file the scripts name, frontmatter or a `---` split. README and the
     like never. The `package.json` answer is cached 2 s (checked per frame).
 - Untested by hand: two screens.
-- `feat/slides-2` (2026-12-04, off local `main`, not merged): phase 4 of
-  the plan. Document type override (`[modes]` in `.editor.toml`,
+- Phase 4 (`feat/slides-2`, merged 2026-12-04): Document type override (`[modes]` in `.editor.toml`,
   `build::deck_mode`), wider detection, F5/Shift+F5, Script (PDF) and
   lecture templates, slide pictures in the outline, new/duplicate/move
   slide and aspect ratio (`build::slides`). Every slide command shows only
   for a deck (`Workspace::slide_dialect`, palette group "Slides"): a paper
   sees none of it. Live tests in the worktree `Editor-slidetest`.
+
+## Add-ons and Zotero (on `main` since 2026-12-04)
+
+The add-on work of `exp/addons` reached `main` on 2026-12-04, with the
+user's yes. The Zotero add-on lives in its own repo
+[sudo-Oliver/editor-zotero](https://github.com/sudo-Oliver/editor-zotero):
+sync, a linked `.bib`, search in the `\cite` menu, offline and fast.
+
+- The user's citation format is never rewritten: no change to the style,
+  preamble or cite commands, and the user's `.bib` only gets entries
+  appended (`citations::addition`). Keys never change once given.
+- Host API so far (feature `bib_write`): `AddBibEntry`, `WriteManagedBib`
+  (a file whose first line is `% editor:managed` gets no new entries; it stays
+  editable, its bookkeeping lines are drawn dimmed), and
+  `CitationEntry.bibtex`: a picked source goes into the bibliography before
+  its key is cited.
+- Native look (2026-12-01): `CitationEntry.item_type` gives each picker row
+  an item-type icon (`bib::item_icon`, icons `item-*`), rows the project
+  lacks carry the add-on's icon; `InfoSection.marks` brings annotations with
+  their Zotero color (`theme::mark_color` inks them in paper mode);
+  `InfoAction.icon`; `OpenUrl` (manifest `url_schemes`) for "Show in Zotero";
+  `SetFileBanner`/`BannerAction` put a line above a linked `.bib`. Picker
+  details and hover card share `citation_card::source_info`. Zotero's words:
+  My Library, group names, Notes, Annotations.
+- Picker: `CitationQuery`/`CitationHits` bring full-text hits from the add-on
+  (with the place in the PDF); rows rank: own `.bib`, literal matches, PDF
+  hits, loose matches.
+- Agents drive the editor through `tools/editor-mcp` (an MCP server, outside
+  the workspace) and the cargo feature `automation` (`crates/app/src/
+  automation.rs`, never in a release): type, keys, actions, click, state,
+  screenshots. Build with `cargo build -p app --features addons,automation`.
+- Each work once: the add-on merges Zotero's own duplicates (DOI, ISBN, or
+  title + year + authors; two DOIs never merge), and `CitationEntry` carries
+  doi/title/year/authors so that `bib::CitationRows` shows a work the project
+  has as the project's entry and a new one under the key it will get
+  (`keygen`, then `AddBibEntry` with that key; a key of another work is never
+  reused).
+- Zotero need not run: with it closed the add-on reads `zotero.sqlite` and the
+  FTS5 index in `fulltext.sqlite` read-only and lock-free; with it running and
+  its API on, the local API. Measured at 10k items: read 70 ms, picker rows
+  45 ms (then kept until something changes), a keystroke under 5 ms, full text
+  under 2 ms.
+- Linked bibliographies: File or file tree > New file > From
+  Zotero links a `.bib` to the library, a group or a collection (with the
+  ones inside), declares it as the document does (`citations::declare`), and
+  keeps it in step every 3 s while linked, about 2.5 s from saving in Zotero
+  to the file. The file stays editable: `citations::managed` marks each entry
+  (`% source: <id> <hash>`) and never overwrites one the user changed; what
+  the user deletes stays out (`.editor/managed/<file>.json`), cited entries
+  stay when Zotero drops them. Links live in `.editor/zotero.json`.
+- Notes, highlights and "Open PDF" for a source in the picker's details and
+  the hover card (`CitationFocus`/`CitationInfo`/`CitationAction`); the PDF
+  opens read-only in a tab beside the build's PDF (`OpenPdf`).
+- A project moves between computers through git: `.editor` (hidden in the
+  file tree) holds links and ledgers by Zotero's own keys, no paths. What a
+  computer's Zotero has held lives outside the project (data dir
+  `managed/<hash>.json`), so a clone whose Zotero has not synced yet drops
+  nothing and its banner says "not in Zotero on this computer yet". Saving
+  one's own `.bib` syncs the links again, so a key moves between files
+  without ever being in two.
+- No account, nothing leaves the computer: no web API, no zotero.org.
 
 ## Rules for the project
 
@@ -147,7 +203,7 @@ Open on purpose:
 - Files changed outside the editor while it was closed are not synced live.
 - The relay URL is not configurable.
 
-Goal behind it: the local-first alternative to Overleaf, also for thesis
+Goal behind it: local-first writing together, also for thesis
 reviews with supervisors.
 
 ## Windows pitfalls

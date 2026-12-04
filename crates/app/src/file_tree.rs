@@ -26,7 +26,10 @@ pub fn scan(root: &Path, collapsed: &HashSet<PathBuf>) -> Vec<TreeEntry> {
         .require_git(false)
         .filter_entry(|entry| {
             let name = entry.file_name();
+            // `.editor` holds the editor's own bookkeeping (review state,
+            // links to Zotero, what a linked .bib keeps out), nothing to edit.
             name != ".git"
+                && name != ".editor"
                 && name != ".build"
                 && name != ".DS_Store"
                 && !name.to_string_lossy().starts_with(crate::atomic::TEMP_PREFIX)

@@ -18,8 +18,14 @@ icons!(
     "file-markdown", "file-md", "file-plus", "file-tex", "file-toml", "file-txt", "file-typ", "folder",
     "folder-plus", "git-branch", "help", "home", "image", "layout", "link", "log", "math", "minus",
     "outline", "pencil", "people", "plus", "position", "puzzle", "quote", "redo", "refresh", "settings", "sigma", "slide", "table", "undo", "upload", "vim",
-    "check-circle", "code", "grid", "list", "play", "wrench", "paperclip", "binder-clip",
+    "check", "check-circle", "code", "grid", "list", "play", "wrench", "paperclip", "binder-clip",
+    "item-article", "item-chapter", "item-thesis", "item-paper", "item-web", "item-data", "item-attachment", "item-note",
 );
+
+/// `name` when it is one of the drawn icons, for names that add-ons send.
+pub fn known_icon(name: &str) -> Option<&'static str> {
+    ICONS.iter().map(|(path, _)| *path).find(|path| path.strip_prefix("icons/").and_then(|rest| rest.strip_suffix(".svg")) == Some(name)).map(|path| &path[6..path.len() - 4])
+}
 
 /// iA Writer Quattro for paper mode, under the SIL Open Font License, see `assets/fonts/LICENSE.md`.
 #[cfg(target_os = "macos")]

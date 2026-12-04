@@ -11,8 +11,9 @@ pub fn split_names(text: &str) -> Vec<&str> {
             b'{' => depth += 1,
             b'}' => depth = depth.saturating_sub(1),
             byte if depth == 0 && byte.is_ascii_whitespace() => {
-                let word = &text[index + 1..];
-                if word.len() > 4 && word[..3].eq_ignore_ascii_case("and") && word.as_bytes()[3].is_ascii_whitespace() {
+                // Bytes, not `&str` slices: a name may go on with `Ál` or `Šá`.
+                let word = &bytes[index + 1..];
+                if word.len() > 4 && word[..3].eq_ignore_ascii_case(b"and") && word[3].is_ascii_whitespace() {
                     names.push(text[start..index].trim());
                     index += 4;
                     start = index;
@@ -259,6 +260,12 @@ pub(crate) fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn names_with_accents_right_after_a_space_split_without_panic() {
+        assert_eq!(super::split_names("Erickson, John and Ál Rossi and Šá Kim"), ["Erickson, John", "Ál Rossi", "Šá Kim"]);
+        assert_eq!(super::split_names("A áé"), ["A áé"]);
+    }
+
     use super::*;
 
     #[test]

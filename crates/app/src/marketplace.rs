@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashMap,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
@@ -40,6 +40,18 @@ pub struct CatalogEntry {
     pub permissions: Vec<Permission>,
     /// By platform, such as `darwin-arm64`.
     pub downloads: HashMap<String, Download>,
+    /// The oldest editor it runs in, as `>=0.2.0`.
+    #[serde(default)]
+    pub editor: Option<String>,
+    /// Its README, shown on the details page before installing.
+    #[serde(default)]
+    pub readme_url: Option<String>,
+    /// Its icon as SVG text, so the list needs no download per add-on.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Where `icon` was written for drawing; set by `fetch`.
+    #[serde(skip)]
+    pub icon_path: Option<PathBuf>,
 }
 
 impl CatalogEntry {
@@ -47,16 +59,23 @@ impl CatalogEntry {
         self.downloads.get(&platform())
     }
 
-    pub fn permission_text(&self) -> String {
-        permission_text(&self.permissions)
+    /// Whether this editor is new enough for it.
+    pub fn fits_this_editor(&self) -> bool {
+        self.editor.as_deref().is_none_or(|range| !is_newer(range.trim().trim_start_matches(">=").trim(), env!("CARGO_PKG_VERSION")))
     }
 }
 
-pub fn permission_text(permissions: &[Permission]) -> String {
-    if permissions.is_empty() {
-        return "Asks for no permissions.".to_string();
+/// A README from the catalog. Blocks; only for the details page the user opened.
+pub fn fetch_text(url: &str) -> Result<String, String> {
+    let local_test = std::env::var_os(CATALOG_OVERRIDE).is_some() && url.starts_with("file://");
+    if !url.starts_with("https://") && !local_test {
+        return Err("The README is not on an https address.".to_string());
     }
-    permissions.iter().map(|permission| permission.description()).collect::<Vec<_>>().join(", ")
+    let output = curl(CATALOG_SECONDS).args(["--max-filesize", "1000000"]).arg(url).output().map_err(|error| format!("Cannot run curl: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("Cannot load the README: {}", failure(&output)));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub fn platform() -> String {
@@ -103,7 +122,29 @@ pub fn fetch() -> Result<Vec<CatalogEntry>, String> {
     if !output.status.success() {
         return Err(failure(&output));
     }
-    parse_catalog(&String::from_utf8_lossy(&output.stdout))
+    let mut entries = parse_catalog(&String::from_utf8_lossy(&output.stdout))?;
+    if let Some(directory) = crate::settings::default_path().and_then(|path| Some(path.parent()?.join("catalog-icons"))) {
+        store_icons(&mut entries, &directory);
+    }
+    Ok(entries)
+}
+
+const MAX_ICON_BYTES: usize = 32 * 1024;
+
+/// Writes each catalog icon to a file named by its content, so a changed icon
+/// is never drawn from an old cache. An icon that is not SVG stays unused.
+fn store_icons(entries: &mut [CatalogEntry], directory: &Path) {
+    for entry in entries {
+        let Some(icon) = entry.icon.as_deref() else { continue };
+        let safe_id = !entry.id.is_empty() && entry.id.chars().all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_');
+        if !safe_id || icon.len() > MAX_ICON_BYTES || !icon.trim_start().starts_with("<svg") {
+            continue;
+        }
+        let path = directory.join(format!("{}-{}.svg", entry.id, &sha256_hex(icon.as_bytes())[..12]));
+        if path.is_file() || (std::fs::create_dir_all(directory).is_ok() && std::fs::write(&path, icon).is_ok()) {
+            entry.icon_path = Some(path);
+        }
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -181,7 +222,7 @@ pub fn install(entry: &CatalogEntry, directory: &Path, previous: Option<&Install
     run_tar(crate::platform::command(crate::platform::system_program("tar")).arg("-xzf").arg(&archive).arg("--no-same-owner").arg("-C").arg(&unpacked))?;
     let manifest = addons::read_manifest(&unpacked)?;
     check_against_catalog(&manifest, entry)?;
-    if !unpacked.join(&manifest.program).is_file() {
+    if !addons::program_in(&unpacked, &manifest.program).is_file() {
         return Err(format!("The download of {} has no program.", entry.name));
     }
     addons::install_from(&unpacked, directory)?;
@@ -212,6 +253,10 @@ mod tests {
             api: API_VERSION,
             permissions: vec![Permission::ReadProject],
             downloads: [(platform(), Download { url, sha256 })].into(),
+            editor: None,
+            readme_url: None,
+            icon: None,
+            icon_path: None,
         }
     }
 
@@ -245,6 +290,17 @@ mod tests {
         let entries = parse_catalog(&text).unwrap();
         assert_eq!(entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["good"]);
         assert!(parse_catalog("nonsense").is_err());
+    }
+
+    #[test]
+    fn only_svg_icons_with_safe_names_are_stored() {
+        let directory = tempdir().unwrap();
+        let with = |id: &str, icon: &str| CatalogEntry { id: id.to_string(), icon: Some(icon.to_string()), ..entry(String::new(), String::new()) };
+        let mut entries = [with("good", "<svg/>"), with("../evil", "<svg/>"), with("html", "<html>"), with("big", &format!("<svg>{}</svg>", "x".repeat(MAX_ICON_BYTES)))];
+        store_icons(&mut entries, directory.path());
+        let stored: Vec<_> = entries.iter().filter(|entry| entry.icon_path.is_some()).map(|entry| entry.id.as_str()).collect();
+        assert_eq!(stored, ["good"]);
+        assert_eq!(fs::read_to_string(entries[0].icon_path.as_ref().unwrap()).unwrap(), "<svg/>");
     }
 
     #[test]

@@ -85,3 +85,14 @@ When it is done, download `Editor-windows-setup` from the run and unpack it.
 
 - [ ] With a newer release published, the update bar appears; Install replaces Editor and starts it again.
 - [ ] Settings > Apps > Editor > Uninstall removes it, the Start menu entry and the `editor` command.
+
+## 9. Zotero add-on (branch `exp/addons` only, not in v0.1.0)
+
+Build with `cargo run -p app --features addons`, install the add-on from `editor-zotero`.
+
+- [ ] With Zotero closed, the `\cite` menu lists the library from `%APPDATA%\Zotero\Zotero\zotero.sqlite` (or the data folder set in Zotero); with Zotero open and its local API on, too.
+- [ ] Full-text hits from PDFs show in the picker; Open PDF opens a `file:///C:/...` attachment read-only in a tab.
+- [ ] Show in Zotero (picker, hover card, banner) brings Zotero to the item or collection (`zotero://` registered by Zotero's installer).
+- [ ] New file > From Zotero links a collection with its subcollections; a change in Zotero reaches the `.bib` within a few seconds; an entry edited in the file stays.
+- [ ] Two linked files never hold the same work; no key twice across all `.bib` files.
+- [ ] Without Zotero installed: no error, the add-on says Zotero was not found.
