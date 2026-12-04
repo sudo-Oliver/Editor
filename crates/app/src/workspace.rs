@@ -452,6 +452,9 @@ pub struct Workspace {
     active: Option<usize>,
     outline: Vec<OutlineItem>,
     outline_version: (usize, u64),
+    outline_scroll: ScrollHandle,
+    /// The outline row of the slide the outline last scrolled to.
+    outline_followed: std::cell::Cell<Option<usize>>,
     /// The active document and the number of documents when the active view last
     /// got the names of the others.
     symbols_version: (usize, usize, usize),
@@ -692,6 +695,7 @@ impl Workspace {
             PdfViewEvent::BackwardSearch { page, x, y } => this.backward_search(*page, *x, *y, window, cx),
             PdfViewEvent::Failed(message) => this.set_status(message.clone(), cx),
             PdfViewEvent::Bookmarks(pages) => this.map_slidev(pages, cx),
+            PdfViewEvent::Thumbnail => cx.notify(),
             PdfViewEvent::SlideTurned(_) | PdfViewEvent::Pointer(_) => {}
         });
         // Edits live in memory only, so closing must not lose them.
@@ -813,6 +817,8 @@ impl Workspace {
             active: None,
             outline: Vec::new(),
             outline_version: (usize::MAX, 0),
+            outline_scroll: ScrollHandle::new(),
+            outline_followed: std::cell::Cell::new(None),
             symbols_version: (usize::MAX, 0, 0),
             package_hints: Vec::new(),
             loaded_packages: Arc::default(),
@@ -3144,6 +3150,19 @@ impl Workspace {
             self.markdown.update(cx, |preview, cx| preview.reveal(head, cx));
             return;
         }
+        if self.settings.auto_scroll_pdf
+            && self.engine == Some(Engine::Typst)
+            && let Some(row) = self.active_view().and_then(|view| {
+                let state = &view.read(cx).state;
+                let line = state.buffer().offset_to_line(state.selections().primary().head);
+                heading_trail(&self.outline, line).into_iter().rev().find(|index| self.outline[*index].kind == editor_core::HeadingKind::Slide)
+            })
+            && let Some(page) = self.slide_page(row, cx)
+        {
+            let location = PdfLocation { page, x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+            self.pdf.update(cx, |pdf, cx| pdf.follow(location, cx));
+            return;
+        }
         if !self.settings.auto_scroll_pdf || self.synctex_unavailable_reason().is_some() {
             return;
         }
@@ -3162,6 +3181,38 @@ impl Workspace {
             let location = self.full_slide(view, line, location, cx);
             self.pdf.update(cx, |pdf, cx| pdf.follow(location, cx));
         }
+    }
+
+    /// The page that shows the slide of an outline row with all its steps.
+    /// Each search is a lookup in what the build left, so it is cheap enough
+    /// for the rows on screen.
+    fn slide_page(&self, row: usize, cx: &App) -> Option<usize> {
+        let item = self.outline.get(row).filter(|item| item.kind == editor_core::HeadingKind::Slide)?;
+        let view = self.active_view()?;
+        let view = view.read(cx);
+        let path = view.path.as_deref()?;
+        let line = item.line;
+        if let Some(map) = &self.slidev {
+            let slide = map.slides.iter().position(|slide| slide.file == path && (slide.first..=slide.last).contains(&line))?;
+            return map.pages.iter().rposition(|on| *on == slide);
+        }
+        let next = self.outline[row + 1..]
+            .iter()
+            .find(|next| matches!(next.kind, editor_core::HeadingKind::Slide | editor_core::HeadingKind::Section) && next.line > line)
+            .map_or(usize::MAX, |next| next.line);
+        if let Some(synctex) = &self.synctex {
+            return synctex.pages(path, line + 1..=next).into_iter().max();
+        }
+        // Typst writes no SyncTeX: in a file that holds the whole deck, the
+        // n-th slide is the n-th page when the counts agree.
+        if self.engine == Some(Engine::Typst) && self.pdf_main.as_deref() == Some(path) {
+            let slides = self.outline.iter().filter(|item| item.kind == editor_core::HeadingKind::Slide);
+            let pages = self.pdf.read(cx).page_count();
+            if slides.clone().count() == pages {
+                return slides.take_while(|other| other.line < line).count().into();
+            }
+        }
+        None
     }
 
     /// The page of a Slidev deck for a line of one of its files: the slide's
@@ -3201,6 +3252,15 @@ impl Workspace {
         self.pdf_is_deck = deck;
         let on = deck && !self.scroll_decks;
         self.pdf.update(cx, |pdf, cx| pdf.set_slide_view(on, cx));
+    }
+
+    fn toggle_slide_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_settings(|settings| settings.slide_list = !settings.slide_list, window, cx);
+        if self.settings.slide_list {
+            self.pdf.update(cx, |pdf, _| pdf.want_thumbnails(Vec::new(), 0));
+        }
+        self.outline_followed.set(None);
+        cx.notify();
     }
 
     fn toggle_slide_view(&mut self, cx: &mut Context<Self>) {
@@ -5864,6 +5924,15 @@ impl Workspace {
             } else {
                 outline::outline(headings, state.language())
             };
+            // A slide without a title goes by its first words.
+            let language = state.language();
+            for item in items.iter_mut().filter(|item| item.kind == editor_core::HeadingKind::Slide && item.title == "Slide") {
+                let lines = (item.line + 1..buffer.line_count().min(item.line + 13)).map(|line| buffer.line_text(line));
+                let lines: Vec<_> = lines.collect();
+                if let Some(words) = outline::first_words(lines.iter().map(|line| line.as_ref()), language) {
+                    item.title = words;
+                }
+            }
             if key.0 == self.outline_version.0 {
                 outline::carry_collapsed(&self.outline, &mut items);
             }
@@ -6656,8 +6725,44 @@ impl Workspace {
         };
         let trail = cursor_line.map_or_else(Vec::new, |line| heading_trail(&self.outline, line));
         let here = trail.last().copied();
-        let rows = outline::visible(&self.outline).map(|(index, item)| {
+        // A deck shows each slide as a small picture of its page in the last
+        // build, since many slides have no title to find them by.
+        let pictures = self.pdf_is_deck && !self.settings.slide_list && self.pdf.read(cx).has_document();
+        let visible: Vec<(usize, &OutlineItem)> = outline::visible(&self.outline).collect();
+        let picture_width = (f32::from(self.file_panel_width) - OUTLINE_SPINE - 12. - 34. - 12.).clamp(60., 240.);
+        let mut slide_pages: HashMap<usize, usize> = HashMap::new();
+        if pictures {
+            // The rows on screen in the last frame, or the first ones before it.
+            let viewport = self.outline_scroll.bounds();
+            let offset = self.outline_scroll.offset().y;
+            let on_screen = |position: usize| match self.outline_scroll.bounds_for_item(position) {
+                Some(row) if viewport.size.height > px(0.) => row.bottom() + offset > viewport.top() && row.top() + offset < viewport.bottom(),
+                _ => position < 12,
+            };
+            for (position, (index, item)) in visible.iter().enumerate() {
+                if item.kind == editor_core::HeadingKind::Slide
+                    && on_screen(position)
+                    && let Some(page) = self.slide_page(*index, cx)
+                {
+                    slide_pages.insert(*index, page);
+                }
+            }
+            let mut pages: Vec<usize> = slide_pages.values().copied().collect();
+            pages.sort_unstable();
+            pages.dedup();
+            self.pdf.update(cx, |pdf, _| pdf.want_thumbnails(pages, (picture_width * 2.).round() as u32));
+            // The outline keeps the slide of the cursor in view.
+            if self.outline_followed.get() != here {
+                self.outline_followed.set(here);
+                if let Some(position) = visible.iter().position(|(index, _)| Some(*index) == here) {
+                    self.outline_scroll.scroll_to_item(position);
+                }
+            }
+        }
+        let spine = || div().absolute().top_0().bottom_0().left(px(OUTLINE_SPINE - 0.5)).w(px(1.)).bg(theme::color(palette.divider));
+        let rows = visible.iter().map(|&(index, item)| {
             let line = item.line;
+            let page = slide_pages.get(&index).copied();
             let label = outline::marker_element(item, theme::color(palette.ui_muted));
             let row = div()
                 .id(index)
@@ -6666,9 +6771,13 @@ impl Workspace {
                 .flex()
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::color(palette.divider).opacity(0.35)))
+                .child(spine())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(view) = this.active_view() {
                         view.update(cx, |view, cx| view.go_to_line(line, 0, window, cx));
+                    }
+                    if let Some(page) = page {
+                        this.pdf.update(cx, |pdf, cx| pdf.go_to_page(page, cx));
                     }
                 }));
             if item.depth == 0 {
@@ -6754,7 +6863,43 @@ impl Workspace {
                         }
                     })
             };
-            row.items_start()
+            let picture = (pictures && item.kind == editor_core::HeadingKind::Slide).then(|| {
+                let pdf = self.pdf.read(cx);
+                let (width, height) = page.and_then(|page| pdf.page_size(page)).unwrap_or((16., 9.));
+                let picture_height = (picture_width * height / width.max(1.)).min(picture_width * 1.5);
+                let image = page.and_then(|page| pdf.thumbnail(page));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .w(px(picture_width))
+                            .h(px(picture_height))
+                            .rounded(px(3.))
+                            .overflow_hidden()
+                            .border_1()
+                            .map(|frame| {
+                                if here == Some(index) {
+                                    frame.border_color(theme::color(palette.accent))
+                                } else {
+                                    frame.border_color(theme::color(palette.divider))
+                                }
+                            })
+                            .bg(theme::color(palette.bg))
+                            .children(image.map(|image| img(image).size_full().object_fit(gpui::ObjectFit::Contain))),
+                    )
+                    .child(
+                        div()
+                            .w(px(picture_width))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(theme::color(if here == Some(index) { palette.ui_text } else { palette.ui_muted }))
+                            .child(item.title.clone()),
+                    )
+            });
+            let row = row
+                .items_start()
                 .py(px(6.))
                 .pl(px(OUTLINE_SPINE + 12.))
                 .pr(px(12.))
@@ -6768,26 +6913,22 @@ impl Workspace {
                         .text_size(px(11.))
                         .text_color(theme::color(palette.ui_muted))
                         .child(label),
-                )
-                .child(
-                    div()
+                );
+            match picture {
+                Some(picture) => row.child(picture).into_any_element(),
+                None => {
+                    let title = div()
                         .flex_1()
                         .min_w_0()
                         .line_clamp(2)
                         .text_ellipsis()
                         .when(here == Some(index), |title| title.font_weight(FontWeight::MEDIUM))
-                        .child(item.title.clone()),
-                )
-                .into_any_element()
+                        .child(item.title.clone());
+                    row.child(title).into_any_element()
+                }
+            }
         });
-        div().id("outline").flex_1().min_h_0().overflow_y_scroll().child(
-            div()
-                .relative()
-                .w_full()
-                .pb(px(12.))
-                .child(div().absolute().top_0().bottom_0().left(px(OUTLINE_SPINE - 0.5)).w(px(1.)).bg(theme::color(palette.divider)))
-                .children(rows),
-        )
+        div().id("outline").flex_1().min_h_0().pb(px(12.)).overflow_y_scroll().track_scroll(&self.outline_scroll).children(rows)
     }
 
     /// A quiet title in sentence case with its count, as on a page of notes. A
@@ -6961,7 +7102,11 @@ impl Workspace {
                         show_outline,
                         cx,
                         |this, _, _| this.show_outline = !this.show_outline,
-                    ))
+                    )
+                    .when(show_outline && self.pdf_is_deck, |header| {
+                        let icon = if self.settings.slide_list { "image" } else { "list" };
+                        header.child(self.header_button("outline-pictures", icon, cx, |this, window, cx| this.toggle_slide_pictures(window, cx)))
+                    }))
                     .when(show_outline, |element| element.child(self.render_outline(cx))),
             )
     }
@@ -9978,6 +10123,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &StartPresentation, window, cx| this.start_presentation(window, cx)))
             .on_action(cx.listener(|this, _: &RehearsePresentation, window, cx| this.rehearse_presentation(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSlideView, _, cx| this.toggle_slide_view(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSlidePictures, window, cx| this.toggle_slide_pictures(window, cx)))
             .on_action(cx.listener(|this, _: &DocumentTypeAuto, _, cx| this.set_document_type(None, cx)))
             .on_action(cx.listener(|this, _: &DocumentTypeSlides, _, cx| this.set_document_type(Some(build::Mode::Slides), cx)))
             .on_action(cx.listener(|this, _: &DocumentTypeText, _, cx| this.set_document_type(Some(build::Mode::Text), cx)))

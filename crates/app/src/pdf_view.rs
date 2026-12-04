@@ -56,6 +56,8 @@ pub enum PdfViewEvent {
     Pointer(Option<(usize, f32, f32)>),
     /// The zero-based pages the PDF's bookmarks lead to, when they were asked for.
     Bookmarks(Vec<usize>),
+    /// A small picture of a page, asked for with `want_thumbnails`, is ready.
+    Thumbnail,
 }
 
 /// Which part of a page shows as the slide. Beamer's notes on a second screen
@@ -153,6 +155,13 @@ pub struct PdfView {
     images: HashMap<usize, PageImage>,
     pending_drop: Vec<Arc<RenderImage>>,
     last_requested: Vec<PageRequest>,
+    /// The pages on screen at their resolution, sent before the thumbnails.
+    page_requests: Vec<PageRequest>,
+    /// Small pictures of pages for the outline of a deck, by page, with the
+    /// generation they show. An old one stays until the new one is there.
+    thumbnails: HashMap<usize, (u64, Arc<RenderImage>)>,
+    /// The pages the outline shows now, and the width of their pictures in pixels.
+    wanted_thumbnails: (Vec<usize>, u32),
     zoom: f32,
     fit_width: bool,
     zoomed_at: Option<Instant>,
@@ -222,6 +231,9 @@ impl PdfView {
             images: HashMap::new(),
             pending_drop: Vec::new(),
             last_requested: Vec::new(),
+            page_requests: Vec::new(),
+            thumbnails: HashMap::new(),
+            wanted_thumbnails: (Vec::new(), 0),
             zoom: 1.0,
             fit_width: true,
             zoomed_at: None,
@@ -315,6 +327,7 @@ impl PdfView {
         self.present_page = 0;
         self.last_requested.clear();
         self.pending_drop.extend(self.images.drain().map(|(_, image)| image.image));
+        self.pending_drop.extend(self.thumbnails.drain().map(|(_, (_, image))| image));
         self.forget_content();
         self.back.clear();
         self.forward.clear();
@@ -672,6 +685,14 @@ impl PdfView {
                     self.present_page = self.present_page.min(self.pages.len().saturating_sub(1));
                     self.error = None;
                     self.last_requested.clear();
+                    self.page_requests.clear();
+                    let count = self.pages.len();
+                    let gone: Vec<usize> = self.thumbnails.keys().copied().filter(|page| *page >= count).collect();
+                    for page in gone {
+                        if let Some((_, image)) = self.thumbnails.remove(&page) {
+                            self.pending_drop.push(image);
+                        }
+                    }
                     self.forget_content();
                     if self.wants_bookmarks
                         && let Some(worker) = &self.worker
@@ -697,6 +718,14 @@ impl PdfView {
                     return;
                 };
                 let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
+                let (wanted, width) = &self.wanted_thumbnails;
+                if request.width_px == *width && wanted.contains(&request.page) {
+                    if let Some((_, old)) = self.thumbnails.insert(request.page, (generation, image)) {
+                        self.pending_drop.push(old);
+                    }
+                    cx.emit(PdfViewEvent::Thumbnail);
+                    return;
+                }
                 let page = PageImage { image, generation, request };
                 if let Some(old) = self.images.insert(request.page, page) {
                     self.pending_drop.push(old.image);
@@ -1331,12 +1360,59 @@ impl PdfView {
                 (!up_to_date && request.width_px > 0).then_some(request)
             })
             .collect();
+        self.page_requests = wanted;
+        self.send_requests();
+    }
+
+    /// Sends the pages on screen, then the thumbnails still missing, unless
+    /// that is what the worker has already.
+    fn send_requests(&mut self) {
+        let recolor = self.recolor();
+        let (pages, width_px) = &self.wanted_thumbnails;
+        let thumbnails = pages.iter().filter(|page| **page < self.pages.len()).filter_map(|&page| {
+            let fresh = self.thumbnails.get(&page).is_some_and(|(generation, _)| *generation == self.generation);
+            (!fresh && *width_px > 0).then_some(PageRequest { page, width_px: *width_px, recolor })
+        });
+        // Pages that came in since the last layout are not asked for again.
+        let pages = self.page_requests.iter().copied().filter(|request| {
+            !self.images.get(&request.page).is_some_and(|image| image.generation == self.generation && image.request == *request)
+        });
+        let wanted: Vec<PageRequest> = pages.chain(thumbnails).collect();
         if wanted != self.last_requested {
             if let Some(worker) = &self.worker {
                 worker.render(self.generation, wanted.clone());
             }
             self.last_requested = wanted;
         }
+    }
+
+    /// Asks for small pictures of these pages, `width_px` wide, after the
+    /// pages on screen. Pictures of other pages are let go.
+    pub fn want_thumbnails(&mut self, pages: Vec<usize>, width_px: u32) {
+        if self.wanted_thumbnails.0 == pages && self.wanted_thumbnails.1 == width_px && self.thumbnails.values().all(|(generation, _)| *generation == self.generation) {
+            return;
+        }
+        if self.wanted_thumbnails.1 != width_px {
+            self.pending_drop.extend(self.thumbnails.drain().map(|(_, (_, image))| image));
+        }
+        let far: Vec<usize> = self.thumbnails.keys().copied().filter(|page| !pages.iter().any(|wanted| page.abs_diff(*wanted) <= KEEP_PAGES)).collect();
+        for page in far {
+            if let Some((_, image)) = self.thumbnails.remove(&page) {
+                self.pending_drop.push(image);
+            }
+        }
+        self.wanted_thumbnails = (pages, width_px);
+        self.send_requests();
+    }
+
+    /// The small picture of a page, which may still show the last build.
+    pub fn thumbnail(&self, page: usize) -> Option<Arc<RenderImage>> {
+        self.thumbnails.get(&page).map(|(_, image)| image.clone())
+    }
+
+    /// The size of a page in PDF points.
+    pub fn page_size(&self, page: usize) -> Option<(f32, f32)> {
+        self.pages.get(page).copied()
     }
 }
 

@@ -219,6 +219,70 @@ fn clean_latex(title: &str) -> String {
     join_lines(&result)
 }
 
+/// LaTeX commands whose arguments are no words on the slide.
+const LATEX_NO_WORDS: &[&str] = &["begin", "end", "includegraphics", "label", "vspace", "hspace", "usepackage", "setbeamertemplate", "pause", "note"];
+
+/// The first words of a slide without a title, from the lines after its
+/// start, so that an outline row says more than "Slide".
+pub fn first_words<'a>(lines: impl Iterator<Item = &'a str>, language: Language) -> Option<String> {
+    lines.take(12).find_map(|line| {
+        let line = line.trim();
+        let words = match language {
+            Language::Latex => {
+                if line.starts_with("\\end{frame}") {
+                    return Some(None);
+                }
+                latex_words(line)
+            }
+            Language::Typst => {
+                if line.starts_with(['#', ']', ')', '/']) {
+                    return None;
+                }
+                clean_markup(line.trim_start_matches(['-', '+', '=', ' ']), language)
+            }
+            _ => return None,
+        };
+        let words: String = words.chars().take(60).collect();
+        (!words.trim().is_empty()).then(|| Some(words.trim().to_string()))
+    })?
+}
+
+/// The words of a line of LaTeX, without commands and their options.
+fn latex_words(line: &str) -> String {
+    let mut result = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let mut name = String::new();
+                while let Some(letter) = chars.next_if(char::is_ascii_alphabetic) {
+                    name.push(letter);
+                }
+                if name.is_empty() {
+                    chars.next();
+                    continue;
+                }
+                // Overlays and options say nothing on the slide.
+                while chars.peek() == Some(&'<') || chars.peek() == Some(&'[') {
+                    let close = if chars.next() == Some('<') { '>' } else { ']' };
+                    chars.by_ref().find(|ch| *ch == close);
+                }
+                if LATEX_NO_WORDS.contains(&name.as_str()) || LATEX_HIDDEN_ARGUMENT.contains(&name.as_str()) {
+                    while chars.peek() == Some(&'{') {
+                        skip_group(&mut chars);
+                    }
+                }
+                result.push(' ');
+            }
+            '{' | '}' | '$' => {}
+            '%' => break,
+            '~' => result.push(' '),
+            other => result.push(other),
+        }
+    }
+    join_lines(&result)
+}
+
 /// Skips one `{...}` group, which the iterator must be at the start of.
 fn skip_group(chars: &mut std::iter::Peekable<std::str::Chars>) {
     let mut depth = 0;
@@ -299,6 +363,16 @@ mod tests {
 
     fn titles<'a>(items: impl Iterator<Item = (usize, &'a OutlineItem)>) -> Vec<&'a str> {
         items.map(|(_, item)| item.title.as_str()).collect()
+    }
+
+    #[test]
+    fn an_untitled_slide_is_named_by_its_first_words() {
+        let latex = ["  \\begin{itemize}[<+->]", "    \\item<2-> Growth \\emph{doubles} % why", "\\end{frame}"];
+        assert_eq!(first_words(latex.into_iter(), Language::Latex).as_deref(), Some("Growth doubles"));
+        let empty = ["  \\includegraphics[width=5cm]{plot}", "\\end{frame}", "Next frame"];
+        assert_eq!(first_words(empty.into_iter(), Language::Latex), None);
+        let typst = ["  #align(center)[", "    *Big* idea", "  ]"];
+        assert_eq!(first_words(typst.into_iter(), Language::Typst).as_deref(), Some("Big idea"));
     }
 
     #[test]
