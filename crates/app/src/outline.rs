@@ -34,6 +34,32 @@ const FLOAT_LEVEL: usize = usize::MAX;
 const SLIDE_LEVEL: usize = usize::MAX - 1;
 
 /// Turns parsed headings into a tree, stored flat in document order.
+/// The headings of a deck whose slides are line ranges rather than calls:
+/// the first heading on each slide becomes the slide, other headings on it
+/// go, and a slide without one gets a row by its first words.
+pub fn slide_headings(headings: Vec<Heading>, slides: &[(std::ops::Range<usize>, usize)]) -> Vec<Heading> {
+    let mut taken = vec![false; slides.len()];
+    let mut out: Vec<Heading> = Vec::with_capacity(headings.len() + slides.len());
+    for mut heading in headings {
+        let slide = slides.iter().position(|(lines, _)| lines.contains(&heading.line));
+        match (slide, heading.kind) {
+            (Some(slide), HeadingKind::Section) => {
+                if !std::mem::replace(&mut taken[slide], true) {
+                    heading.kind = HeadingKind::Slide;
+                    out.push(heading);
+                }
+            }
+            _ => out.push(heading),
+        }
+    }
+    for (_, (_, content)) in slides.iter().enumerate().filter(|(slide, _)| !taken[*slide]) {
+        out.push(Heading { level: 0, title: "Slide".into(), line: *content, numbered: false, kind: HeadingKind::Slide });
+    }
+    // A slide row comes before a figure on its first line.
+    out.sort_by_key(|heading| (heading.line, heading.kind != HeadingKind::Slide));
+    out
+}
+
 pub fn outline(headings: &[Heading], language: Language) -> Vec<OutlineItem> {
     let mut items: Vec<OutlineItem> = Vec::new();
     let mut parents: Vec<usize> = Vec::new();
@@ -497,6 +523,18 @@ mod tests {
         // Typst captions come with their brackets.
         let typst = outline(&[float(HeadingKind::Figure, "[A *bold* frog]")], Language::Typst);
         assert_eq!(typst[0].title, "A bold frog");
+    }
+
+    #[test]
+    fn slides_from_line_ranges_take_their_first_heading() {
+        let figure = Heading { level: 0, title: "[Frog]".into(), line: 3, numbered: false, kind: HeadingKind::Figure };
+        let headings = vec![heading(1, "Part", 0), heading(2, "One", 1), heading(3, "Inner", 2), figure, heading(2, "Two", 6)];
+        let slides = [(1..5, 1), (5..6, 5), (6..8, 6)];
+        let kinds: Vec<_> = slide_headings(headings, &slides).into_iter().map(|heading| (heading.line, heading.kind)).collect();
+        assert_eq!(
+            kinds,
+            [(0, HeadingKind::Section), (1, HeadingKind::Slide), (3, HeadingKind::Figure), (5, HeadingKind::Slide), (6, HeadingKind::Slide)]
+        );
     }
 
     #[test]

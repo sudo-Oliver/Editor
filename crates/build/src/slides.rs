@@ -93,6 +93,21 @@ fn line_starts(text: &str) -> Vec<usize> {
     starts
 }
 
+/// The slides of a deck as line ranges (`end` exclusive), each with the
+/// line its content starts on: after a Slidev slide's rule and frontmatter.
+pub fn slide_lines(dialect: Dialect, text: &str) -> Vec<(Range<usize>, usize)> {
+    units(dialect, text)
+        .into_iter()
+        .map(|unit| {
+            let content = match dialect {
+                Dialect::Slidev => crate::slidev::content_line(text, unit.lines.start).clamp(unit.lines.start, unit.lines.end.saturating_sub(1).max(unit.lines.start)),
+                _ => unit.lines.start,
+            };
+            (unit.lines, content)
+        })
+        .collect()
+}
+
 fn units(dialect: Dialect, text: &str) -> Vec<Unit> {
     let lines: Vec<&str> = text.split('\n').collect();
     match dialect {
@@ -566,6 +581,15 @@ mod tests {
         assert!(added[..cursor].ends_with("#pagebreak()\n= "));
         let (copy, _) = apply(text, &duplicate_slide(Dialect::TypstPages, text, 7, 0).unwrap());
         assert!(copy.ends_with("= Two\nB\n\n#pagebreak()\n= Two\nB\n"), "{copy:?}");
+    }
+
+    #[test]
+    fn slide_lines_start_after_the_rule_and_frontmatter() {
+        let text = "---\ntheme: default\n---\n\n# One\n\n---\nlayout: center\n---\n\n# Two\n";
+        let lines = slide_lines(Dialect::Slidev, text);
+        assert_eq!(lines.iter().map(|(_, content)| *content).collect::<Vec<_>>(), vec![3, 9]);
+        let pages = "#set page(paper: \"presentation-16-9\")\n= A\n#pagebreak()\nB\n";
+        assert_eq!(slide_lines(Dialect::TypstPages, pages), vec![(1..2, 1), (3..4, 3)]);
     }
 
     #[test]

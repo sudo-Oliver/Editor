@@ -6003,20 +6003,41 @@ impl Workspace {
                 let path = view.read(cx).path.clone().unwrap_or_default();
                 build::deck_mode(&path, &buffer.slice(0..buffer.line_start(40.min(buffer.line_count()))), self.file_mode(&path))
             };
-            let mut items = if slidev {
-                let kept: Vec<_> = headings
-                    .iter()
-                    .filter(|heading| buffer.line_text(heading.line).trim_start().starts_with('#'))
-                    .cloned()
-                    .collect();
-                outline::outline(&kept, state.language())
+            // Decks whose slides are no call of their own (Slidev, Touying's
+            // `==`, Typst pages split by `#pagebreak()`) get a slide row for
+            // each, so that they have pictures and numbers like Beamer frames.
+            let path = view.read(cx).path.clone().unwrap_or_default();
+            let deck_text = || buffer.to_string();
+            let dialect = if slidev {
+                Some((build::Dialect::Slidev, deck_text()))
+            } else if state.language() == Language::Typst && build::deck_mode(&path, &buffer.slice(0..buffer.line_start(60.min(buffer.line_count()))), self.file_mode(&path)) {
+                let text = deck_text();
+                build::slide_dialect(&path, &text).filter(|dialect| matches!(dialect, build::Dialect::Touying | build::Dialect::TypstPages)).map(|dialect| (dialect, text))
             } else {
-                outline::outline(headings, state.language())
+                None
+            };
+            let mut items = match dialect {
+                Some((dialect, text)) => {
+                    let kept: Vec<_> = headings
+                        .iter()
+                        .filter(|heading| !slidev || buffer.line_text(heading.line).trim_start().starts_with('#'))
+                        .cloned()
+                        .collect();
+                    outline::outline(&outline::slide_headings(kept, &build::slide_lines(dialect, &text)), state.language())
+                }
+                None => outline::outline(headings, state.language()),
             };
             // A slide without a title goes by its first words.
             let language = state.language();
+            let starts: Vec<usize> = items
+                .iter()
+                .filter(|item| matches!(item.kind, editor_core::HeadingKind::Slide | editor_core::HeadingKind::Section))
+                .map(|item| item.line)
+                .collect();
             for item in items.iter_mut().filter(|item| item.kind == editor_core::HeadingKind::Slide && item.title == "Slide") {
-                let lines = (item.line + 1..buffer.line_count().min(item.line + 13)).map(|line| buffer.line_text(line));
+                // Only the slide's own words, never those of the next one.
+                let next = starts.iter().copied().find(|line| *line > item.line).unwrap_or(usize::MAX);
+                let lines = (item.line + 1..buffer.line_count().min(item.line + 13).min(next)).map(|line| buffer.line_text(line));
                 let lines: Vec<_> = lines.collect();
                 if let Some(words) = outline::first_words(lines.iter().map(|line| line.as_ref()), language) {
                     item.title = words;
