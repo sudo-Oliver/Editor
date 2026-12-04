@@ -72,45 +72,97 @@ fn begin_document(lines: &[&str]) -> Option<usize> {
     lines.iter().position(|line| code(line).contains(BEGIN_DOCUMENT)).filter(|&index| code(lines[index]).trim_start().starts_with(BEGIN_DOCUMENT))
 }
 
-/// Whether the text is a Beamer presentation.
+/// Whether the text is a Beamer presentation: its first `\\documentclass`,
+/// before `\\begin{document}`, loads the class `beamer`. Options may run over
+/// several lines and hold braces or comments.
 pub fn is_beamer(text: &str) -> bool {
     let lines: Vec<&str> = text.lines().collect();
     let end = begin_document(&lines).unwrap_or(lines.len());
-    lines[..end].iter().map(|line| code(line)).any(|line| {
-        line.find("\\documentclass").is_some_and(|at| {
-            let rest = &line[at..];
-            rest.find('{').is_some_and(|open| rest[open + 1..].trim_start().starts_with("beamer"))
-        })
-    })
-}
-
-/// Whether a main file is a slide deck: a Beamer document, or Typst with a
-/// presentation page.
-pub fn is_deck(path: &Path, text: &str) -> bool {
-    if path.extension().is_some_and(|extension| extension == "md" || extension == "markdown") {
-        return is_markdown_deck(text);
-    }
-    if path.extension().is_some_and(|extension| extension == "typ") {
-        return text.lines().map(|line| line.split("//").next().unwrap_or_default()).any(|line| {
-            line.find("paper").is_some_and(|at| {
-                let rest = line[at + "paper".len()..].trim_start();
-                rest.strip_prefix(':').is_some_and(|rest| rest.trim_start().starts_with("\"presentation-"))
-            })
-        });
-    }
-    is_beamer(text)
-}
-
-/// A Markdown file whose front matter says `slides: true`: it builds into
-/// slides and presents like a Beamer deck.
-pub fn is_markdown_deck(text: &str) -> bool {
-    let mut lines = text.lines();
-    if lines.next().map(str::trim_end) != Some("---") {
+    let preamble: String = lines[..end].iter().map(|line| code(line)).collect::<Vec<_>>().join("\n");
+    let Some(at) = preamble.find("\\documentclass") else {
         return false;
+    };
+    let mut rest = preamble[at + "\\documentclass".len()..].trim_start();
+    if rest.starts_with('[') {
+        let mut depth = 0usize;
+        let Some(close) = rest.char_indices().find_map(|(index, ch)| {
+            match ch {
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            (depth == 0).then_some(index)
+        }) else {
+            return false;
+        };
+        rest = rest[close + 1..].trim_start();
     }
-    lines.take_while(|line| !matches!(line.trim_end(), "---" | "...")).any(|line| {
-        line.strip_prefix("slides:").is_some_and(|value| matches!(value.trim().trim_matches(['"', '\'']), "true" | "yes" | "on"))
+    rest.strip_prefix('{').and_then(|rest| rest.split_once('}')).is_some_and(|(class, _)| class.trim() == "beamer")
+}
+
+/// Typst packages that make slides, by their name on Typst Universe.
+const TYPST_SLIDE_PACKAGES: [&str; 8] = ["touying", "polylux", "minideck", "slydst", "diatypst", "typslides", "presentate", "slipst"];
+
+/// Whether Typst text makes slides: a presentation page, or a slide package
+/// imported outside comments.
+fn is_typst_deck(text: &str) -> bool {
+    let mut in_block = false;
+    text.lines().any(|line| {
+        let mut code = String::new();
+        let mut rest = line;
+        loop {
+            if in_block {
+                match rest.find("*/") {
+                    Some(end) => {
+                        rest = &rest[end + 2..];
+                        in_block = false;
+                    }
+                    None => break,
+                }
+            } else {
+                let block = rest.find("/*");
+                let comment = rest.find("//");
+                match (block, comment) {
+                    (Some(start), Some(line_comment)) if line_comment < start => {
+                        code.push_str(&rest[..line_comment]);
+                        break;
+                    }
+                    (Some(start), _) => {
+                        code.push_str(&rest[..start]);
+                        rest = &rest[start + 2..];
+                        in_block = true;
+                    }
+                    (None, Some(line_comment)) => {
+                        code.push_str(&rest[..line_comment]);
+                        break;
+                    }
+                    (None, None) => {
+                        code.push_str(rest);
+                        break;
+                    }
+                }
+            }
+        }
+        let presentation = code.find("paper").is_some_and(|at| {
+            let rest = code[at + "paper".len()..].trim_start();
+            rest.strip_prefix(':').is_some_and(|rest| rest.trim_start().starts_with("\"presentation-"))
+        });
+        let package = code.trim_start().starts_with("#import").then(|| code.split_once("\"@preview/")).flatten().is_some_and(|(_, rest)| {
+            let name = rest.split(':').next().unwrap_or_default();
+            TYPST_SLIDE_PACKAGES.contains(&name)
+        });
+        presentation || package
     })
+}
+
+/// Whether a main file is a slide deck: a Beamer document, Typst with a
+/// presentation page or a slide package, or Slidev's Markdown.
+pub fn is_deck(path: &Path, text: &str) -> bool {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("md" | "markdown") => crate::slidev::is_slidev(path, text),
+        Some("typ") => is_typst_deck(text),
+        _ => is_beamer(text),
+    }
 }
 
 /// The frame of a Beamer document that holds `line`.
@@ -382,15 +434,6 @@ fn label_frame(line: &str) -> Option<(String, String)> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_markdown_deck_says_so_in_its_front_matter() {
-        assert!(is_markdown_deck("---\ntitle: Talk\nslides: true\n---\n# One\n"));
-        assert!(is_markdown_deck("---\nslides: yes\n...\n"));
-        assert!(!is_markdown_deck("---\ntitle: Notes\n---\nslides: true\n"));
-        assert!(!is_markdown_deck("# One\n\n---\n\n# Two\n"));
-        assert!(is_deck(Path::new("talk.md"), "---\nslides: true\n---\n"));
-    }
-
     const DECK: &str = "\\documentclass[aspectratio=169]{beamer}\n\\title{T}\n\\begin{document}\n\\begin{frame}\\titlepage\\end{frame}\n\\section{A}\n\\begin{frame}{One}\n  text % \\end{frame}\n\\end{frame}\n\n\\begin{frame}[fragile]{Code}\n\\end{frame}\n\\end{document}\n";
 
     #[test]
@@ -430,6 +473,11 @@ mod tests {
         assert!(is_deck(Path::new("talk.typ"), "#set page(\n  paper:\"presentation-4-3\",\n)\n"));
         assert!(!is_deck(Path::new("paper.typ"), "#set page(paper: \"a4\")\n"));
         assert!(!is_deck(Path::new("paper.typ"), "// #set page(paper: \"presentation-16-9\")\n"));
+        assert!(is_deck(Path::new("talk.typ"), "#import \"@preview/touying:0.6.1\": *\n#import themes.university: *\n#show: university-theme.with(aspect-ratio: \"16-9\")\n"));
+        assert!(is_deck(Path::new("talk.typ"), "#import \"@preview/polylux:0.4.0\": *\n"));
+        assert!(!is_deck(Path::new("paper.typ"), "/* #import \"@preview/touying:0.6.1\": *\n*/\n#set page(paper: \"a4\")\n"));
+        assert!(!is_deck(Path::new("paper.typ"), "#import \"@preview/cetz:0.3.0\"\n#let x = \"presentation-16-9\"\n"));
+        assert!(!is_deck(Path::new("paper.typ"), "#import \"@preview/touying-extra:0.1.0\"\n"));
     }
 
     #[test]
@@ -438,6 +486,13 @@ mod tests {
         assert!(is_beamer("\\documentclass[t]{ beamer }\n\\begin{document}\n"));
         assert!(!is_beamer("\\documentclass{article}\n\\begin{document}\n\\documentclass{beamer}\n"));
         assert!(!is_beamer("% \\documentclass{beamer}\n\\documentclass{article}\n"));
+        // Options over several lines, with braces and comments inside.
+        assert!(is_beamer("\\documentclass[\n  aspectratio=169, % wide\n  xcolor={dvipsnames}\n]\n{beamer}\n\\begin{document}\n"));
+        assert!(is_beamer("\\documentclass[t]%\n{beamer}\n"));
+        // Classes that only start with the name are something else.
+        assert!(!is_beamer("\\documentclass{beamerswitch}\n"));
+        assert!(!is_beamer("\\documentclass{article}\n\\usepackage{beamerarticle}\n"));
+        assert!(!is_beamer("\\documentclass[\n"));
     }
 
     #[test]
