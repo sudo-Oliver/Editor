@@ -252,13 +252,19 @@ fn typst_page_units(text: &str) -> Vec<Unit> {
 }
 
 fn slidev_units(text: &str, lines: &[&str]) -> Vec<Unit> {
-    crate::slidev::split_lines(text)
+    let slides = crate::slidev::split_lines(text);
+    let count = slides.len();
+    slides
         .into_iter()
         .enumerate()
         .map(|(index, (first, end))| {
+            // The last slide runs to the end, also without a final line break.
+            let end = if index + 1 == count { end.max(lines.len()) } else { end };
             // A slide owns the `---` above it, so slides swap whole.
             let starts_with_rule = lines.get(first).is_some_and(|line| line.trim_end().starts_with("---"));
             let first = if index == 0 || starts_with_rule { first } else { first.saturating_sub(1) };
+            // Blank lines at the end stay between slides, not with one.
+            let end = (first + 1..=end.min(lines.len())).rev().find(|&line| !lines[line - 1].trim().is_empty()).unwrap_or(first + 1);
             Unit { lines: first..end, fixed: index == 0 }
         })
         .collect()
@@ -291,15 +297,10 @@ pub fn new_slide(dialect: Dialect, text: &str, line: usize) -> SlideEdit {
         }
         Dialect::TypstSlide => (format!("\n{indent}#slide[\n{indent}  = "), format!("\n{indent}  \n{indent}]\n")),
         Dialect::TypstPages => ("\n#pagebreak()\n= ".to_string(), "\n".to_string()),
-        Dialect::Slidev => ("---\n\n# ".to_string(), "\n\n".to_string()),
+        Dialect::Slidev => ("\n---\n\n# ".to_string(), "\n".to_string()),
     };
     // At the very end of a file without a last line break, one comes first.
     let lead = if at == text.len() && !text.is_empty() && !text.ends_with('\n') { "\n" } else { "" };
-    // Slidev's rule must start a line of its own, and Typst's slide after a blank line.
-    let (before, after) = match dialect {
-        Dialect::Slidev if current.is_none() => (format!("\n{before}"), after),
-        _ => (before, after),
-    };
     let insert = format!("{lead}{before}{after}");
     SlideEdit { range: at..at, cursor: lead.len() + before.len(), text: insert }
 }
@@ -336,9 +337,8 @@ pub fn duplicate_slide(dialect: Dialect, text: &str, line: usize, cursor: usize)
             let content = crate::slidev::content_line(text, unit.lines.start).max(unit.lines.start);
             let skip = starts[content.min(starts.len() - 1)] - start;
             offset = offset.saturating_sub(skip);
-            (format!("---\n{}", &body[skip..]), "---\n".len())
+            (format!("\n---\n{}", &body[skip..]), "\n---\n".len())
         }
-        Dialect::Slidev => (body, 0),
         Dialect::TypstPages => (format!("\n#pagebreak()\n{body}"), "\n#pagebreak()\n".len()),
         _ => (format!("\n{body}"), 1),
     };
@@ -569,11 +569,18 @@ mod tests {
     }
 
     #[test]
+    fn slidev_last_slide_moves_up_with_its_gap() {
+        let text = "---\ntitle: T\n---\n\n# One\n\n---\n\n# Two\n\n---\n\n# Three";
+        let (moved, _) = apply(text, &move_slide(Dialect::Slidev, text, 12, text.len(), true).unwrap());
+        assert_eq!(moved, "---\ntitle: T\n---\n\n# One\n\n---\n\n# Three\n\n---\n\n# Two");
+    }
+
+    #[test]
     fn slidev_keeps_its_first_slide_first() {
         let text = "---\ntheme: default\n---\n\n# One\n\n---\n\n# Two\n\n---\nlayout: center\n---\n\n# Three\n";
         assert!(move_slide(Dialect::Slidev, text, 8, 0, true).is_err());
         let (moved, _) = apply(text, &move_slide(Dialect::Slidev, text, 14, 0, true).unwrap());
-        assert_eq!(moved, "---\ntheme: default\n---\n\n# One\n\n---\nlayout: center\n---\n\n# Three\n---\n\n# Two\n\n");
+        assert_eq!(moved, "---\ntheme: default\n---\n\n# One\n\n---\nlayout: center\n---\n\n# Three\n\n---\n\n# Two\n");
         let (copy, _) = apply(text, &duplicate_slide(Dialect::Slidev, text, 4, 0).unwrap());
         assert!(copy.starts_with("---\ntheme: default\n---\n\n# One\n\n---\n\n# One\n\n---\n\n# Two"), "{copy:?}");
         let (added, cursor) = apply(text, &new_slide(Dialect::Slidev, text, 8));
