@@ -69,6 +69,12 @@ When it is done, download `Editor-windows-setup` from the run and unpack it.
 - [ ] File > Download > Handout (PDF) saves one page per frame; main.tex is unchanged.
 - [ ] New project > Markdown slides with Node.js: Install Slidev, then the PDF shows one page per click and follows the cursor; with Edge only, no Playwright download.
 - [ ] A README.md beside a Slidev deck shows the Markdown preview, not slides.
+- [ ] F5 presents a deck and a paper; Shift+F5 rehearses on one screen with notes and timer.
+- [ ] View > Document type > Text on a deck shows it as a document; Automatic brings slides back; `.editor.toml` gains and loses `[modes]`.
+- [ ] Ctrl+Alt+N in a Beamer deck adds a frame after the cursor; Duplicate and Move slide from the Insert menu; Ctrl+Z undoes each in one step.
+- [ ] Aspect ratio 4:3 from the palette rebuilds the deck in 4:3.
+- [ ] In a paper (article), the palette shows no Slides commands and the Insert menu no slide entries.
+- [ ] File > Download > Script (PDF) in the LaTeX lecture template gives an A4 script without overlays.
 
 ## 7. Git and the keychain
 

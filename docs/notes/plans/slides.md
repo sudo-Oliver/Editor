@@ -119,6 +119,28 @@ So Phase 1 is ordered by these pain points: the fast loop first, then the checks
 ## Phase 3 (optional): Markdown slides
 12. A Markdown file with front matter `slides: true` (or `---` slide breaks) builds with pandoc into Beamer (`-t beamer`) when LaTeX is installed, or into the same Typst slide template. It also gets Present. Skip it if no one asks.
 
+## Phase 4: override, comfort, lectures (branch `feat/slides-2`, 2026-12-04)
+
+Plan in full: the session plan "Slides: manual override, safer detection,
+writing comfort, lecture notes". Done:
+
+- View > Document type (Automatic, Slides, Text), saved per file in
+  `.editor.toml` `[modes]`; a one-time question when a text PDF has only
+  slide pages.
+- Detection: Beamer wrapper classes, `ltx-talk`, `touying-*`/`polylux-*`,
+  local Typst templates one level deep.
+- F5 presents any PDF, Shift+F5 rehearses on one screen.
+- Script (PDF) and lecture templates for LaTeX and Typst.
+- Slide pictures in the outline; a frame-only build keeps the others.
+- New, duplicate, move slide and aspect ratio (`build::slides`) for Beamer,
+  Touying, Typst `#slide`, plain Typst with `#pagebreak()`, Slidev.
+- Rule: every slide command, menu entry and palette group shows only for a
+  deck. A paper sees none of it.
+
+Left out on purpose: "Build this lecture" (only if a full build of a
+lecture course takes over 3 s), the countdown in the presenter, slide
+snippets for Typst and Slidev.
+
 ## Out of scope
 - Embedded video and audio.
 - Animations beyond overlays.

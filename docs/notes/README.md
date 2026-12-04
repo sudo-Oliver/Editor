@@ -63,6 +63,13 @@ the `use build::`/`use addon_api::` lines of `workspace.rs` take both sides,
     a file the scripts name, frontmatter or a `---` split. README and the
     like never. The `package.json` answer is cached 2 s (checked per frame).
 - Untested by hand: two screens.
+- `feat/slides-2` (2026-12-04, off local `main`, not merged): phase 4 of
+  the plan. Document type override (`[modes]` in `.editor.toml`,
+  `build::deck_mode`), wider detection, F5/Shift+F5, Script (PDF) and
+  lecture templates, slide pictures in the outline, new/duplicate/move
+  slide and aspect ratio (`build::slides`). Every slide command shows only
+  for a deck (`Workspace::slide_dialect`, palette group "Slides"): a paper
+  sees none of it. Live tests in the worktree `Editor-slidetest`.
 
 ## Rules for the project
 

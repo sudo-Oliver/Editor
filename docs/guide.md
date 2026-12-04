@@ -114,10 +114,17 @@ Git runs only while the panel is open, never when a folder opens. Hooks and filt
 The editor tells a deck from a document by itself, with no setting: a LaTeX file of the class `beamer`, a Typst file with presentation pages or a slide package (touying, polylux and others), and a Slidev deck. Slidev means a Markdown file whose headmatter names a Slidev theme or setting, or a `slides.md` (or a file the scripts name) in a folder whose `package.json` uses Slidev. Other Markdown, a README included, stays a document. New project offers a template for each.
 
 - While writing, the PDF shows one slide and turns with the cursor; only the frame being written is built. The slide icon above the PDF switches back to scrolling. A slide that Beamer cuts off at the bottom is named in the problems.
-- The play button above the PDF presents. With a second screen, the audience sees the slide full screen, and this screen shows the current and next slide, the notes, the clock and the elapsed time. Swap screens moves the slides to the other screen.
+- If the editor guesses wrong, View > Document type sets a file to Slides or Text (Automatic goes back to the guess). The choice is saved in the project's `.editor.toml` under `[modes]`, so it travels with git. When a text document's PDF has nothing but slide pages, the editor asks once.
+- The outline shows each slide as a small picture; the command "Slides in the outline as pictures or titles" switches to plain titles.
+- Insert > New slide (Option-Cmd-N, Ctrl+Alt+N on Windows) adds an empty slide after the one under the cursor, in the deck's own language: a Beamer frame, a Touying `==` heading, a Typst `#slide`, a page after `#pagebreak()`, or a Slidev slide. Duplicate slide and Move slide up or down work on the same slide; each is one step to undo.
+- Aspect ratio 16:9, 16:10 or 4:3 (in the command palette) changes one place in the main file: Beamer's `aspectratio`, Typst's presentation paper or Touying's `aspect-ratio`, Slidev's `aspectRatio`. Typst has no 16:10.
+- These commands appear only while a deck is open; a paper or thesis never shows them.
+- F5 or the play button above the PDF presents, a paper too. Shift+F5 rehearses on one screen: notes, next slide and timer, with no audience window.
+- With a second screen, the audience sees the slide full screen, and this screen shows the current and next slide, the notes, the clock and the elapsed time. Swap screens moves the slides to the other screen.
 - Keys: space or the arrows turn, Home and End go to the first and last slide, a number and Enter jumps, G or Tab shows all slides, B and W blank the screen, hold L for the laser pointer, T resets the timer, Esc ends. Links in the PDF work while presenting.
 - Notes: `\note{...}` in Beamer, `#note[...]` in the Typst template, a comment at the end of a Slidev slide. They show only on the presenter screen. Beamer's `show notes on second screen` works too.
 - A talk starts again at the slide where the last one ended; Home goes back to the first.
+- Lecture templates (LaTeX and Typst) keep slides and script in one source: text outside the frames is the script. File > Download > Script (PDF) builds it as an A4 document.
 - File > Download > Handout (PDF) builds a Beamer or Slidev deck with every step of a slide on one page. The source is not changed.
 - Markdown slides are Slidev decks and need Node.js 22 or newer. On the first build the editor offers to install Slidev into the deck's folder (`node_modules`, about 550 MB). An installed Chrome, Edge or Chromium makes the PDF; without one, the editor offers Playwright's.
 
