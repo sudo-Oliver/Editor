@@ -390,7 +390,9 @@ impl PdfView {
     }
 
     pub fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        if page < self.pages.len() && self.one_page() {
+        // Before the PDF has loaded, a slide is kept and shown once it has: a
+        // talk resumed at slide 5 must not show slide 1 under "5 / 5".
+        if self.one_page() && (page < self.pages.len() || self.pages.is_empty()) {
             self.present_page = page;
             cx.notify();
         } else if page < self.pages.len() {
