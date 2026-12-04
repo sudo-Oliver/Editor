@@ -2011,6 +2011,7 @@ impl Workspace {
         // Add-ons that were turned off or removed: their program ends with
         // the panel, and nothing of them stays behind.
         for entry in old {
+            entry.panel.update(cx, |panel, _| panel.end());
             self.end_proposals_of(&entry.panel, cx);
             self.compile_waiters.retain(|(panel, _)| panel != &entry.panel);
         }
@@ -4093,7 +4094,9 @@ impl Workspace {
         }
         let takes_keys = view.read(cx).vim_takes_keys();
         let Some(key) = translate_key(&event.keystroke, takes_keys) else {
-            if takes_keys {
+            // Vim has no use for F1 to F24; they stay the editor's shortcuts,
+            // such as F5 to present.
+            if takes_keys && !is_function_key(&event.keystroke.key) {
                 cx.stop_propagation();
             }
             return;
@@ -10427,6 +10430,11 @@ fn key_names(keys: &[Key]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// F1 to F24.
+fn is_function_key(key: &str) -> bool {
+    key.strip_prefix('f').is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// A `Ctrl` key that vim has no command for and that only a mapping can use.

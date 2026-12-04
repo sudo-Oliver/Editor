@@ -367,6 +367,12 @@ impl AddonPanel {
         self.start(cx);
     }
 
+    /// Ends the program when the add-on is turned off or removed. Something
+    /// may still hold the panel, so its end cannot wait for the panel to go.
+    pub fn end(&mut self) {
+        self.stop();
+    }
+
     fn stop(&mut self) {
         self.restart = None;
         self.task = None;
