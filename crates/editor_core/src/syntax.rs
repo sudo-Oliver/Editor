@@ -292,6 +292,11 @@ fn typst_heading(node: Node, text: &dyn SourceText) -> Option<Found> {
 
 /// `#figure(table(..), caption: [..])` and `#bibliography("refs.bib")`.
 fn typst_figure(call: Node, text: &dyn SourceText) -> Option<Found> {
+    // `#let slide(title: none, body) = ..` defines a function, it calls nothing.
+    let parent = call.parent();
+    if parent.is_some_and(|parent| parent.kind() == "let" && parent.child_by_field_name("pattern") == Some(call)) {
+        return None;
+    }
     let function = call.child_by_field_name("item")?.byte_range();
     if text.is(function.clone(), "bibliography") {
         return Some((HeadingKind::References, 0, None));
@@ -1325,8 +1330,8 @@ mod tests {
 
     #[test]
     fn typst_slide_calls_are_slides() {
-        let text = "#slide(title: [Intro])[Hi]\n#slide[No title]\n#figure(image(\"a.png\"))\n";
-        assert_eq!(slides_of(Language::Typst, text), vec![("[Intro]".into(), 0), (String::new(), 1)]);
+        let text = "#let slide(title: none, body) = body\n#slide(title: [Intro])[Hi]\n#slide[No title]\n#figure(image(\"a.png\"))\n";
+        assert_eq!(slides_of(Language::Typst, text), vec![("[Intro]".into(), 1), (String::new(), 2)]);
     }
 
     #[test]

@@ -12,6 +12,8 @@ pub enum Engine {
     PdfLatex,
     LuaLatex,
     Pandoc,
+    /// Markdown slides through Slidev's own export.
+    Slidev,
 }
 
 impl Engine {
@@ -22,6 +24,7 @@ impl Engine {
             Engine::PdfLatex => "pdfLaTeX",
             Engine::LuaLatex => "LuaLaTeX",
             Engine::Pandoc => "Pandoc",
+            Engine::Slidev => "Slidev",
         }
     }
 

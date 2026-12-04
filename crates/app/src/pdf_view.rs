@@ -54,6 +54,8 @@ pub enum PdfViewEvent {
     SlideTurned(usize),
     /// Where the laser pointer is on a slide in PDF points, or None once it left.
     Pointer(Option<(usize, f32, f32)>),
+    /// The zero-based pages the PDF's bookmarks lead to, when they were asked for.
+    Bookmarks(Vec<usize>),
 }
 
 /// Which part of a page shows as the slide. Beamer's notes on a second screen
@@ -144,6 +146,8 @@ struct ViewPosition {
 
 pub struct PdfView {
     worker: Option<PdfWorker>,
+    /// Asks for the bookmarks of each PDF once it is read.
+    wants_bookmarks: bool,
     generation: u64,
     pages: Vec<(f32, f32)>,
     images: HashMap<usize, PageImage>,
@@ -212,6 +216,7 @@ impl PdfView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut view = Self {
             worker: None,
+            wants_bookmarks: false,
             generation: 0,
             pages: Vec::new(),
             images: HashMap::new(),
@@ -307,6 +312,7 @@ impl PdfView {
         self.generation += 1;
         self.load_task = None;
         self.pages.clear();
+        self.present_page = 0;
         self.last_requested.clear();
         self.pending_drop.extend(self.images.drain().map(|(_, image)| image.image));
         self.forget_content();
@@ -646,14 +652,27 @@ impl PdfView {
         self.hovered_link = None;
     }
 
+    /// Whether the next PDFs report their bookmarks, which map a Slidev
+    /// deck's pages to its slides.
+    pub fn set_wants_bookmarks(&mut self, wants: bool) {
+        self.wants_bookmarks = wants;
+    }
+
     fn handle_event(&mut self, event: PdfEvent, cx: &mut Context<Self>) {
         match event {
             PdfEvent::Loaded { generation, pages } => {
                 if generation == self.generation {
                     self.pages = pages;
+                    // A shorter deck must not leave the slide past its end, or the toolbar says "6 / 3".
+                    self.present_page = self.present_page.min(self.pages.len().saturating_sub(1));
                     self.error = None;
                     self.last_requested.clear();
                     self.forget_content();
+                    if self.wants_bookmarks
+                        && let Some(worker) = &self.worker
+                    {
+                        worker.outline(generation);
+                    }
                     let count = self.pages.len();
                     self.images.retain(|page, image| {
                         let keep = *page < count;
@@ -684,7 +703,11 @@ impl PdfView {
                     self.content.insert(page, content);
                 }
             }
-            PdfEvent::Outline { .. } => {}
+            PdfEvent::Outline { generation, entries } => {
+                if generation == self.generation {
+                    cx.emit(PdfViewEvent::Bookmarks(entries.into_iter().map(|entry| entry.page).collect()));
+                }
+            }
             PdfEvent::Failed { generation, message } => {
                 if generation == self.generation {
                     cx.emit(PdfViewEvent::Failed(message));

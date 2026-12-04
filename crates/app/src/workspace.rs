@@ -573,6 +573,11 @@ pub struct Workspace {
     build_queued: bool,
     engine: Option<Engine>,
     synctex: Option<SyncTex>,
+    /// What SyncTeX is for LaTeX, for a Slidev deck: its slides and the slide
+    /// on each page, from the PDF's bookmarks.
+    slidev: Option<SlidevMap>,
+    /// npm is setting up the deck's folder.
+    slidev_installing: bool,
     sync_on_click: bool,
     /// The line of the active document that the PDF last followed.
     follow_line: Option<usize>,
@@ -686,6 +691,7 @@ impl Workspace {
         let pdf_subscription = cx.subscribe_in(&pdf, window, |this, _, event, window, cx| match event {
             PdfViewEvent::BackwardSearch { page, x, y } => this.backward_search(*page, *x, *y, window, cx),
             PdfViewEvent::Failed(message) => this.set_status(message.clone(), cx),
+            PdfViewEvent::Bookmarks(pages) => this.map_slidev(pages, cx),
             PdfViewEvent::SlideTurned(_) | PdfViewEvent::Pointer(_) => {}
         });
         // Edits live in memory only, so closing must not lose them.
@@ -900,6 +906,8 @@ impl Workspace {
             build_queued: false,
             engine: None,
             synctex: None,
+            slidev: None,
+            slidev_installing: false,
             sync_on_click: true,
             follow_line: None,
             follow_task: None,
@@ -1124,6 +1132,12 @@ impl Workspace {
         self.active = None;
         self.images.clear();
         self.shown_image = None;
+        // The PDF of the project before must not stand in for this one until it builds.
+        if self.root.as_ref() != Some(&root) {
+            self.pdf_main = None;
+            self.last_pdf = None;
+            self.pdf.update(cx, |view, cx| view.clear(cx));
+        }
         self.start_watching(&root, cx);
         self.git_branch = git_branch(&root);
         // Before the add-ons restart for the new project, with the old one.
@@ -2379,22 +2393,25 @@ impl Workspace {
             self.set_status("This file type cannot be compiled.", cx);
             return;
         };
-        let Some(engine) = self.config.engine.or_else(|| Engine::for_path(&main)) else {
+        let slidev = self.file_text(&main, cx).is_some_and(|text| build::slidev::is_slidev(&main, &text));
+        let Some(engine) = (if slidev { Some(Engine::Slidev) } else { self.config.engine.or_else(|| Engine::for_path(&main)) }) else {
             self.set_status(format!("No compiler for {}.", main.display()), cx);
             return;
         };
         let compiler = match engine {
-            Engine::Typst => Tool::Typst,
-            Engine::Pandoc => Tool::Pandoc,
-            Engine::Tectonic => Tool::Tectonic,
-            Engine::PdfLatex | Engine::LuaLatex => Tool::MacTex,
+            Engine::Typst => Some(Tool::Typst),
+            Engine::Pandoc => Some(Tool::Pandoc),
+            Engine::Tectonic => Some(Tool::Tectonic),
+            Engine::PdfLatex | Engine::LuaLatex => Some(Tool::MacTex),
+            // Slidev lives in the deck's own folder, from npm.
+            Engine::Slidev => None,
         };
         if engine == Engine::Pandoc && build::find_tool("pandoc").is_none() && !self.toolchain.read(cx).installing(Tool::Pandoc) {
             self.last_build_succeeded = false;
             let size = toolchain::size(Tool::Pandoc.megabytes().unwrap_or(0));
             return self.set_status(format!("A PDF from Markdown needs Pandoc, a free converter ({size}). Install it under Settings > Writing tools."), cx);
         }
-        if let Some(pending) = self.toolchain.read(cx).pending(compiler) {
+        if let Some(pending) = compiler.and_then(|compiler| self.toolchain.read(cx).pending(compiler)) {
             // `tool_installed` compiles once it is there.
             self.last_build_succeeded = false;
             return self.set_status(pending, cx);
@@ -2456,7 +2473,8 @@ impl Workspace {
         let view = self.active_view()?;
         let buffer = view.read(cx).state.buffer();
         let top = buffer.slice(0..buffer.line_start(40));
-        (!build::is_markdown_deck(&top)).then_some(view)
+        let path = view.read(cx).path.clone().unwrap_or_default();
+        (!build::slidev::is_slidev(&path, &top)).then_some(view)
     }
 
     fn schedule_markdown(&mut self, cx: &mut Context<Self>) {
@@ -2626,6 +2644,12 @@ impl Workspace {
         self.addon_diagnostics_changed(cx);
         let same_document = self.pdf_main == self.last_main;
         let frame = outcome.frame;
+        let slidev = self.engine == Some(Engine::Slidev);
+        // The bookmarks of the PDF that loads next bring the new map.
+        if !slidev {
+            self.slidev = None;
+        }
+        self.pdf.update(cx, |pdf, _| pdf.set_wants_bookmarks(slidev));
         self.preview_state = match (outcome.pdf, outcome.last_good_pdf) {
             (Some(pdf), _) if frame.is_some() => {
                 self.pdf_main = self.last_main.clone();
@@ -2995,6 +3019,8 @@ impl Workspace {
     /// Explains why PDF navigation is off. `None` means it is available.
     fn synctex_unavailable_reason(&self) -> Option<String> {
         match self.engine {
+            Some(Engine::Slidev) if self.slidev.is_some() => None,
+            Some(Engine::Slidev) => Some("PDF navigation needs a finished Slidev build.".into()),
             Some(engine) if !engine.has_synctex() => Some(format!(
                 "PDF navigation works for LaTeX only. {} produces no SyncTeX data.",
                 engine.label()
@@ -3015,8 +3041,10 @@ impl Workspace {
             return;
         };
         let view = view.read(cx);
-        let location = view.path.as_ref().and_then(|path| self.synctex.as_ref()?.forward(path, line + 1));
-        let location = location.map(|location| self.full_slide(view, line, location, cx));
+        let location = match self.slidev_page(view, line, cx) {
+            Some(page) => Some(PdfLocation { page, x: 0.0, y: 0.0, width: 0.0, height: 0.0 }),
+            None => view.path.as_ref().and_then(|path| self.synctex.as_ref()?.forward(path, line + 1)).map(|location| self.full_slide(view, line, location, cx)),
+        };
         match location {
             Some(location) => self.pdf.update(cx, |view, cx| view.reveal(location, cx)),
             None if report => self.set_status("This line has no position in the PDF.", cx),
@@ -3080,11 +3108,26 @@ impl Workspace {
         };
         let view = view.read(cx);
         let line = view.state.buffer().offset_to_line(view.state.selections().primary().head);
+        if let Some(page) = self.slidev_page(view, line, cx) {
+            let location = PdfLocation { page, x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+            self.pdf.update(cx, |pdf, cx| pdf.follow(location, cx));
+            return;
+        }
         let location = view.path.as_ref().and_then(|path| self.synctex.as_ref()?.forward(path, line + 1));
         if let Some(location) = location {
             let location = self.full_slide(view, line, location, cx);
             self.pdf.update(cx, |pdf, cx| pdf.follow(location, cx));
         }
+    }
+
+    /// The page of a Slidev deck for a line of one of its files: the slide's
+    /// last click in the slide view, its first page otherwise.
+    fn slidev_page(&self, view: &EditorView, line: usize, cx: &App) -> Option<usize> {
+        let map = self.slidev.as_ref()?;
+        let path = view.path.as_deref()?;
+        let slide = map.slides.iter().position(|slide| slide.file == path && (slide.first..=slide.last).contains(&line))?;
+        let mut pages = map.pages.iter().enumerate().filter(|(_, on)| **on == slide).map(|(page, _)| page);
+        if self.pdf.read(cx).is_slide_view() { pages.last() } else { pages.next() }
     }
 
     /// In the slide view, the last page of the Beamer frame that holds `line`:
@@ -3149,12 +3192,16 @@ impl Workspace {
             self.set_status(reason, cx);
             return;
         }
-        let Some(location) = self.synctex.as_ref().and_then(|synctex| synctex.backward(page, x, y)) else {
+        let slide = self.slidev.as_ref().and_then(|map| map.slides.get(*map.pages.get(page)?)).map(|slide| (slide.file.clone(), slide.content));
+        let location = match slide {
+            Some((file, line)) => Some((file, line)),
+            None => self.synctex.as_ref().and_then(|synctex| synctex.backward(page, x, y)).map(|location| (location.file, location.line.saturating_sub(1))),
+        };
+        let Some((file, line)) = location else {
             self.set_status("This position has no source line.", cx);
             return;
         };
-        let line = location.line.saturating_sub(1);
-        self.open_file(location.file, window, cx);
+        self.open_file(file, window, cx);
         // The PDF is already there, following this jump would pull it away from the click.
         self.follow_line = Some(line);
         self.follow_task = None;
@@ -3419,6 +3466,81 @@ impl Workspace {
         talk.update(cx, |talk, cx| talk.reload(pdf, notes, cx));
     }
 
+    /// The text of a file, from its open document when it has one.
+    fn file_text(&self, file: &Path, cx: &App) -> Option<String> {
+        let open = self.documents.iter().map(|document| document.view.read(cx)).find(|view| view.path.as_deref() == Some(file));
+        open.map(|view| view.state.buffer().to_string()).or_else(|| std::fs::read_to_string(file).ok())
+    }
+
+    /// What the deck's folder lacks for a PDF, as a button label and npm's
+    /// arguments, when that is why the last Slidev build failed.
+    fn slidev_setup(&self) -> Option<(&'static str, Vec<&'static str>)> {
+        if self.engine != Some(Engine::Slidev) {
+            return None;
+        }
+        let message = &self.diagnostics.iter().find(|diagnostic| diagnostic.severity == Severity::Error)?.message;
+        let has_package = self.last_main.as_deref().and_then(build::slidev::project_folder).is_some();
+        if message.starts_with(build::slidev::NEEDS_INSTALL) {
+            let args = if has_package { vec!["install"] } else { vec!["install", "--save-dev", "@slidev/cli", "@slidev/theme-default", "playwright-chromium"] };
+            return Some(("Install Slidev", args));
+        }
+        message.starts_with(build::slidev::NEEDS_PLAYWRIGHT).then(|| ("Install Playwright", vec!["install", "--save-dev", "playwright-chromium"]))
+    }
+
+    /// Runs npm in the deck's folder, then builds again.
+    fn install_slidev(&mut self, cx: &mut Context<Self>) {
+        let (Some((_, args)), Some(main)) = (self.slidev_setup(), self.last_main.clone()) else {
+            return;
+        };
+        let Some(npm) = build::find_tool("npm") else {
+            return self.set_status(build::slidev::NEEDS_NODE, cx);
+        };
+        let folder = build::slidev::project_folder(&main).or_else(|| main.parent().map(Path::to_path_buf)).unwrap_or_default();
+        self.slidev_installing = true;
+        self.set_status(format!("Installing with npm in {}…", folder.display()), cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let mut command = std::process::Command::new(npm);
+                    command.args(&args).current_dir(&folder).envs(build::child_env()).env("NO_COLOR", "1").stdin(std::process::Stdio::null());
+                    build::no_window(&mut command).output()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.slidev_installing = false;
+                match result {
+                    Ok(output) if output.status.success() => this.recompile(cx),
+                    Ok(output) => {
+                        let error = String::from_utf8_lossy(&output.stderr);
+                        let line = error.lines().map(str::trim).find(|line| line.contains("ERR") || line.starts_with("error")).unwrap_or("npm stopped with an error.");
+                        this.set_status(format!("npm could not install: {line}"), cx);
+                    }
+                    Err(error) => this.set_status(format!("Cannot start npm: {error}"), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Reads a Slidev deck's slides once its PDF told where each titled
+    /// slide ends, then does what SyncTeX's arrival does for LaTeX.
+    fn map_slidev(&mut self, bookmarks: &[usize], cx: &mut Context<Self>) {
+        let (Some(Engine::Slidev), Some(main)) = (self.engine, self.pdf_main.clone()) else {
+            return;
+        };
+        let slides = build::slidev::slides(&main, &|file| self.file_text(file, cx));
+        if slides.is_empty() {
+            return;
+        }
+        let pages = build::slidev::page_slides(&slides, bookmarks, self.pdf.read(cx).page_count());
+        self.slidev = Some(SlidevMap { slides, pages });
+        self.refresh_talk(cx);
+        self.follow_cursor(cx);
+    }
+
     /// The speaker's notes of each slide: `\note` from the frames SyncTeX
     /// puts on the page, or the notes of the Typst slides.
     fn slide_notes(&self, cx: &App) -> Vec<String> {
@@ -3432,8 +3554,8 @@ impl Workspace {
         if main.extension().is_some_and(|extension| extension == "typ") {
             return text_of(main).map(|text| build::notes::typst_notes(&text)).unwrap_or_default();
         }
-        if main.extension().is_some_and(|extension| extension == "md" || extension == "markdown") {
-            return text_of(main).map(|text| build::notes::markdown_notes(&text)).unwrap_or_default();
+        if self.engine == Some(Engine::Slidev) {
+            return self.slidev.as_ref().map(|map| map.pages.iter().map(|&slide| map.slides[slide].note.clone()).collect()).unwrap_or_default();
         }
         let Some(synctex) = &self.synctex else {
             return Vec::new();
@@ -4173,7 +4295,7 @@ impl Workspace {
                 Some(outcome) if outcome.success && outcome.pdf.is_some() => outcome.pdf.unwrap_or_default(),
                 Some(outcome) => {
                     let reason = outcome.diagnostics.iter().find(|diagnostic| diagnostic.severity == Severity::Error).map(|diagnostic| diagnostic.message.clone());
-                    let detail = reason.unwrap_or_else(|| "LaTeX made no handout.".to_string());
+                    let detail = reason.unwrap_or_else(|| "No handout came out.".to_string());
                     return fail_export(&this, cx, &format!("The handout did not build. {detail}")).await;
                 }
                 None => return show_status(&this, cx, "The handout build was stopped."),
@@ -5633,7 +5755,24 @@ impl Workspace {
         let state = &view.read(cx).state;
         let key = (self.active.unwrap_or(usize::MAX), state.syntax().applied_results());
         if key != self.outline_version {
-            let mut items = outline::outline(state.syntax().headings(), state.language());
+            let headings = state.syntax().headings();
+            let buffer = state.buffer();
+            // In a Slidev deck a line of dashes splits slides: the line above it
+            // is no heading, as Markdown would have it.
+            let slidev = state.language() == Language::Markdown && {
+                let path = view.read(cx).path.clone().unwrap_or_default();
+                build::slidev::is_slidev(&path, &buffer.slice(0..buffer.line_start(40.min(buffer.line_count()))))
+            };
+            let mut items = if slidev {
+                let kept: Vec<_> = headings
+                    .iter()
+                    .filter(|heading| buffer.line_text(heading.line).trim_start().starts_with('#'))
+                    .cloned()
+                    .collect();
+                outline::outline(&kept, state.language())
+            } else {
+                outline::outline(headings, state.language())
+            };
             if key.0 == self.outline_version.0 {
                 outline::carry_collapsed(&self.outline, &mut items);
             }
@@ -5727,7 +5866,7 @@ impl Workspace {
         // Beamer slides also give a handout, one page per frame.
         if menu == Menu::File
             && self.pdf_is_deck
-            && matches!(self.engine, Some(Engine::PdfLatex | Engine::LuaLatex))
+            && matches!(self.engine, Some(Engine::PdfLatex | Engine::LuaLatex | Engine::Slidev))
             && let Some(pdf) = entries.iter().position(|entry| entry.label == "PDF…")
         {
             entries.insert(pdf + 1, entry("Handout (PDF)…", "", |this, window, cx| this.download_handout(window, cx)));
@@ -7647,6 +7786,9 @@ impl Workspace {
                     .gap(px(6.))
                     .when_some(problem.fix.clone().filter(|fix| self.offers(fix, cx)), |element, fix| {
                         element.child(self.panel_button("apply-fix", fix.label(), true, cx, move |this, _, cx| this.apply_fix(&fix, None, cx)))
+                    })
+                    .when_some(self.slidev_setup().filter(|_| !self.slidev_installing), |element, (label, _)| {
+                        element.child(self.panel_button("install-slidev", label, true, cx, |this, _, cx| this.install_slidev(cx)))
                     })
                     .when(problem.location.is_some(), |element| {
                         element.child(self.panel_button("go-to-error", "Go to line", true, cx, |this, window, cx| {
@@ -9972,4 +10114,10 @@ mod tests {
         assert!(tab_edges(0, 3, None).0);
         assert!(!tab_edges(2, 3, None).1);
     }
+}
+
+/// A Slidev deck's slides and the slide on each page of its PDF.
+struct SlidevMap {
+    slides: Vec<build::slidev::Slide>,
+    pages: Vec<usize>,
 }

@@ -20,7 +20,7 @@ use crate::{
     frame::{self, FramePreview},
     parse::{self, Diagnostic, Severity},
     preamble::{self, Preamble, State},
-    tidy,
+    slidev, tidy,
     tools::{child_env, find_tool},
 };
 
@@ -180,6 +180,8 @@ impl BuildManager {
 
 struct Invocation {
     tool: &'static str,
+    /// The program, when it is not `tool` on the search path.
+    program: Option<PathBuf>,
     args: Vec<String>,
     env: Vec<(&'static str, String)>,
 }
@@ -215,19 +217,15 @@ async fn build(
     }
     .to_string_lossy()
     .into_owned();
-    let deck = request.engine == Engine::Pandoc && std::fs::read_to_string(&request.main).is_ok_and(|text| frame::is_markdown_deck(&text));
-    if deck && find_tool("pdflatex").is_none() {
-        let slides = output_directory.join(MARKDOWN_SLIDES);
-        if let Err(error) = std::fs::write(&slides, MARKDOWN_SLIDES_SOURCE) {
-            return Some(failure(format!("Cannot write {}: {error}", slides.display()), started));
-        }
-    }
     // A file of its own in the output folder sets the option and reads the deck.
     if request.handout {
-        if !matches!(request.engine, Engine::PdfLatex | Engine::LuaLatex) {
-            return Some(failure("A handout needs Beamer slides built with pdfLaTeX or LuaLaTeX.".to_string(), started));
+        if !matches!(request.engine, Engine::PdfLatex | Engine::LuaLatex | Engine::Slidev) {
+            return Some(failure("A handout needs Beamer slides built with pdfLaTeX or LuaLaTeX, or Slidev slides.".to_string(), started));
         }
         stem = format!("{stem}{HANDOUT_SUFFIX}");
+    }
+    // Slidev's own export leaves out the clicks, LaTeX gets a file of its own.
+    if request.handout && request.engine != Engine::Slidev {
         let source = output_directory.join(format!("{stem}.tex"));
         if let Err(error) = std::fs::write(&source, handout_source(&input)) {
             return Some(failure(format!("Cannot write {}: {error}", source.display()), started));
@@ -235,9 +233,14 @@ async fn build(
         input = format!("{OUTPUT_DIRECTORY}/{stem}.tex");
     }
 
-    let plain = invocation(request.engine, deck, &input, &stem, None, false, false);
-    if find_tool(plain.tool).is_none() {
-        return Some(failure(format!("{} is not installed.", plain.tool), started));
+    let plain = invocation(request, &input, &stem, None, false, false);
+    if plain.program.is_none() && find_tool(plain.tool).is_none() {
+        let message = match request.engine {
+            Engine::Slidev if find_tool("node").is_none() => slidev::NEEDS_NODE.to_string(),
+            Engine::Slidev => slidev::NEEDS_INSTALL.to_string(),
+            _ => format!("{} is not installed.", plain.tool),
+        };
+        return Some(failure(message, started));
     }
     if matches!(request.engine, Engine::PdfLatex | Engine::LuaLatex) {
         // `\include{dir/file}` writes its .aux below the output directory.
@@ -285,7 +288,7 @@ async fn build(
         // The first build of a project goes to latexmk at once, since it may need
         // a bibliography, which a run of LaTeX alone would only find out.
         let first = !output_directory.join(format!("{stem}.aux")).is_file();
-        let direct = invocation(request.engine, deck, &input, &stem, name.as_deref(), cleaned || first, font_map);
+        let direct = invocation(request, &input, &stem, name.as_deref(), cleaned || first, font_map);
         let reruns_by_hand = direct.tool == "pdflatex" || direct.tool == "lualatex";
         let mut runs = 0;
         let mut map_grown = false;
@@ -310,7 +313,7 @@ async fn build(
         let mut by_latexmk = direct.tool == "latexmk";
         if reruns_by_hand && find_tool("latexmk").is_some() && needs_latexmk(&cwd, &output_directory, &stem) {
             // The full font map, since latexmk's runs would make bitmaps for a missing font.
-            let full = invocation(request.engine, deck, &input, &stem, name.as_deref(), true, false);
+            let full = invocation(request, &input, &stem, name.as_deref(), true, false);
             run = run_process(&full, &cwd, &request.tex_folders, events, cancelled, group).await?;
             by_latexmk = true;
         }
@@ -321,12 +324,17 @@ async fn build(
             Engine::Typst => parse::parse_typst(&run.stderr, &cwd),
             Engine::Tectonic => parse::parse_tectonic(&run.stderr, &cwd),
             Engine::Pandoc => parse::parse_pandoc(&run.stderr, &cwd),
+            Engine::Slidev => slidev::parse(&run.stderr, &request.main),
             Engine::PdfLatex | Engine::LuaLatex => {
                 let log = std::fs::read(&log_path).unwrap_or_default();
                 parse::parse_latex_log(&String::from_utf8_lossy(&log), &cwd)
             }
         };
         let mut diagnostics = diagnostics;
+        // Slidev ends with 0 even when a slide failed to compile.
+        if request.engine == Engine::Slidev && diagnostics.iter().any(|diagnostic| diagnostic.severity == Severity::Error) {
+            run.success = false;
+        }
         // latexmk fails when BibTeX complains, even when LaTeX made the whole
         // document. A fresh PDF and a log without errors mean it worked.
         if by_latexmk && !run.success && !diagnostics.iter().any(|diagnostic| diagnostic.severity == Severity::Error) && written_since(&output_directory.join(format!("{stem}.pdf")), started_at) {
@@ -556,22 +564,26 @@ fn failure(message: String, started: Instant) -> BuildOutcome {
 }
 
 /// `latexmk` lets latexmk run LaTeX, when it is there, instead of LaTeX itself.
-fn invocation(engine: Engine, deck: bool, input: &str, stem: &str, format: Option<&str>, latexmk: bool, font_map: bool) -> Invocation {
+fn invocation(request: &BuildRequest, input: &str, stem: &str, format: Option<&str>, latexmk: bool, font_map: bool) -> Invocation {
     let strings = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
     let pdf = format!("{OUTPUT_DIRECTORY}/{stem}.pdf");
+    let engine = request.engine;
     match engine {
+        Engine::Slidev => slidev_invocation(request, input, &pdf),
         Engine::Typst => Invocation {
+            program: None,
             tool: "typst",
             args: strings(&["compile", "--root", ".", input, &pdf]),
             env: Vec::new(),
         },
         Engine::Tectonic => Invocation {
+            program: None,
             tool: "tectonic",
             args: strings(&["--untrusted", "--synctex", "--keep-logs", "--outdir", OUTPUT_DIRECTORY, input]),
             env: Vec::new(),
         },
-        Engine::Pandoc if deck => markdown_slides(input, &pdf),
         Engine::Pandoc => Invocation {
+            program: None,
             tool: "pandoc",
             args: strings(&[input, "-o", &pdf, "--pdf-engine=typst"]),
             env: Vec::new(),
@@ -580,24 +592,20 @@ fn invocation(engine: Engine, deck: bool, input: &str, stem: &str, format: Optio
     }
 }
 
-/// A Markdown deck becomes Beamer slides when LaTeX is there, and slides
-/// of the same 16:9 shape through Typst otherwise.
-fn markdown_slides(input: &str, pdf: &str) -> Invocation {
-    let mut args: Vec<String> = [input, "-o", pdf].iter().map(ToString::to_string).collect();
-    if find_tool("pdflatex").is_some() {
-        args.extend(["-t", "beamer", "--pdf-engine=pdflatex", "-V", "aspectratio=169"].map(String::from));
-        return Invocation { tool: "pandoc", args, env: vec![("max_print_line", "100000".to_string())] };
+/// Slidev's export, one page per click, with a bookmark for each titled
+/// slide; a handout keeps one page per slide.
+fn slidev_invocation(request: &BuildRequest, input: &str, pdf: &str) -> Invocation {
+    let (program, mut args) = slidev::command(&request.main).map_or((None, Vec::new()), |(program, args)| (Some(program), args));
+    args.extend(["export", input, "--output", pdf, "--with-toc", "--timeout", "60000"].map(String::from));
+    if !request.handout {
+        args.push("--with-clicks".into());
     }
-    let slides = format!("{OUTPUT_DIRECTORY}/{MARKDOWN_SLIDES}");
-    args.extend(["--pdf-engine=typst", "-V", "papersize=presentation-16-9", "-V", "fontsize=20pt"].map(String::from));
-    args.push(format!("--include-before-body={slides}"));
-    Invocation { tool: "pandoc", args, env: Vec::new() }
+    if let Some(browser) = slidev::browser() {
+        args.push("--executable-path".into());
+        args.push(browser.to_string_lossy().into_owned());
+    }
+    Invocation { tool: "slidev", program, args, env: vec![("NO_COLOR", "1".to_string()), ("FORCE_COLOR", "0".to_string())] }
 }
-
-/// What turns Typst's page into slides: each `---` and each top heading
-/// starts a new one.
-const MARKDOWN_SLIDES: &str = "markdown-slides.typ";
-const MARKDOWN_SLIDES_SOURCE: &str = "#let horizontalrule = pagebreak(weak: true)\n#show heading.where(level: 1): it => pagebreak(weak: true) + it\n";
 
 /// Builds the format if the preamble has earned one. `None` inside means a normal run,
 /// and only a cancelled build ends up as `None` outside.
@@ -641,6 +649,7 @@ async fn prepare_format(
                 input,
             ];
             let build = Invocation {
+                program: None,
                 tool: "pdflatex",
                 args: args.iter().map(ToString::to_string).collect(),
                 env: Vec::new(),
@@ -702,7 +711,7 @@ fn latex_invocation(engine: Engine, input: &str, format: Option<&str>, latexmk: 
         }
         args.push(format!("-outdir={OUTPUT_DIRECTORY}"));
         args.push(input.to_string());
-        return Invocation { tool: "latexmk", args, env };
+        return Invocation { program: None, tool: "latexmk", args, env };
     }
     let mut args: Vec<String> = common.iter().map(ToString::to_string).collect();
     // The list of files read, for the fonts of the project's own font map.
@@ -718,6 +727,7 @@ fn latex_invocation(engine: Engine, input: &str, format: Option<&str>, latexmk: 
     }
     args.push(input.to_string());
     Invocation {
+        program: None,
         tool: if engine == Engine::LuaLatex { "lualatex" } else { "pdflatex" },
         args,
         env,
@@ -771,7 +781,7 @@ async fn run_process(
     cancelled: &mut oneshot::Receiver<()>,
     running_group: &Running,
 ) -> Option<RunResult> {
-    let program = find_tool(invocation.tool)?;
+    let program = invocation.program.clone().or_else(|| find_tool(invocation.tool))?;
     let mut command = Command::new(program);
     if invocation.tool == "tectonic" {
         for folder in folders {
@@ -916,6 +926,7 @@ mod tests {
     #[cfg(unix)]
     fn a_program_left_behind_does_not_block_the_build() {
         let invocation = Invocation {
+            program: None,
             tool: "sh",
             args: vec!["-c".to_string(), "sleep 60 & echo done; exit 0".to_string()],
             env: Vec::new(),
@@ -1309,22 +1320,37 @@ mod direct_latex {
         assert!(pdf.is_file());
     }
 
-    /// Needs Pandoc as well: cargo test -p build direct_latex -- --ignored
+    /// Needs Node.js and a folder with Slidev installed, such as one made by
+    /// `npm init slidev`: SLIDEV_MODULES=<folder>/node_modules
+    /// cargo test -p build slidev_deck -- --ignored
     #[test]
     #[ignore]
-    fn a_markdown_deck_builds_one_page_per_slide() {
+    fn a_slidev_deck_builds_one_page_per_click_and_a_handout_per_slide() {
+        let modules = PathBuf::from(std::env::var_os("SLIDEV_MODULES").expect("SLIDEV_MODULES names node_modules with Slidev"));
         let directory = tempfile::tempdir().unwrap();
-        let main = directory.path().join("talk.md");
-        let source = "---\ntitle: Talk\nslides: true\n---\n\n# One\n\nHello\n\n::: notes\nNot on the slide.\n:::\n\n# Two\n\nWorld\n\n---\n\nThree\n";
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&modules, directory.path().join("node_modules")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&modules, directory.path().join("node_modules")).unwrap();
+        std::fs::write(directory.path().join("package.json"), "{\"dependencies\": {\"@slidev/cli\": \"*\"}}").unwrap();
+        let main = directory.path().join("slides.md");
+        let source = "---\ntheme: default\ntitle: Talk\n---\n\n# One\n\n<!-- Not on the slide. -->\n\n---\n\n# Two\n\n<v-clicks>\n\n- a\n- b\n\n</v-clicks>\n\n---\nhide: true\n---\n\n# Hidden\n\n---\n\nNo title\n";
         std::fs::write(&main, source).unwrap();
-        let request = BuildRequest { engine: Engine::Pandoc, ..request_for(&main, None) };
-        let outcome = finish(BuildManager::new().start(request));
+        let outcome = finish(BuildManager::new().start(BuildRequest { engine: Engine::Slidev, ..request_for(&main, None) }));
         assert!(outcome.success, "{:?}", outcome.diagnostics);
         let text = pdf_text(outcome.pdf.as_ref().unwrap());
-        // The title page and three slides, without the notes.
-        assert_eq!(text.matches('\u{c}').count(), 4);
-        assert!(!text.contains("Not on the slide"));
-        assert_eq!(crate::notes::markdown_notes(source).len(), 4);
+        // One, Two with no, one and two items, the untitled slide.
+        assert_eq!(text.matches('\u{c}').count(), 5);
+        assert!(!text.contains("Not on the slide") && !text.contains("Hidden"));
+        let slides = crate::slidev::slides(&main, &|path| std::fs::read_to_string(path).ok());
+        assert_eq!(slides.len(), 3);
+        assert_eq!(slides[0].note, "Not on the slide.");
+
+        let handout = finish(BuildManager::new().start(BuildRequest { engine: Engine::Slidev, handout: true, ..request_for(&main, None) }));
+        assert!(handout.success, "{:?}", handout.diagnostics);
+        assert!(handout.pdf.as_ref().unwrap().ends_with("slides-handout.pdf"));
+        assert_eq!(pdf_text(handout.pdf.as_ref().unwrap()).matches('\u{c}').count(), 3);
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), source);
     }
 
     #[test]

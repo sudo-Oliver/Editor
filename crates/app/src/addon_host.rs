@@ -984,6 +984,7 @@ fn engine_name(engine: Engine) -> &'static str {
         Engine::PdfLatex => "pdflatex",
         Engine::LuaLatex => "lualatex",
         Engine::Pandoc => "pandoc",
+        Engine::Slidev => "slidev",
     }
 }
 

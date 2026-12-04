@@ -325,28 +325,60 @@ const SLIDES_TYPST: &str = r#"#set page(paper: "presentation-16-9", margin: (x: 
 ]
 "#;
 
-/// A Markdown deck: `slides: true` makes it slides, each `---` and each
-/// `#` heading starts one. It builds with Pandoc, into Beamer with LaTeX or
-/// into Typst without it.
-const SLIDES_MARKDOWN: &str = "---
+/// A Slidev deck: the headmatter sets theme and title, each `---` starts a
+/// slide (with its own frontmatter right after it), and a comment at the end
+/// of a slide holds its notes.
+const SLIDES_SLIDEV: &str = "---
+theme: default
 title: Title of the Talk
-author: Your Name
-slides: true
 ---
 
-# First Slide
+# Title of the Talk
 
-- A line of three dashes or a heading starts a new slide.
-- Present with the play button above the PDF.
+Your Name
 
-::: notes
-Speaker notes go here. Only the presenter view shows them.
-:::
+<!--
+Speaker notes: a comment at the end of a slide. Only the presenter view shows it.
+-->
+
+---
 
 # Second Slide
 
-Words, **bold**, *italic* and `code` work as everywhere in Markdown.
+A line of three dashes starts a new slide.
+
+<v-clicks>
+
+- Each point comes with a click
+- Words, **bold**, *italic* and `code` work as everywhere in Markdown
+
+</v-clicks>
+
+---
+layout: center
+---
+
+# Thank You
 ";
+
+/// Slidev comes from npm into the deck's folder: the editor offers to install it.
+const SLIDEV_PACKAGE: &str = r#"{
+  "name": "slides",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "slidev",
+    "export": "slidev export"
+  },
+  "dependencies": {
+    "@slidev/cli": "^53.2.1",
+    "@slidev/theme-default": "latest"
+  },
+  "devDependencies": {
+    "playwright-chromium": "^1.49.0"
+  }
+}
+"#;
 
 const WELCOME_LATEX: &str = "\\documentclass{article}
 \\usepackage{amsmath}
@@ -444,7 +476,12 @@ fn builtins() -> Vec<Template> {
         template("Empty Typst", TemplateLanguage::Typst, "A main.typ with a title and a heading.", &[("main.typ", EMPTY_TYPST)]),
         template("LaTeX slides", TemplateLanguage::Latex, "A Beamer deck in 16:9 with steps, columns and notes.", &[("main.tex", SLIDES_LATEX)]),
         template("Typst slides", TemplateLanguage::Typst, "A deck in 16:9 in plain Typst, no packages needed.", &[("main.typ", SLIDES_TYPST)]),
-        template("Markdown slides", TemplateLanguage::Other, "A deck written in Markdown, built with Pandoc.", &[("slides.md", SLIDES_MARKDOWN)]),
+        template(
+            "Markdown slides",
+            TemplateLanguage::Other,
+            "A Slidev deck written in Markdown. Needs Node.js; the editor offers to install Slidev on the first build.",
+            &[("slides.md", SLIDES_SLIDEV), ("package.json", SLIDEV_PACKAGE), (".gitignore", "node_modules/\n")],
+        ),
         template("Empty project", TemplateLanguage::Other, "No files at all.", &[]),
     ]
 }

@@ -67,7 +67,8 @@ When it is done, download `Editor-windows-setup` from the run and unpack it.
 - [ ] Play with a second screen: slides full screen on it, presenter view with notes, clock and timer here; Swap screens and End presentation work; closing either window ends the talk.
 - [ ] B, W, L, G and a number plus Enter work on both screens.
 - [ ] File > Download > Handout (PDF) saves one page per frame; main.tex is unchanged.
-- [ ] Markdown slides with Pandoc and TeX Live, then without TeX Live (Typst).
+- [ ] New project > Markdown slides with Node.js: Install Slidev, then the PDF shows one page per click and follows the cursor; with Edge only, no Playwright download.
+- [ ] A README.md beside a Slidev deck shows the Markdown preview, not slides.
 
 ## 7. Git and the keychain
 

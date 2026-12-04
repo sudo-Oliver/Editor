@@ -46,16 +46,23 @@ the `use build::`/`use addon_api::` lines of `workspace.rs` take both sides,
     hints, templates (LaTeX, Typst, Markdown), precompiled preamble for decks.
   - Presenting (`presenter.rs`): audience and presenter windows on two
     screens (`Talk`, `TalkWindow`, `workspace.rs` `open_talk`/`end_talk`),
-    notes from `\note`, `#note`, `::: notes` or note pages
+    notes from `\note`, `#note`, Slidev comments or note pages
     (`build::notes`), talk keys, overview grid, laser, black/white, resume
     (`talks.json` in the data dir).
   - Handout: `BuildRequest.handout` builds `.build/<main>-handout.tex`, which
     passes `handout` to Beamer and inputs the deck.
-  - Markdown: front matter `slides: true` (`build::is_markdown_deck`) builds
-    with Pandoc, Beamer when pdflatex exists, Typst pages otherwise.
-- Untested by hand: two screens, the Pandoc paths (no Pandoc on the Mac;
-  ignored test `a_markdown_deck_builds_one_page_per_slide`), live checks by
-  MCP (the `automation` feature lives on `exp/addons`).
+  - Markdown: Slidev (`build::slidev`, `Engine::Slidev`): its own export
+    with `--with-clicks`, the PDF's bookmarks map pages to slides instead of
+    SyncTeX, "Install Slidev" runs npm in the deck's folder. Pandoc slides
+    are gone. Real export test: `SLIDEV_MODULES=<dir>/node_modules cargo
+    test -p build slidev_deck -- --ignored`.
+  - Deck detection (`build::is_deck`, no setting): first `\documentclass`
+    is exactly `beamer` (options over lines); Typst `presentation-*` page or
+    an `@preview/` slide package import; Slidev by a Slidev-only headmatter
+    key or theme, or `package.json` with `@slidev/cli` plus `slides.md`,
+    a file the scripts name, frontmatter or a `---` split. README and the
+    like never. The `package.json` answer is cached 2 s (checked per frame).
+- Untested by hand: two screens.
 
 ## Rules for the project
 

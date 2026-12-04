@@ -1,8 +1,8 @@
 # Slides: what the editor needs for building lectures (Beamer, Typst, Markdown)
 
 ## Status (2026-12-03)
-All phases are built on `feat/slides`. Untested by hand: two screens and the
-Pandoc paths. See the slides section of `docs/notes/README.md`.
+All phases are built on `feat/slides`. Phase 3 became Slidev instead of
+Pandoc (2026-12-04). Untested by hand: two screens. See the slides section of `docs/notes/README.md`.
 
 ## Context
 The user wants to know which pieces are missing for a seamless experience
