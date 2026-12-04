@@ -3623,8 +3623,13 @@ impl Workspace {
         // Closing either window, as the system allows, ends the talk.
         let ids: Vec<_> = windows.iter().map(|handle| handle.window_id()).collect();
         let closed = cx.on_window_closed(move |cx, closed| {
+            // Closing a talk window fires this inside `end_talk` too, while the
+            // workspace is being updated: end the talk once that is over.
             if ids.contains(&closed) {
-                workspace.update(cx, |this, cx| this.end_talk(cx)).ok();
+                let workspace = workspace.clone();
+                cx.defer(move |cx| {
+                    workspace.update(cx, |this, cx| this.end_talk(cx)).ok();
+                });
             }
         });
         self.talk = Some(TalkState { talk, windows, document: self.pdf_main.clone(), _subscriptions: vec![turned, closed] });
