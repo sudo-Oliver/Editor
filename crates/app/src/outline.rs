@@ -262,14 +262,17 @@ fn latex_words(line: &str) -> String {
                     chars.next();
                     continue;
                 }
-                // Overlays and options say nothing on the slide.
-                while chars.peek() == Some(&'<') || chars.peek() == Some(&'[') {
-                    let close = if chars.next() == Some('<') { '>' } else { ']' };
-                    chars.by_ref().find(|ch| *ch == close);
-                }
-                if LATEX_NO_WORDS.contains(&name.as_str()) || LATEX_HIDDEN_ARGUMENT.contains(&name.as_str()) {
-                    while chars.peek() == Some(&'{') {
-                        skip_group(&mut chars);
+                // Overlays and options say nothing on the slide, nor do the
+                // arguments of some commands, in whatever order they come.
+                let hidden = LATEX_NO_WORDS.contains(&name.as_str()) || LATEX_HIDDEN_ARGUMENT.contains(&name.as_str());
+                loop {
+                    match chars.peek() {
+                        Some('<') | Some('[') => {
+                            let close = if chars.next() == Some('<') { '>' } else { ']' };
+                            chars.by_ref().find(|ch| *ch == close);
+                        }
+                        Some('{') if hidden => skip_group(&mut chars),
+                        _ => break,
                     }
                 }
                 result.push(' ');
