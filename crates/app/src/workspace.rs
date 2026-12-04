@@ -6780,7 +6780,7 @@ impl Workspace {
                         this.pdf.update(cx, |pdf, cx| pdf.go_to_page(page, cx));
                     }
                 }));
-            if item.depth == 0 {
+            if item.depth == 0 && !(pictures && item.kind == editor_core::HeadingKind::Slide) {
                 // The pill sits on a line across the panel and folds the chapter.
                 let in_trail = trail.first() == Some(&index);
                 let pill = div()

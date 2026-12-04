@@ -225,12 +225,32 @@ const LATEX_NO_WORDS: &[&str] = &["begin", "end", "includegraphics", "label", "v
 /// The first words of a slide without a title, from the lines after its
 /// start, so that an outline row says more than "Slide".
 pub fn first_words<'a>(lines: impl Iterator<Item = &'a str>, language: Language) -> Option<String> {
+    // A drawing holds code, not words: what is inside is skipped.
+    let mut drawing: Option<&str> = None;
     lines.take(12).find_map(|line| {
-        let line = line.trim();
+        let mut line = line.trim();
         let words = match language {
             Language::Latex => {
                 if line.starts_with("\\end{frame}") {
                     return Some(None);
+                }
+                loop {
+                    if let Some(name) = drawing {
+                        let end = format!("\\end{{{name}}}");
+                        let at = line.find(&end)?;
+                        line = &line[at + end.len()..];
+                        drawing = None;
+                    }
+                    let Some((at, name)) = LATEX_DRAWINGS.iter().find_map(|name| line.find(&format!("\\begin{{{name}}}")).map(|at| (at, *name))) else {
+                        break;
+                    };
+                    let before = latex_words(&line[..at]);
+                    if !before.trim().is_empty() {
+                        line = &line[..at];
+                        break;
+                    }
+                    line = &line[at..];
+                    drawing = Some(name);
                 }
                 latex_words(line)
             }
@@ -246,6 +266,9 @@ pub fn first_words<'a>(lines: impl Iterator<Item = &'a str>, language: Language)
         (!words.trim().is_empty()).then(|| Some(words.trim().to_string()))
     })?
 }
+
+/// Environments that draw: their code says nothing on the slide.
+const LATEX_DRAWINGS: &[&str] = &["tikzpicture", "pgfpicture", "circuitikz", "forest", "tikzcd", "pspicture", "picture"];
 
 /// The words of a line of LaTeX, without commands and their options.
 fn latex_words(line: &str) -> String {
@@ -374,6 +397,10 @@ mod tests {
         assert_eq!(first_words(latex.into_iter(), Language::Latex).as_deref(), Some("Growth doubles"));
         let empty = ["  \\includegraphics[width=5cm]{plot}", "\\end{frame}", "Next frame"];
         assert_eq!(first_words(empty.into_iter(), Language::Latex), None);
+        let drawing = ["  \\begin{tikzpicture}\\fill[red] (0,0) circle (1cm);", "  \\node at (0,0) {x};", "  \\end{tikzpicture}", "  Only a circle"];
+        assert_eq!(first_words(drawing.into_iter(), Language::Latex).as_deref(), Some("Only a circle"));
+        let inline = ["\\begin{tikzpicture}\\draw (0,0) -- (1,1);\\end{tikzpicture} A line"];
+        assert_eq!(first_words(inline.into_iter(), Language::Latex).as_deref(), Some("A line"));
         let typst = ["  #align(center)[", "    *Big* idea", "  ]"];
         assert_eq!(first_words(typst.into_iter(), Language::Typst).as_deref(), Some("Big idea"));
     }
