@@ -120,8 +120,9 @@ The editor tells a deck from a document by itself, with no setting: a LaTeX file
 - Aspect ratio 16:9, 16:10 or 4:3 (in the command palette) changes one place in the main file: Beamer's `aspectratio`, Typst's presentation paper or Touying's `aspect-ratio`, Slidev's `aspectRatio`. Typst has no 16:10.
 - These commands appear only while a deck is open; a paper or thesis never shows them.
 - F5 or the play button above the PDF presents, a paper too. Shift+F5 rehearses on one screen: notes, next slide and timer, with no audience window.
+- Countdown: + and - (or the buttons) in the presenter window set how long the talk may take. The time left turns amber five minutes before the end and red when it is over. Only the speaker sees it, never the audience screen, and the editor keeps it per document for the next talk.
 - With a second screen, the audience sees the slide full screen, and this screen shows the current and next slide, the notes, the clock and the elapsed time. Swap screens moves the slides to the other screen.
-- Keys: space or the arrows turn, Home and End go to the first and last slide, a number and Enter jumps, G or Tab shows all slides, B and W blank the screen, hold L for the laser pointer, T resets the timer, Esc ends. Links in the PDF work while presenting.
+- Keys: space or the arrows turn, Home and End go to the first and last slide, a number and Enter jumps, G or Tab shows all slides, B and W blank the screen, hold L for the laser pointer, T resets the timer, + and - set a countdown in steps of five minutes, Esc ends. Links in the PDF work while presenting.
 - Notes: `\note{...}` in Beamer, `#note[...]` in the Typst template, a comment at the end of a Slidev slide. They show only on the presenter screen. Beamer's `show notes on second screen` works too.
 - A talk starts again at the slide where the last one ended; Home goes back to the first.
 - Lecture templates (LaTeX and Typst) keep slides and script in one source: text outside the frames is the script. File > Download > Script (PDF) builds it as an A4 document.

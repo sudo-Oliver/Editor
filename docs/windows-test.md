@@ -70,6 +70,7 @@ When it is done, download `Editor-windows-setup` from the run and unpack it.
 - [ ] New project > Markdown slides with Node.js: Install Slidev, then the PDF shows one page per click and follows the cursor; with Edge only, no Playwright download.
 - [ ] A README.md beside a Slidev deck shows the Markdown preview, not slides.
 - [ ] F5 presents a deck and a paper; Shift+F5 rehearses on one screen with notes and timer.
+- [ ] On two screens, + sets a countdown in the presenter window; the audience screen never shows it; it turns amber at 5:00 and red at 0, and returns at the next talk of the same deck.
 - [ ] View > Document type > Text on a deck shows it as a document; Automatic brings slides back; `.editor.toml` gains and loses `[modes]`.
 - [ ] Ctrl+Alt+N in a Beamer deck adds a frame after the cursor; Duplicate and Move slide from the Insert menu; Ctrl+Z undoes each in one step.
 - [ ] Aspect ratio 4:3 from the palette rebuilds the deck in 4:3.

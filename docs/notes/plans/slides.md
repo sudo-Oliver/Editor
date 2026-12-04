@@ -130,6 +130,9 @@ writing comfort, lecture notes". Done:
 - Detection: Beamer wrapper classes, `ltx-talk`, `touying-*`/`polylux-*`,
   local Typst templates one level deep.
 - F5 presents any PDF, Shift+F5 rehearses on one screen.
+- Countdown in the presenter window only (+ and -), kept per document in
+  `talks.json`, amber at five minutes, red at zero.
+- Slide pictures in the outline for Slidev, Touying and plain Typst decks.
 - Script (PDF) and lecture templates for LaTeX and Typst.
 - Slide pictures in the outline; a frame-only build keeps the others.
 - New, duplicate, move slide and aspect ratio (`build::slides`) for Beamer,
@@ -138,8 +141,7 @@ writing comfort, lecture notes". Done:
   deck. A paper sees none of it.
 
 Left out on purpose: "Build this lecture" (only if a full build of a
-lecture course takes over 3 s), the countdown in the presenter, slide
-snippets for Typst and Slidev.
+lecture course takes over 3 s), slide snippets for Typst and Slidev.
 
 ## Out of scope
 - Embedded video and audio.

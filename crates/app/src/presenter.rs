@@ -204,12 +204,12 @@ impl TalkWindow {
         // Only the speaker sees the countdown: amber from five minutes before
         // the end, red once the time is over.
         let countdown = talk.target.map(|minutes| {
-            let left = i64::from(minutes) * 60 - elapsed as i64;
+            let (text, urgency) = countdown_text(minutes, elapsed);
             let palette = theme::palette();
-            let (text, color) = match left {
-                ..=0 => (format!("Over {}:{:02}", -left / 60, -left % 60), Some(palette.error)),
-                1..=300 => (format!("Left {}:{:02}", left / 60, left % 60), Some(palette.warning)),
-                _ => (format!("Left {}:{:02}", left / 60, left % 60), None),
+            let color = match urgency {
+                Urgency::Calm => None,
+                Urgency::Soon => Some(palette.warning),
+                Urgency::Over => Some(palette.error),
             };
             div().map(|element| match color {
                 Some(color) => element.text_color(theme::color(color)),
@@ -359,6 +359,24 @@ impl Render for TalkWindow {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Urgency {
+    Calm,
+    Soon,
+    Over,
+}
+
+/// The countdown as the speaker reads it: the time left, and how urgent it is.
+fn countdown_text(minutes: u32, elapsed: u64) -> (String, Urgency) {
+    let left = i64::from(minutes) * 60 - elapsed as i64;
+    let clock = |seconds: i64| format!("{}:{:02}", seconds / 60, seconds % 60);
+    match left {
+        ..=0 => (format!("Over {}", clock(-left)), Urgency::Over),
+        1..=300 => (format!("Left {}", clock(left)), Urgency::Soon),
+        _ => (format!("Left {}", clock(left)), Urgency::Calm),
+    }
+}
+
 fn remembered_file() -> Option<PathBuf> {
     Some(storage::data_dir()?.join("talks.json"))
 }
@@ -412,5 +430,27 @@ fn remember(document: &Path, page: usize, minutes: Option<u32>) {
             std::fs::create_dir_all(parent).ok();
         }
         std::fs::write(file, json).ok();
+    }
+}
+
+#[cfg(test)]
+mod countdown_tests {
+    use super::*;
+
+    #[test]
+    fn countdown_turns_amber_then_red() {
+        assert_eq!(countdown_text(20, 0), ("Left 20:00".into(), Urgency::Calm));
+        assert_eq!(countdown_text(20, 15 * 60), ("Left 5:00".into(), Urgency::Soon));
+        assert_eq!(countdown_text(20, 20 * 60), ("Over 0:00".into(), Urgency::Over));
+        assert_eq!(countdown_text(20, 21 * 60 + 5), ("Over 1:05".into(), Urgency::Over));
+    }
+
+    #[test]
+    fn talks_from_before_the_countdown_still_read() {
+        let old = br#"[["/a.tex",4]]"#;
+        let read = serde_json::from_slice::<Vec<Remembered>>(old)
+            .or_else(|_| serde_json::from_slice::<Vec<(PathBuf, usize)>>(old).map(|old| old.into_iter().map(|(path, page)| (path, page, None)).collect()))
+            .unwrap();
+        assert_eq!(read, vec![(PathBuf::from("/a.tex"), 4, None)]);
     }
 }
