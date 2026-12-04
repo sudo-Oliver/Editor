@@ -2393,7 +2393,8 @@ impl Workspace {
             self.set_status("This file type cannot be compiled.", cx);
             return;
         };
-        let slidev = self.file_text(&main, cx).is_some_and(|text| build::slidev::is_slidev(&main, &text));
+        let markdown = main.extension().is_some_and(|extension| extension == "md" || extension == "markdown");
+        let slidev = markdown && self.file_text(&main, cx).is_some_and(|text| build::deck_mode(&main, &text, self.file_mode(&main)));
         let Some(engine) = (if slidev { Some(Engine::Slidev) } else { self.config.engine.or_else(|| Engine::for_path(&main)) }) else {
             self.set_status(format!("No compiler for {}.", main.display()), cx);
             return;
@@ -2474,7 +2475,50 @@ impl Workspace {
         let buffer = view.read(cx).state.buffer();
         let top = buffer.slice(0..buffer.line_start(40));
         let path = view.read(cx).path.clone().unwrap_or_default();
-        (!build::slidev::is_slidev(&path, &top)).then_some(view)
+        (!build::deck_mode(&path, &top, self.file_mode(&path))).then_some(view)
+    }
+
+    /// The document whose type View > Document type sets: the main file that
+    /// the active one belongs to, with its text.
+    fn typed_document(&self, cx: &App) -> Option<(PathBuf, String)> {
+        let root = self.root.as_deref()?;
+        let active = self.active_view().and_then(|view| view.read(cx).path.clone());
+        let main = build::find_main(root, &self.config, active.as_deref())?;
+        let text = self.file_text(&main, cx)?;
+        Some((main, text))
+    }
+
+    /// Sets what the main document is, or with `None` goes back to the guess,
+    /// and stores it in `.editor.toml` for everyone who shares the project.
+    fn set_document_type(&mut self, mode: Option<build::Mode>, cx: &mut Context<Self>) {
+        let (Some(root), Some((main, text))) = (self.root.clone(), self.typed_document(cx)) else {
+            self.set_status("Open a LaTeX, Typst or Markdown document first.", cx);
+            return;
+        };
+        let Ok(relative) = main.strip_prefix(&root).map(Path::to_path_buf) else {
+            return;
+        };
+        if let Err(error) = build::write_mode(&root, &relative, mode) {
+            self.set_status(format!("Cannot set the document type: {error}"), cx);
+            return;
+        }
+        self.config.modes.retain(|path, _| path != &relative);
+        if let Some(mode) = mode {
+            self.config.modes.insert(relative.clone(), mode);
+        }
+        let slides = build::deck_mode(&main, &text, mode);
+        let how = if mode.is_some() { "" } else { " (automatic)" };
+        let kind = if slides { "slides" } else { "text" };
+        self.set_status(format!("{} is {kind}{how}", relative.display()), cx);
+        self.outline_version = (usize::MAX, 0);
+        self.update_slide_view(cx);
+        self.recompile(cx);
+        cx.notify();
+    }
+
+    /// What the user set `path` to be in `.editor.toml`, if anything.
+    fn file_mode(&self, path: &Path) -> Option<build::Mode> {
+        self.config.mode(self.root.as_deref()?, path)
     }
 
     fn schedule_markdown(&mut self, cx: &mut Context<Self>) {
@@ -3152,7 +3196,7 @@ impl Workspace {
         let deck = self.pdf_main.as_ref().is_some_and(|main| {
             let open = self.documents.iter().map(|document| document.view.read(cx)).find(|view| view.path.as_ref() == Some(main));
             let text = open.map(|view| view.state.buffer().to_string()).or_else(|| std::fs::read_to_string(main).ok());
-            text.is_some_and(|text| build::is_deck(main, &text))
+            text.is_some_and(|text| build::deck_mode(main, &text, self.file_mode(main)))
         });
         self.pdf_is_deck = deck;
         let on = deck && !self.scroll_decks;
@@ -3324,6 +3368,16 @@ impl Workspace {
     }
 
     fn start_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.present(false, window, cx);
+    }
+
+    /// The presenter view with notes, next slide and clock on this one screen,
+    /// to practise a talk without a projector.
+    fn rehearse_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.present(true, window, cx);
+    }
+
+    fn present(&mut self, rehearse: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.presenting.is_some() {
             return;
         }
@@ -3336,7 +3390,7 @@ impl Workspace {
             self.set_status("Building the whole deck…", cx);
             cx.spawn_in(window, async move |this, cx| {
                 if Self::rebuild_for_export(&this, cx).await {
-                    this.update_in(cx, |this, window, cx| this.start_presentation(window, cx)).ok();
+                    this.update_in(cx, |this, window, cx| this.present(rehearse, window, cx)).ok();
                 }
             })
             .detach();
@@ -3351,7 +3405,7 @@ impl Workspace {
         if let Some(page) = resume {
             self.set_status(format!("Resumed at slide {}. Home goes to the first slide.", page + 1), cx);
         }
-        if self.open_talk(page, window, cx) {
+        if self.open_talk(page, rehearse, window, cx) {
             return;
         }
         let entered_fullscreen = !window.is_fullscreen();
@@ -3368,10 +3422,12 @@ impl Workspace {
     }
 
     /// With a second screen, the audience sees the slides there and the
-    /// speaker gets the presenter view on the screen of the editor.
-    fn open_talk(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// speaker gets the presenter view on the screen of the editor. With more
+    /// screens the audience gets one the editor is not on. A rehearsal opens
+    /// only the presenter view, on the editor's screen.
+    fn open_talk(&mut self, page: usize, rehearse: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let displays = cx.displays();
-        if displays.len() < 2 {
+        if displays.is_empty() || (displays.len() < 2 && !rehearse) {
             return false;
         }
         let Some(pdf) = self.last_pdf.clone() else {
@@ -3379,15 +3435,18 @@ impl Workspace {
         };
         let here = window.display(cx).map(|display| display.id());
         let presenter_display = displays.iter().find(|display| Some(display.id()) == here).unwrap_or(&displays[0]).clone();
-        let Some(audience_display) = displays.iter().find(|display| display.id() != presenter_display.id()).cloned() else {
-            return false;
+        let audience_display = displays.iter().find(|display| display.id() != presenter_display.id()).cloned();
+        let screens: Vec<_> = match (rehearse, audience_display) {
+            (true, _) => vec![(presenter_display, true)],
+            (false, Some(audience)) => vec![(audience, false), (presenter_display, true)],
+            (false, None) => return false,
         };
         let notes = self.slide_notes(cx);
         let talk = cx.new(|cx| Talk::new(pdf, page, notes, cx));
         let workspace = cx.entity().downgrade();
         let mut windows = Vec::new();
         // The audience first, so that the speaker's window ends up in front with the keys.
-        for (display, presenter) in [(audience_display, false), (presenter_display, true)] {
+        for (display, presenter) in screens {
             let options = gpui::WindowOptions {
                 display_id: Some(display.id()),
                 window_bounds: Some(gpui::WindowBounds::Fullscreen(display.bounds())),
@@ -5761,7 +5820,7 @@ impl Workspace {
             // is no heading, as Markdown would have it.
             let slidev = state.language() == Language::Markdown && {
                 let path = view.read(cx).path.clone().unwrap_or_default();
-                build::slidev::is_slidev(&path, &buffer.slice(0..buffer.line_start(40.min(buffer.line_count()))))
+                build::deck_mode(&path, &buffer.slice(0..buffer.line_start(40.min(buffer.line_count()))), self.file_mode(&path))
             };
             let mut items = if slidev {
                 let kept: Vec<_> = headings
@@ -5925,7 +5984,7 @@ impl Workspace {
                 let layout_entry = |target: PaneLayout, label: &str, shortcut: SharedString| {
                     entry(check(layout == target, label), shortcut, move |this, window, cx| this.set_layout(target, window, cx))
                 };
-                vec![
+                let mut entries = vec![
                     menu_heading("Layout"),
                     layout_entry(PaneLayout::Split, "Split view", self.shortcut("layout_split")),
                     layout_entry(PaneLayout::EditorOnly, "Editor only", self.shortcut("layout_editor")),
@@ -5933,7 +5992,21 @@ impl Workspace {
                     layout_entry(PaneLayout::PdfTab, "Open PDF in separate tab", self.shortcut("layout_pdf_tab")),
                     menu_separator(),
                     entry(check(self.focus_mode, "Focus mode"), self.shortcut("focus_mode"), |this, window, cx| this.toggle_focus_mode(window, cx)),
-                    entry("  Presentation mode", "", |this, window, cx| this.start_presentation(window, cx)),
+                    entry("  Presentation mode", self.shortcut("start_presentation"), |this, window, cx| this.start_presentation(window, cx)),
+                    entry("  Rehearse presentation", self.shortcut("rehearse_presentation"), |this, window, cx| this.rehearse_presentation(window, cx)),
+                ];
+                if let Some((main, text)) = self.typed_document(cx) {
+                    let set = self.file_mode(&main);
+                    let guess = if build::is_deck(&main, &text) { "slides" } else { "text" };
+                    entries.extend([
+                        menu_separator(),
+                        menu_heading("Document type"),
+                        entry(check(set.is_none(), &format!("Automatic (now {guess})")), "", |this, _, cx| this.set_document_type(None, cx)),
+                        entry(check(set == Some(build::Mode::Slides), "Slides"), "", |this, _, cx| this.set_document_type(Some(build::Mode::Slides), cx)),
+                        entry(check(set == Some(build::Mode::Text), "Text"), "", |this, _, cx| this.set_document_type(Some(build::Mode::Text), cx)),
+                    ]);
+                }
+                entries.extend([
                     menu_separator(),
                     entry(check(self.settings.show_breadcrumbs, "Show breadcrumbs"), "", |this, window, cx| {
                         this.update_settings(|settings| settings.show_breadcrumbs = !settings.show_breadcrumbs, window, cx);
@@ -5950,7 +6023,8 @@ impl Workspace {
                         this.toggle_logs();
                         cx.notify();
                     }),
-                ]
+                ]);
+                entries
             }
             Menu::Format => vec![
                 entry("Bold", self.shortcut("bold"), |this, _, cx| {
@@ -7638,6 +7712,8 @@ impl Workspace {
                                 .child(self.icon_button("slide-view", "slide", cx, |this, _, cx| this.toggle_slide_view(cx))),
                         )
                     })
+                    // Any PDF can be presented: a deck, a paper, a thesis.
+                    .child(self.icon_button("present", "play", cx, |this, window, cx| this.start_presentation(window, cx)))
                     // A slide always fits the panel.
                     .when(!slide_view, |element| {
                         element
@@ -9840,6 +9916,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.open_command_palette(window, cx)))
             .on_action(cx.listener(|this, _: &OpenGitPanel, window, cx| this.open_git_panel(window, cx)))
             .on_action(cx.listener(|this, _: &StartPresentation, window, cx| this.start_presentation(window, cx)))
+            .on_action(cx.listener(|this, _: &RehearsePresentation, window, cx| this.rehearse_presentation(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSlideView, _, cx| this.toggle_slide_view(cx)))
+            .on_action(cx.listener(|this, _: &DocumentTypeAuto, _, cx| this.set_document_type(None, cx)))
+            .on_action(cx.listener(|this, _: &DocumentTypeSlides, _, cx| this.set_document_type(Some(build::Mode::Slides), cx)))
+            .on_action(cx.listener(|this, _: &DocumentTypeText, _, cx| this.set_document_type(Some(build::Mode::Text), cx)))
             .on_action(cx.listener(|this, _: &ExitPresentation, window, cx| this.exit_presentation(window, cx)))
             .on_action(cx.listener(|this, _: &BlackScreen, _, cx| this.toggle_blank(presenter::BLACK, cx)))
             .on_action(cx.listener(|this, _: &WhiteScreen, _, cx| this.toggle_blank(presenter::WHITE, cx)))
