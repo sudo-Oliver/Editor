@@ -44,6 +44,9 @@ pub struct Talk {
     page: usize,
     notes: Vec<String>,
     started: Instant,
+    /// How long the talk may take, kept per document; `None` for no countdown.
+    target: Option<u32>,
+    document: Option<PathBuf>,
     blank: Option<u32>,
     _subscriptions: Vec<Subscription>,
 }
@@ -51,7 +54,7 @@ pub struct Talk {
 impl EventEmitter<TalkEvent> for Talk {}
 
 impl Talk {
-    pub fn new(pdf: PathBuf, page: usize, notes: Vec<String>, cx: &mut Context<Self>) -> Self {
+    pub fn new(pdf: PathBuf, page: usize, notes: Vec<String>, document: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let view = |passive: bool, half: Half, page: usize, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut view = PdfView::new(cx);
@@ -75,7 +78,8 @@ impl Talk {
             })
         };
         let subscriptions = vec![follow(&current, screen.clone(), cx), follow(&screen, current.clone(), cx)];
-        Self { current, next, notes_page, screen, page, notes, started: Instant::now(), blank: None, _subscriptions: subscriptions }
+        let target = document.as_deref().and_then(remembered_minutes);
+        Self { current, next, notes_page, screen, page, notes, started: Instant::now(), target, document, blank: None, _subscriptions: subscriptions }
     }
 
     pub fn page(&self) -> usize {
@@ -111,6 +115,17 @@ impl Talk {
 
     fn reset_timer(&mut self, cx: &mut Context<Self>) {
         self.started = Instant::now();
+        cx.notify();
+    }
+
+    /// Five minutes more or less for the talk; at zero the countdown goes.
+    fn change_countdown(&mut self, longer: bool, cx: &mut Context<Self>) {
+        let minutes = self.target.unwrap_or(0);
+        let minutes = if longer { (minutes + 5).min(600) } else { minutes.saturating_sub(5) };
+        self.target = (minutes > 0).then_some(minutes);
+        if let Some(document) = &self.document {
+            remember_minutes(document, self.target);
+        }
         cx.notify();
     }
 }
@@ -186,6 +201,22 @@ impl TalkWindow {
         let laser = current.laser_mode();
         let page = talk.page.min(count.saturating_sub(1));
         let elapsed = talk.started.elapsed().as_secs();
+        // Only the speaker sees the countdown: amber from five minutes before
+        // the end, red once the time is over.
+        let countdown = talk.target.map(|minutes| {
+            let left = i64::from(minutes) * 60 - elapsed as i64;
+            let palette = theme::palette();
+            let (text, color) = match left {
+                ..=0 => (format!("Over {}:{:02}", -left / 60, -left % 60), Some(palette.error)),
+                1..=300 => (format!("Left {}:{:02}", left / 60, left % 60), Some(palette.warning)),
+                _ => (format!("Left {}:{:02}", left / 60, left % 60), None),
+            };
+            div().map(|element| match color {
+                Some(color) => element.text_color(theme::color(color)),
+                None => element,
+            })
+            .child(text)
+        });
         let (hour, minute) = platform::clock();
         let notes = talk.notes.get(page).cloned().unwrap_or_default();
         let last = page + 1 >= count;
@@ -243,6 +274,7 @@ impl TalkWindow {
                         elapsed / 60 % 60,
                         elapsed % 60
                     )))
+                    .children(countdown)
                     .child(format!("Slide {} of {count}", page + 1))
                     .when(blank == Some(BLACK), |element| element.child(chip("Black screen")))
                     .when(blank == Some(WHITE), |element| element.child(chip("White screen")))
@@ -253,6 +285,12 @@ impl TalkWindow {
                             .flex()
                             .gap(px(8.))
                             .text_size(px(14.))
+                            .child(button("countdown-shorter", "-5 min").on_click(cx.listener(|this, _, _, cx| {
+                                this.talk.update(cx, |talk, cx| talk.change_countdown(false, cx));
+                            })))
+                            .child(button("countdown-longer", "+5 min").on_click(cx.listener(|this, _, _, cx| {
+                                this.talk.update(cx, |talk, cx| talk.change_countdown(true, cx));
+                            })))
                             .child(button("reset-timer", "Reset timer").on_click(cx.listener(|this, _, _, cx| {
                                 this.talk.update(cx, |talk, cx| talk.reset_timer(cx));
                             })))
@@ -297,7 +335,7 @@ impl TalkWindow {
                     .flex_none()
                     .text_size(px(12.))
                     .text_color(rgba(MUTED))
-                    .child("Space or arrows turn, a number and Enter jumps, G shows all slides, B or W blanks, L points, T resets the timer, Esc ends."),
+                    .child("Space or arrows turn, a number and Enter jumps, G shows all slides, B or W blanks, L points, T resets the timer, + and - set a countdown, Esc ends."),
             )
     }
 }
@@ -309,6 +347,8 @@ impl Render for TalkWindow {
             .on_action(cx.listener(|this, _: &actions::BlackScreen, _, cx| this.talk.update(cx, |talk, cx| talk.toggle_blank(BLACK, cx))))
             .on_action(cx.listener(|this, _: &actions::WhiteScreen, _, cx| this.talk.update(cx, |talk, cx| talk.toggle_blank(WHITE, cx))))
             .on_action(cx.listener(|this, _: &actions::ResetTimer, _, cx| this.talk.update(cx, |talk, cx| talk.reset_timer(cx))))
+            .on_action(cx.listener(|this, _: &actions::CountdownLonger, _, cx| this.talk.update(cx, |talk, cx| talk.change_countdown(true, cx))))
+            .on_action(cx.listener(|this, _: &actions::CountdownShorter, _, cx| this.talk.update(cx, |talk, cx| talk.change_countdown(false, cx))))
             .on_action(cx.listener(|this, _: &actions::SwapScreens, _, cx| this.tell_workspace(cx, |workspace, cx| workspace.swap_talk(cx))))
             .on_action(cx.listener(|this, _: &actions::ExitPresentation, _, cx| this.tell_workspace(cx, |workspace, cx| workspace.end_talk(cx))));
         if self.presenter {
@@ -323,23 +363,49 @@ fn remembered_file() -> Option<PathBuf> {
     Some(storage::data_dir()?.join("talks.json"))
 }
 
-fn remembered_talks() -> Vec<(PathBuf, usize)> {
-    remembered_file().and_then(|file| std::fs::read(file).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+/// A remembered talk: the document, the slide it ended on, and its countdown.
+type Remembered = (PathBuf, usize, Option<u32>);
+
+fn remembered_talks() -> Vec<Remembered> {
+    let Some(bytes) = remembered_file().and_then(|file| std::fs::read(file).ok()) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Vec<Remembered>>(&bytes)
+        .or_else(|_| serde_json::from_slice::<Vec<(PathBuf, usize)>>(&bytes).map(|old| old.into_iter().map(|(path, page)| (path, page, None)).collect()))
+        .unwrap_or_default()
+}
+
+fn remembered(document: &Path) -> Option<Remembered> {
+    remembered_talks().into_iter().find(|(path, _, _)| path == document)
 }
 
 /// The slide the last talk of a document ended on.
 pub fn remembered_slide(document: &Path) -> Option<usize> {
-    remembered_talks().into_iter().find(|(path, _)| path == document).map(|(_, page)| page)
+    remembered(document).map(|(_, page, _)| page)
+}
+
+fn remembered_minutes(document: &Path) -> Option<u32> {
+    remembered(document).and_then(|(_, _, minutes)| minutes)
 }
 
 /// Keeps the slide a talk ended on, the most recent talks first.
 pub fn remember_slide(document: &Path, page: usize) {
+    let minutes = remembered_minutes(document);
+    remember(document, page, minutes);
+}
+
+fn remember_minutes(document: &Path, minutes: Option<u32>) {
+    let page = remembered_slide(document).unwrap_or(0);
+    remember(document, page, minutes);
+}
+
+fn remember(document: &Path, page: usize, minutes: Option<u32>) {
     let Some(file) = remembered_file() else {
         return;
     };
     let mut talks = remembered_talks();
-    talks.retain(|(path, _)| path != document);
-    talks.insert(0, (document.to_path_buf(), page));
+    talks.retain(|(path, _, _)| path != document);
+    talks.insert(0, (document.to_path_buf(), page, minutes));
     talks.truncate(REMEMBERED_TALKS);
     if let Ok(json) = serde_json::to_vec(&talks) {
         if let Some(parent) = file.parent() {

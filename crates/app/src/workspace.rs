@@ -3589,7 +3589,8 @@ impl Workspace {
             (false, None) => return false,
         };
         let notes = self.slide_notes(cx);
-        let talk = cx.new(|cx| Talk::new(pdf, page, notes, cx));
+        let document = self.pdf_main.clone();
+        let talk = cx.new(|cx| Talk::new(pdf, page, notes, document, cx));
         let workspace = cx.entity().downgrade();
         let mut windows = Vec::new();
         // The audience first, so that the speaker's window ends up in front with the keys.

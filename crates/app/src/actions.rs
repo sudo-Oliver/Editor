@@ -129,6 +129,8 @@ actions!(
         BlackScreen,
         WhiteScreen,
         ResetTimer,
+        CountdownLonger,
+        CountdownShorter,
         SwapScreens,
         PdfNextPage,
         PdfPreviousPage,
@@ -288,6 +290,8 @@ pub const COMMANDS: &[Command] = &[
     command!("black_screen", "Presentation", "Black screen", BlackScreen, PRESENTATION, &["b", "."]),
     command!("white_screen", "Presentation", "White screen", WhiteScreen, PRESENTATION, &["w", ","]),
     command!("reset_timer", "Presentation", "Reset the timer", ResetTimer, PRESENTATION, &["t"]),
+    command!("countdown_longer", "Presentation", "Countdown 5 minutes longer", CountdownLonger, PRESENTATION, &["+", "=", "shift-="]),
+    command!("countdown_shorter", "Presentation", "Countdown 5 minutes shorter", CountdownShorter, PRESENTATION, &["-"]),
     command!("swap_screens", "Presentation", "Swap the screens", SwapScreens, PRESENTATION, &["s"]),
 ];
 
