@@ -337,6 +337,11 @@ impl PdfView {
         self.pages.len()
     }
 
+    /// Whether the pages look like slides that nobody declared as slides.
+    pub fn looks_like_slides(&self) -> bool {
+        slide_shaped(&self.pages)
+    }
+
     pub fn zoom_percent(&self) -> u32 {
         (self.zoom * 100.0).round() as u32
     }
@@ -1541,9 +1546,30 @@ fn grid_cell(x: f32, y: f32, columns: usize, cell_width: f32, cell_height: f32) 
     (inside && column < columns).then_some(row * columns + column)
 }
 
+/// At least three pages, all landscape at a screen's ratio: 16:9, 16:10 or 4:3.
+fn slide_shaped(pages: &[(f32, f32)]) -> bool {
+    pages.len() >= 3
+        && pages.iter().all(|&(width, height)| {
+            height > 0. && [16. / 9., 16. / 10., 4. / 3.].iter().any(|ratio| ((width / height) / ratio - 1.).abs() < 0.02)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_screen_shaped_landscape_pages_look_like_slides() {
+        let beamer = (364.2, 273.2);
+        let wide = (841.9, 473.6);
+        assert!(slide_shaped(&[beamer; 3]));
+        assert!(slide_shaped(&[wide; 20]));
+        assert!(!slide_shaped(&[wide; 2]));
+        assert!(!slide_shaped(&[(595.3, 841.9); 10]));
+        // A4 turned to landscape is no screen.
+        assert!(!slide_shaped(&[(841.9, 595.3); 10]));
+        assert!(!slide_shaped(&[wide, wide, (595.3, 841.9)]));
+    }
 
     #[test]
     fn notes_pages_are_told_from_wide_slides() {

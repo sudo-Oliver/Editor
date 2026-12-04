@@ -7930,6 +7930,29 @@ impl Workspace {
     }
 
     /// A one-line reminder after the user hides the card.
+    /// Asks once whether a document that the guess takes for text, but whose
+    /// PDF has the pages of a deck, is slides. Either answer is stored.
+    fn render_slides_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let main = self.pdf_main.as_deref()?;
+        if self.pdf_is_deck || self.file_mode(main).is_some() || !self.pdf.read(cx).looks_like_slides() {
+            return None;
+        }
+        let (yes, no) = (cx.entity(), cx.entity());
+        Some(updater::bar(
+            "This looks like slides. Show it as slides?".into(),
+            vec![
+                updater::bar_button("slides-no", "No, it is text", false, move |cx| {
+                    no.update(cx, |this, cx| this.set_document_type(Some(build::Mode::Text), cx));
+                })
+                .into_any_element(),
+                updater::bar_button("slides-yes", "Slides", true, move |cx| {
+                    yes.update(cx, |this, cx| this.set_document_type(Some(build::Mode::Slides), cx));
+                })
+                .into_any_element(),
+            ],
+        ))
+    }
+
     fn render_error_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("error-banner")
@@ -9653,6 +9676,7 @@ impl Workspace {
                 .size_full()
                 .when(has_errors && !self.error_card_dismissed, |element| element.child(self.render_error_card(cx)))
                 .when(has_errors && self.error_card_dismissed, |element| element.child(self.render_error_banner(cx)))
+                .children(self.render_slides_banner(cx))
                 .child(div().flex_1().min_h_0().child(self.pdf.clone()))
                 .into_any_element()
         }
