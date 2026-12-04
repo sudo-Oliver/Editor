@@ -16,6 +16,8 @@ pub enum Dialect {
     Touying,
     /// A `#slide(..)[..]` call, as in Polylux or the editor's own template.
     TypstSlide,
+    /// Plain Typst on a presentation paper: `#pagebreak()` between slides.
+    TypstPages,
     /// Slidev: slides between `---` lines.
     Slidev,
 }
@@ -25,16 +27,34 @@ pub fn dialect(path: &Path, text: &str) -> Option<Dialect> {
     match path.extension().and_then(|extension| extension.to_str())? {
         "tex" | "ltx" => Some(Dialect::Beamer),
         "md" | "markdown" => Some(Dialect::Slidev),
-        "typ" => Some(if imports_touying(path, text) { Dialect::Touying } else { Dialect::TypstSlide }),
+        "typ" => Some(if typst_uses(path, text, &is_touying) {
+            Dialect::Touying
+        } else if typst_uses(path, text, &has_slide_function) {
+            Dialect::TypstSlide
+        } else {
+            Dialect::TypstPages
+        }),
         _ => None,
     }
 }
 
-/// Whether Typst imports Touying, itself or through a project file one level deep.
-fn imports_touying(path: &Path, text: &str) -> bool {
-    let touying = |lines: &[String]| lines.iter().any(|line| line.trim_start().starts_with("#import") && line.contains("\"@preview/touying"));
+fn is_touying(lines: &[String]) -> bool {
+    lines.iter().any(|line| line.trim_start().starts_with("#import") && line.contains("\"@preview/touying"))
+}
+
+/// Whether slides are calls of a `slide` function: Polylux, or one the
+/// project defines, as the editor's templates do.
+fn has_slide_function(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("#slide(") || line.starts_with("#slide[") || line.starts_with("#let slide(") || (line.starts_with("#import") && line.contains("\"@preview/polylux"))
+    })
+}
+
+/// Whether Typst code says so, itself or a project file it imports one level deep.
+fn typst_uses(path: &Path, text: &str, test: &dyn Fn(&[String]) -> bool) -> bool {
     let lines = typst_code(text);
-    if touying(&lines) {
+    if test(&lines) {
         return true;
     }
     let Some(folder) = path.parent() else {
@@ -42,7 +62,7 @@ fn imports_touying(path: &Path, text: &str) -> bool {
     };
     lines.iter().filter_map(|line| crate::frame::typst_local_file(line)).take(16).any(|file| {
         let file = folder.join(file.trim_start_matches('/'));
-        file != path && std::fs::read_to_string(&file).is_ok_and(|text| touying(&typst_code(&text)))
+        file != path && std::fs::read_to_string(&file).is_ok_and(|text| test(&typst_code(&text)))
     })
 }
 
@@ -79,6 +99,7 @@ fn units(dialect: Dialect, text: &str) -> Vec<Unit> {
         Dialect::Beamer => beamer_units(&lines),
         Dialect::Touying => touying_units(text),
         Dialect::TypstSlide => typst_slide_units(text),
+        Dialect::TypstPages => typst_page_units(text),
         Dialect::Slidev => slidev_units(text, &lines),
     }
 }
@@ -196,6 +217,40 @@ fn typst_slide_units(text: &str) -> Vec<Unit> {
     units
 }
 
+fn is_pagebreak(line: &str) -> bool {
+    line.trim().starts_with("#pagebreak(")
+}
+
+/// The slides between `#pagebreak()` lines, without blank lines around them,
+/// so that the page breaks stay where they are when slides move. The first
+/// slide starts after the settings at the top.
+fn typst_page_units(text: &str) -> Vec<Unit> {
+    let lines = typst_code(text);
+    let setting = |line: &str| {
+        let line = line.trim();
+        line.is_empty() || ["#set", "#show", "#import", "#let", "#include"].iter().any(|start| line.starts_with(start))
+    };
+    let Some(mut start) = lines.iter().position(|line| !setting(line)) else {
+        return Vec::new();
+    };
+    let mut units = Vec::new();
+    let mut push = |first: usize, end: usize| {
+        let first = (first..end).find(|&line| !lines[line].trim().is_empty());
+        if let Some(first) = first {
+            let last = (first..end).rev().find(|&line| !lines[line].trim().is_empty()).unwrap_or(first);
+            units.push(Unit { lines: first..last + 1, fixed: false });
+        }
+    };
+    for (index, line) in lines.iter().enumerate().skip(start) {
+        if is_pagebreak(line) {
+            push(start, index);
+            start = index + 1;
+        }
+    }
+    push(start, lines.len());
+    units
+}
+
 fn slidev_units(text: &str, lines: &[&str]) -> Vec<Unit> {
     crate::slidev::split_lines(text)
         .into_iter()
@@ -235,6 +290,7 @@ pub fn new_slide(dialect: Dialect, text: &str, line: usize) -> SlideEdit {
             (format!("\n{indent}#slide(title: ["), format!("])[\n{indent}  \n{indent}]\n"))
         }
         Dialect::TypstSlide => (format!("\n{indent}#slide[\n{indent}  = "), format!("\n{indent}  \n{indent}]\n")),
+        Dialect::TypstPages => ("\n#pagebreak()\n= ".to_string(), "\n".to_string()),
         Dialect::Slidev => ("---\n\n# ".to_string(), "\n\n".to_string()),
     };
     // At the very end of a file without a last line break, one comes first.
@@ -283,6 +339,7 @@ pub fn duplicate_slide(dialect: Dialect, text: &str, line: usize, cursor: usize)
             (format!("---\n{}", &body[skip..]), "---\n".len())
         }
         Dialect::Slidev => (body, 0),
+        Dialect::TypstPages => (format!("\n#pagebreak()\n{body}"), "\n#pagebreak()\n".len()),
         _ => (format!("\n{body}"), 1),
     };
     let lead_break = if end == text.len() && !text.ends_with('\n') { "\n" } else { "" };
@@ -335,7 +392,7 @@ pub enum Aspect {
 pub fn set_aspect(dialect: Dialect, text: &str, aspect: Aspect) -> Result<SlideEdit, &'static str> {
     match dialect {
         Dialect::Beamer => beamer_aspect(text, aspect),
-        Dialect::Touying | Dialect::TypstSlide => typst_aspect(text, aspect),
+        Dialect::Touying | Dialect::TypstSlide | Dialect::TypstPages => typst_aspect(text, aspect),
         Dialect::Slidev => slidev_aspect(text, aspect),
     }
 }
@@ -495,6 +552,20 @@ mod tests {
         let (added, cursor) = apply(polylux, &new_slide(Dialect::TypstSlide, polylux, 2));
         assert!(added.ends_with("]\n\n#slide[\n  = \n  \n]\n"), "{added:?}");
         assert!(added[..cursor].ends_with("  = "));
+    }
+
+    #[test]
+    fn plain_typst_slides_keep_their_page_breaks() {
+        let text = "#set page(paper: \"presentation-16-9\")\n\n= One\nA\n\n#pagebreak()\n= Two\nB\n";
+        assert_eq!(dialect(Path::new("/nowhere/talk.typ"), text), Some(Dialect::TypstPages));
+        let (moved, at) = apply(text, &move_slide(Dialect::TypstPages, text, 7, text.find("B").unwrap(), true).unwrap());
+        assert_eq!(moved, "#set page(paper: \"presentation-16-9\")\n\n= Two\nB\n\n#pagebreak()\n= One\nA\n");
+        assert!(moved[at..].starts_with("B\n"));
+        let (added, cursor) = apply(text, &new_slide(Dialect::TypstPages, text, 3));
+        assert!(added.contains("= One\nA\n\n#pagebreak()\n= \n\n#pagebreak()\n= Two"), "{added:?}");
+        assert!(added[..cursor].ends_with("#pagebreak()\n= "));
+        let (copy, _) = apply(text, &duplicate_slide(Dialect::TypstPages, text, 7, 0).unwrap());
+        assert!(copy.ends_with("= Two\nB\n\n#pagebreak()\n= Two\nB\n"), "{copy:?}");
     }
 
     #[test]

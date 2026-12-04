@@ -2549,7 +2549,7 @@ impl Workspace {
         let source = match dialect {
             build::Dialect::Beamer => matches!(extension, "tex" | "ltx"),
             build::Dialect::Slidev => matches!(extension, "md" | "markdown"),
-            build::Dialect::Touying | build::Dialect::TypstSlide => extension == "typ",
+            build::Dialect::Touying | build::Dialect::TypstSlide | build::Dialect::TypstPages => extension == "typ",
         };
         source.then_some(dialect)
     }
