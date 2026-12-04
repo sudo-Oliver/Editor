@@ -162,6 +162,8 @@ pub struct PdfView {
     thumbnails: HashMap<usize, (u64, Arc<RenderImage>)>,
     /// The pages the outline shows now, and the width of their pictures in pixels.
     wanted_thumbnails: (Vec<usize>, u32),
+    /// The pictures stay as they are while a part of the document is shown.
+    thumbnails_frozen: bool,
     zoom: f32,
     fit_width: bool,
     zoomed_at: Option<Instant>,
@@ -234,6 +236,7 @@ impl PdfView {
             page_requests: Vec::new(),
             thumbnails: HashMap::new(),
             wanted_thumbnails: (Vec::new(), 0),
+            thumbnails_frozen: false,
             zoom: 1.0,
             fit_width: true,
             zoomed_at: None,
@@ -686,7 +689,7 @@ impl PdfView {
                     self.error = None;
                     self.last_requested.clear();
                     self.page_requests.clear();
-                    let count = self.pages.len();
+                    let count = if self.thumbnails_frozen { usize::MAX } else { self.pages.len() };
                     let gone: Vec<usize> = self.thumbnails.keys().copied().filter(|page| *page >= count).collect();
                     for page in gone {
                         if let Some((_, image)) = self.thumbnails.remove(&page) {
@@ -1369,7 +1372,7 @@ impl PdfView {
     fn send_requests(&mut self) {
         let recolor = self.recolor();
         let (pages, width_px) = &self.wanted_thumbnails;
-        let thumbnails = pages.iter().filter(|page| **page < self.pages.len()).filter_map(|&page| {
+        let thumbnails = pages.iter().filter(|page| !self.thumbnails_frozen && **page < self.pages.len()).filter_map(|&page| {
             let fresh = self.thumbnails.get(&page).is_some_and(|(generation, _)| *generation == self.generation);
             (!fresh && *width_px > 0).then_some(PageRequest { page, width_px: *width_px, recolor })
         });
@@ -1389,6 +1392,9 @@ impl PdfView {
     /// Asks for small pictures of these pages, `width_px` wide, after the
     /// pages on screen. Pictures of other pages are let go.
     pub fn want_thumbnails(&mut self, pages: Vec<usize>, width_px: u32) {
+        if self.thumbnails_frozen {
+            return;
+        }
         if self.wanted_thumbnails.0 == pages && self.wanted_thumbnails.1 == width_px && self.thumbnails.values().all(|(generation, _)| *generation == self.generation) {
             return;
         }
@@ -1403,6 +1409,12 @@ impl PdfView {
         }
         self.wanted_thumbnails = (pages, width_px);
         self.send_requests();
+    }
+
+    /// Keeps the pictures of the whole document while a build of one part of
+    /// it is on screen, and asks for nothing until it is let go.
+    pub fn freeze_thumbnails(&mut self, frozen: bool) {
+        self.thumbnails_frozen = frozen;
     }
 
     /// The small picture of a page, which may still show the last build.

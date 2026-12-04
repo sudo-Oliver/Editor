@@ -455,6 +455,9 @@ pub struct Workspace {
     outline_scroll: ScrollHandle,
     /// The outline row of the slide the outline last scrolled to.
     outline_followed: std::cell::Cell<Option<usize>>,
+    /// The page of each slide in the last build of the whole deck, by its
+    /// place among the slides, for while one frame is built alone.
+    slide_pages: std::cell::RefCell<Vec<Option<usize>>>,
     /// The active document and the number of documents when the active view last
     /// got the names of the others.
     symbols_version: (usize, usize, usize),
@@ -819,6 +822,7 @@ impl Workspace {
             outline_version: (usize::MAX, 0),
             outline_scroll: ScrollHandle::new(),
             outline_followed: std::cell::Cell::new(None),
+            slide_pages: Default::default(),
             symbols_version: (usize::MAX, 0, 0),
             package_hints: Vec::new(),
             loaded_packages: Arc::default(),
@@ -2700,6 +2704,7 @@ impl Workspace {
             self.slidev = None;
         }
         self.pdf.update(cx, |pdf, _| pdf.set_wants_bookmarks(slidev));
+        self.pdf.update(cx, |pdf, _| pdf.freeze_thumbnails(frame.is_some()));
         self.preview_state = match (outcome.pdf, outcome.last_good_pdf) {
             (Some(pdf), _) if frame.is_some() => {
                 self.pdf_main = self.last_main.clone();
@@ -6739,14 +6744,34 @@ impl Workspace {
                 Some(row) if viewport.size.height > px(0.) => row.bottom() + offset > viewport.top() && row.top() + offset < viewport.bottom(),
                 _ => position < 12,
             };
+            // While one frame is built alone, the pictures and their pages
+            // stay those of the whole deck.
+            let alone = self.frame_preview.is_some();
+            let mut known = self.slide_pages.borrow_mut();
+            let mut ordinal = 0;
+            let mut slides = self.outline.iter().enumerate().filter(|(_, item)| item.kind == editor_core::HeadingKind::Slide).map(|(index, _)| index).peekable();
             for (position, (index, item)) in visible.iter().enumerate() {
-                if item.kind == editor_core::HeadingKind::Slide
-                    && on_screen(position)
-                    && let Some(page) = self.slide_page(*index, cx)
-                {
+                if item.kind != editor_core::HeadingKind::Slide {
+                    continue;
+                }
+                while slides.next_if(|slide| slide < index).is_some() {
+                    ordinal += 1;
+                }
+                if !on_screen(position) {
+                    continue;
+                }
+                let page = if alone { known.get(ordinal).copied().flatten() } else { self.slide_page(*index, cx) };
+                if !alone {
+                    if known.len() <= ordinal {
+                        known.resize(ordinal + 1, None);
+                    }
+                    known[ordinal] = page;
+                }
+                if let Some(page) = page {
                     slide_pages.insert(*index, page);
                 }
             }
+            drop(known);
             let mut pages: Vec<usize> = slide_pages.values().copied().collect();
             pages.sort_unstable();
             pages.dedup();
@@ -6776,7 +6801,8 @@ impl Workspace {
                     if let Some(view) = this.active_view() {
                         view.update(cx, |view, cx| view.go_to_line(line, 0, window, cx));
                     }
-                    if let Some(page) = page {
+                    // A frame built alone gives way to the whole deck, which then follows the cursor.
+                    if let Some(page) = page.filter(|_| this.frame_preview.is_none()) {
                         this.pdf.update(cx, |pdf, cx| pdf.go_to_page(page, cx));
                     }
                 }));
