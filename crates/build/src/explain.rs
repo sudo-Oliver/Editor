@@ -383,6 +383,26 @@ pub fn locate(diagnostics: &mut [Diagnostic], main: &Path) {
         let Some(source) = source.as_deref() else {
             continue;
         };
+        if let Some(ch) = unicode_character(&diagnostic.message) {
+            let reported = diagnostic.line.and_then(|line| source.lines().nth(line.saturating_sub(1)));
+            if !reported.is_some_and(|text| text.contains(ch)) {
+                // TeX reports where it read the character, which for a
+                // bibliography is the line that prints it, not the entry.
+                let place = find_character(source, ch).map(|place| (file.clone(), place)).or_else(|| {
+                    bibliographies(main).into_iter().find_map(|bib| {
+                        let text = std::fs::read_to_string(&bib).ok()?;
+                        Some((bib, find_character(&text, ch)?))
+                    })
+                });
+                if let Some((file, (line, column))) = place {
+                    diagnostic.file = Some(file);
+                    diagnostic.line = Some(line);
+                    diagnostic.column = Some(column);
+                    diagnostic.length = Some(1);
+                    continue;
+                }
+            }
+        }
         if let Some(search) = search_line(&diagnostic.message, diagnostic.context.as_deref())
             && let Some(line) = search.find(source, diagnostic.line)
         {
@@ -390,6 +410,51 @@ pub fn locate(diagnostics: &mut [Diagnostic], main: &Path) {
         }
         locate_column(diagnostic, source);
     }
+}
+
+/// The character of "Unicode character X (U+…)".
+fn unicode_character(message: &str) -> Option<char> {
+    let rest = message.split_once("Unicode character ")?.1;
+    let mut chars = rest.chars();
+    let ch = chars.next()?;
+    chars.as_str().starts_with(" (U+").then_some(ch)
+}
+
+/// Line and column, both from 1, of the first use of `ch` outside a comment.
+fn find_character(source: &str, ch: char) -> Option<(usize, usize)> {
+    source.lines().enumerate().find_map(|(index, line)| {
+        let code = line.split('%').next().unwrap_or(line);
+        let byte = code.find(ch)?;
+        Some((index + 1, line[..byte].chars().count() + 1))
+    })
+}
+
+/// The `.bib` files in the folder of the main file and the folders below it,
+/// two levels deep, in a stable order.
+fn bibliographies(main: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        entries.sort();
+        for path in entries {
+            let hidden = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with('.'));
+            if hidden {
+                continue;
+            }
+            if path.is_dir() {
+                if depth > 0 {
+                    walk(&path, depth - 1, out);
+                }
+            } else if path.extension().is_some_and(|extension| extension == "bib") {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(dir) = main.parent() {
+        walk(dir, 2, &mut out);
+    }
+    out
 }
 
 enum Search<'a> {
@@ -568,5 +633,39 @@ mod tests {
         locate(&mut diagnostics, &file);
         assert_eq!(diagnostics[0].line, Some(2));
         assert_eq!(diagnostics[0].file.as_deref(), Some(file.as_path()));
+    }
+
+    #[test]
+    fn a_character_from_the_bibliography_points_at_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.tex");
+        std::fs::write(&file, "\\begin{document}\n\\cite{b}\n\\printbibliography\n\\end{document}\n").unwrap();
+        let bib = dir.path().join("refs.bib");
+        std::fs::write(&bib, "@book{a,\n  title = {Fine},\n}\n@book{b,\n  title = {Too Big? \u{1F99C}},\n}\n").unwrap();
+        let mut diagnostics = [Diagnostic {
+            file: Some(file.clone()),
+            line: Some(4),
+            message: "LaTeX Error: Unicode character \u{1F99C} (U+1F99C)".into(),
+            ..Default::default()
+        }];
+        locate(&mut diagnostics, &file);
+        assert_eq!(diagnostics[0].file.as_deref(), Some(bib.as_path()));
+        assert_eq!((diagnostics[0].line, diagnostics[0].column), (Some(5), Some(21)));
+    }
+
+    #[test]
+    fn a_character_in_the_text_stays_where_tex_saw_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.tex");
+        std::fs::write(&file, "one\ntwo \u{2603}\n").unwrap();
+        let mut diagnostics = [Diagnostic {
+            file: Some(file.clone()),
+            line: Some(2),
+            message: "LaTeX Error: Unicode character \u{2603} (U+2603)".into(),
+            ..Default::default()
+        }];
+        locate(&mut diagnostics, &file);
+        assert_eq!(diagnostics[0].file.as_deref(), Some(file.as_path()));
+        assert_eq!(diagnostics[0].line, Some(2));
     }
 }

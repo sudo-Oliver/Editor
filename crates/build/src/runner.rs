@@ -49,7 +49,7 @@ const LATEXMK_RULES: &str = "add_cus_dep('glo', 'gls', 0, 'editor_glossaries'); 
 /// Files LaTeX carries between runs. A failed or stopped run can leave them
 /// broken, and the next run then fails on them. The PDF is not in this list.
 pub(crate) const LATEX_STATE_EXTENSIONS: &[&str] = &[
-    "aux", "bbl", "bcf", "blg", "fdb_latexmk", "fls", "idx", "ilg", "ind", "lof", "log", "lot", "nav", "out",
+    "aux", "bbl", "bcf", "bcf-keys", "blg", "fdb_latexmk", "fls", "idx", "ilg", "ind", "lof", "log", "lot", "nav", "out",
     "run.xml", "snm", "toc", "vrb", "xdv",
 ];
 
@@ -374,6 +374,9 @@ async fn build(
             run.success = true;
             diagnostics.extend(bibliography_problems(&cwd, &output_directory, &stem, started_at));
         }
+        if by_latexmk && run.success {
+            remember_citations(&output_directory, &stem);
+        }
         // An untested format could be what is wrong, and one normal run decides that.
         if let Some(used) = format.take_if(|used| {
             let log = std::fs::read_to_string(&log_path).ok();
@@ -540,6 +543,13 @@ fn needs_latexmk(cwd: &Path, output_directory: &Path, stem: &str) -> bool {
     if asks.iter().any(|ask| log.contains(ask)) || log.contains(&format!("No file {stem}.bbl")) {
         return true;
     }
+    // A new \addbibresource or \nocite changes only the .bcf, which biber
+    // reads: its sources and keys differ from those of the last biber run.
+    if let Some(citations) = bcf_citations(output_directory, stem) {
+        if read("bcf-keys").ok().as_deref() != Some(citations.as_str()) {
+            return true;
+        }
+    }
     if ["idx", "glo", "nlo"].iter().any(|extension| output_directory.join(format!("{stem}.{extension}")).is_file()) {
         return true;
     }
@@ -562,6 +572,21 @@ fn needs_latexmk(cwd: &Path, output_directory: &Path, stem: &str) -> bool {
     let bbl = read("bbl").unwrap_or_default();
     let not_found = read("blg").map(|blg| blg::not_found(&blg)).unwrap_or_default();
     blg::undefined_citations(&log).iter().any(|key| !not_found.contains(key) && !bbl.contains(&format!("{{{key}}}")))
+}
+
+/// The lines of the `.bcf` that decide what biber writes: the data sources
+/// and the cited keys. None without a `.bcf`, as with BibTeX.
+fn bcf_citations(output_directory: &Path, stem: &str) -> Option<String> {
+    let bcf = std::fs::read_to_string(output_directory.join(format!("{stem}.bcf"))).ok()?;
+    let lines: Vec<&str> = bcf.lines().map(str::trim).filter(|line| line.starts_with("<bcf:datasource") || line.starts_with("<bcf:citekey")).collect();
+    Some(lines.join("\n"))
+}
+
+/// Keeps what the `.bcf` asked for when latexmk last ran biber.
+fn remember_citations(output_directory: &Path, stem: &str) {
+    if let Some(citations) = bcf_citations(output_directory, stem) {
+        let _ = std::fs::write(output_directory.join(format!("{stem}.bcf-keys")), citations);
+    }
 }
 
 /// Picks the most useful line. latexmk prints a summary after its other output.
@@ -1051,6 +1076,29 @@ mod tests {
         assert!(!needs_latexmk(cwd, &build, "main"));
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(cwd.join("refs/main.bib"), "@misc{old}\n@misc{new}").unwrap();
+        assert!(needs_latexmk(cwd, &build, "main"));
+    }
+
+    #[test]
+    fn a_new_bibliography_or_nocite_in_the_bcf_needs_biber() {
+        let directory = tempfile::tempdir().unwrap();
+        let (cwd, build) = (directory.path(), directory.path().join(".build"));
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(cwd.join("refs.bib"), "@misc{old}").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let bcf = |extra: &str| format!("<bcf:controlfile>\n  <bcf:datasource type=\"file\" datatype=\"bibtex\" glob=\"false\">refs.bib</bcf:datasource>\n{extra}  <bcf:citekey order=\"1\" intorder=\"1\">old</bcf:citekey>\n</bcf:controlfile>\n");
+        std::fs::write(build.join("main.bcf"), bcf("")).unwrap();
+        std::fs::write(build.join("main.bbl"), "\\entry{old}\n").unwrap();
+        std::fs::write(build.join("main.log"), "").unwrap();
+        // No record of the last biber run: one run of latexmk makes it.
+        assert!(needs_latexmk(cwd, &build, "main"));
+        remember_citations(&build, "main");
+        assert!(!needs_latexmk(cwd, &build, "main"));
+        std::fs::write(build.join("main.bcf"), bcf("  <bcf:datasource type=\"file\" datatype=\"bibtex\" glob=\"false\">more.bib</bcf:datasource>\n")).unwrap();
+        assert!(needs_latexmk(cwd, &build, "main"));
+        remember_citations(&build, "main");
+        assert!(!needs_latexmk(cwd, &build, "main"));
+        std::fs::write(build.join("main.bcf"), bcf("  <bcf:citekey order=\"2\" intorder=\"1\" nocite=\"1\">*</bcf:citekey>\n")).unwrap();
         assert!(needs_latexmk(cwd, &build, "main"));
     }
 
