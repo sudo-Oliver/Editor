@@ -285,6 +285,130 @@ const SLIDES_LATEX: &str = r"\documentclass[aspectratio=169]{beamer}
 \end{document}
 ";
 
+/// A course: slides and the script from one source. Text outside the frames
+/// is the script only, File > Script (PDF) builds it as an article.
+const LECTURE_LATEX: &str = r"\documentclass[ignorenonframetext,aspectratio=169]{beamer}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}[frame number]
+
+\title{Title of the Course}
+\author{Your Name}
+\date{\today}
+
+\begin{document}
+
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\input{lectures/01}
+\input{lectures/02}
+
+\end{document}
+";
+
+const LECTURE_LATEX_01: &str = r"\section{First Lecture}
+
+Text outside a frame is the script: the slides leave it out, File > Script
+(PDF) prints it with each slide in place.
+
+\begin{frame}{First Slide}
+  \begin{itemize}[<+->]
+    \item Each point appears on its own step.
+    \item The script shows the frame once, with every step.
+  \end{itemize}
+  \note{Speaker notes: only the presenter view shows them.}
+\end{frame}
+
+\mode<article>{Only the script shows this, even inside a paragraph.}
+";
+
+const LECTURE_LATEX_02: &str = r"\section{Second Lecture}
+
+One file per lecture keeps a semester easy to move around.
+
+\begin{frame}{Second Slide}
+  Words on the slide.
+\end{frame}
+";
+
+/// The Typst course: `lecture.typ` reads `--input mode=script`, so one
+/// source gives slides and, through File > Script (PDF), an A4 script.
+const LECTURE_TYPST: &str = r#"#import "lecture.typ": *
+#show: lecture
+
+#slide[
+  #align(center + horizon)[
+    #text(size: 40pt, weight: "bold")[Title of the Course] \
+    Your Name \
+    #datetime.today().display()
+  ]
+]
+
+#include "lectures/01.typ"
+#include "lectures/02.typ"
+"#;
+
+const LECTURE_TYPST_STYLE: &str = r#"// Slides by default, the script with `--input mode=script`.
+#let script = sys.inputs.at("mode", default: "slides") == "script"
+
+// The page and type of the whole course: `#show: lecture` in main.typ.
+#let lecture(body) = {
+  set page(paper: "presentation-16-9", margin: (x: 2cm, y: 1.5cm), numbering: "1", number-align: right)
+  set page(paper: "a4", margin: 2.5cm) if script
+  set text(size: if script { 11pt } else { 22pt })
+  body
+}
+
+// One slide: a page of its own, in the script a framed box in the text.
+#let slide(title: none, body) = if script {
+  block(width: 100%, inset: 1em, stroke: 0.5pt + gray, radius: 4pt, breakable: false, {
+    if title != none { text(weight: "bold", title); v(0.3em) }
+    body
+  })
+} else {
+  pagebreak(weak: true)
+  if title != none {
+    text(size: 30pt, weight: "bold", title)
+    v(0.6em)
+  }
+  body
+}
+
+// Text for the script only.
+#let prose(body) = if script { body }
+
+// Speaker notes: the presenter view shows them, the script prints them small.
+#let note(body) = if script { text(size: 9pt, fill: gray.darken(30%), body) }
+"#;
+
+const LECTURE_TYPST_01: &str = r#"#import "../lecture.typ": *
+
+#prose[
+  = First Lecture
+  Text in `#prose` is the script: the slides leave it out, File > Script
+  (PDF) prints it with each slide in place.
+]
+
+#slide(title: [First Slide])[
+  - Write a slide with `#slide(title: [...])[...]`.
+  - Present with the play button above the PDF.
+  #note[Speaker notes go here.]
+]
+"#;
+
+const LECTURE_TYPST_02: &str = r#"#import "../lecture.typ": *
+
+#prose[
+  = Second Lecture
+  One file per lecture keeps a semester easy to move around.
+]
+
+#slide(title: [Second Slide])[
+  Words on the slide.
+]
+"#;
+
 /// Plain Typst, with no package from the internet, so that it works offline
 /// the first time.
 const SLIDES_TYPST: &str = r#"#set page(paper: "presentation-16-9", margin: (x: 2cm, y: 1.5cm), numbering: "1", number-align: right)
@@ -476,6 +600,18 @@ fn builtins() -> Vec<Template> {
         template("Empty Typst", TemplateLanguage::Typst, "A main.typ with a title and a heading.", &[("main.typ", EMPTY_TYPST)]),
         template("LaTeX slides", TemplateLanguage::Latex, "A Beamer deck in 16:9 with steps, columns and notes.", &[("main.tex", SLIDES_LATEX)]),
         template("Typst slides", TemplateLanguage::Typst, "A deck in 16:9 in plain Typst, no packages needed.", &[("main.typ", SLIDES_TYPST)]),
+        template(
+            "Lecture (LaTeX)",
+            TemplateLanguage::Latex,
+            "Beamer slides and the script from one source, one file per lecture. File > Script (PDF) builds the script.",
+            &[("main.tex", LECTURE_LATEX), ("lectures/01.tex", LECTURE_LATEX_01), ("lectures/02.tex", LECTURE_LATEX_02)],
+        ),
+        template(
+            "Lecture (Typst)",
+            TemplateLanguage::Typst,
+            "Slides and an A4 script from one source in plain Typst, one file per lecture.",
+            &[("main.typ", LECTURE_TYPST), ("lecture.typ", LECTURE_TYPST_STYLE), ("lectures/01.typ", LECTURE_TYPST_01), ("lectures/02.typ", LECTURE_TYPST_02)],
+        ),
         template(
             "Markdown slides",
             TemplateLanguage::Other,
@@ -709,7 +845,11 @@ pub fn create_project(template: &Template, dir: &Path) -> io::Result<()> {
     match &template.source {
         TemplateSource::Builtin(files) => {
             for (name, text) in *files {
-                fs::write(dir.join(name), text)?;
+                let file = dir.join(name);
+                if let Some(folder) = file.parent() {
+                    fs::create_dir_all(folder)?;
+                }
+                fs::write(file, text)?;
             }
         }
         TemplateSource::Folder(from) => copy_tree(from, dir)?,
@@ -720,6 +860,49 @@ pub fn create_project(template: &Template, dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lecture_templates_are_decks_with_a_script() {
+        for name in ["Lecture (LaTeX)", "Lecture (Typst)"] {
+            let template = builtins().into_iter().find(|template| template.name == name).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            create_project(&template, dir.path()).unwrap();
+            let main = ["main.tex", "main.typ"].iter().map(|file| dir.path().join(file)).find(|file| file.is_file()).unwrap();
+            let text = fs::read_to_string(&main).unwrap();
+            assert!(build::is_deck(&main, &text), "{name}");
+            assert!(dir.path().join("lectures/02").with_extension(main.extension().unwrap()).is_file());
+            if main.extension().unwrap() == "typ" {
+                assert!(build::typst_reads_input(&main, &text, "mode"));
+            }
+        }
+    }
+
+    /// Needs Typst: cargo test -p app lecture_typst -- --ignored
+    #[test]
+    #[ignore]
+    fn the_lecture_typst_template_builds_slides_and_an_a4_script() {
+        let template = builtins().into_iter().find(|template| template.name == "Lecture (Typst)").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        create_project(&template, dir.path()).unwrap();
+        let typst = |extra: &[&str], out: &str| {
+            let status = std::process::Command::new("typst").current_dir(dir.path()).args(["compile", "--root", "."]).args(extra).args(["main.typ", out]).status().unwrap();
+            assert!(status.success());
+        };
+        typst(&[], "slides.pdf");
+        typst(&["--input", "mode=script"], "script.pdf");
+        let info = |pdf: &str| {
+            let output = std::process::Command::new("pdfinfo").arg(dir.path().join(pdf)).output().unwrap();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        let text = |pdf: &str| {
+            let output = std::process::Command::new("pdftotext").arg(dir.path().join(pdf)).arg("-").output().unwrap();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        assert!(info("script.pdf").contains("(A4)"), "{}", info("script.pdf"));
+        assert!(!info("slides.pdf").contains("(A4)"));
+        assert!(text("script.pdf").contains("First Lecture") && !text("slides.pdf").contains("First Lecture"));
+        assert!(text("script.pdf").contains("Speaker notes") && !text("slides.pdf").contains("Speaker notes"));
+    }
 
     #[test]
     fn an_opened_file_finds_its_project() {

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use build::{BuildEvent, BuildManager, BuildOutcome, BuildRequest, Diagnostic, Engine, Severity};
+use build::{Variant, BuildEvent, BuildManager, BuildOutcome, BuildRequest, Diagnostic, Engine, Severity};
 use tempfile::TempDir;
 
 /// A generous limit for one build, so that a hang fails instead of waiting forever.
@@ -46,7 +46,7 @@ impl Project {
     }
 
     fn request(&self, main: &str, engine: Engine) -> BuildRequest {
-        BuildRequest { root: self.root.clone(), main: self.root.join(main), engine, clean: false, frame: None, tex_folders: Vec::new(), handout: false }
+        BuildRequest { root: self.root.clone(), main: self.root.join(main), engine, clean: false, frame: None, tex_folders: Vec::new(), variant: Variant::Full }
     }
 
     /// Every file outside the output folders, to show that a build changed none.

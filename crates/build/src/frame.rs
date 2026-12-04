@@ -235,6 +235,24 @@ fn is_typst_deck(path: &Path, text: &str) -> bool {
     })
 }
 
+/// Whether a Typst document, or a project file it imports, reads
+/// `sys.inputs` at this key, so a build can pass `--input key=...`.
+pub fn typst_reads_input(path: &Path, text: &str, key: &str) -> bool {
+    let quoted = format!("\"{key}\"");
+    let reads = |lines: &[String]| lines.iter().any(|line| line.contains("sys.inputs") && line.contains(&quoted));
+    let lines = typst_code(text);
+    if reads(&lines) {
+        return true;
+    }
+    let Some(folder) = path.parent() else {
+        return false;
+    };
+    lines.iter().filter_map(|line| typst_local_file(line)).take(16).any(|file| {
+        let file = folder.join(file.trim_start_matches('/'));
+        file != path && std::fs::read_to_string(&file).is_ok_and(|text| reads(&typst_code(&text)))
+    })
+}
+
 /// Whether a main file is a slide deck: a Beamer document or another slide
 /// class, Typst with a presentation page or a slide package, or Slidev's
 /// Markdown.

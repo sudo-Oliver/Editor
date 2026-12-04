@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use build::{BuildEvent, BuildManager, BuildOutcome, BuildRequest, Config, Diagnostic, Engine, Fix, FramePreview, Loaded, Severity, Trigger, find_main};
+use build::{Variant, BuildEvent, BuildManager, BuildOutcome, BuildRequest, Config, Diagnostic, Engine, Fix, FramePreview, Loaded, Severity, Trigger, find_main};
 use addon_api::{ActiveFile, DiagnosticInfo, Reply, Request, SearchHit};
 use editor_core::{
     Selection, Symbol, SymbolKind,
@@ -2428,7 +2428,7 @@ impl Workspace {
         self.status = Some(format!("Compiling with {}…", engine.label()).into());
         let frame = frame.filter(|_| active.as_deref() == Some(main.as_path()));
         let tex_folders = build::tex_folders(&root, &self.config);
-        let mut events = self.build.start(BuildRequest { root, main, engine, clean, frame, tex_folders, handout: false });
+        let mut events = self.build.start(BuildRequest { root, main, engine, clean, frame, tex_folders, variant: Variant::Full });
         self.addon_build_started(cx);
         self.build_task = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = events.recv().await {
@@ -4320,9 +4320,41 @@ impl Workspace {
 
     /// Beamer's handout of the deck, built beside it in the output folder
     /// from a file that sets the class option. The deck's source stays as it is.
+    /// What the deck on screen can also be built as, besides itself.
+    fn deck_variants(&self, cx: &App) -> (bool, bool) {
+        let (Some(main), Some(engine)) = (self.pdf_main.as_deref(), self.engine) else {
+            return (false, false);
+        };
+        if !self.pdf_is_deck {
+            return (false, false);
+        }
+        match engine {
+            Engine::PdfLatex | Engine::LuaLatex => {
+                let beamer = self.file_text(main, cx).is_some_and(|text| build::is_beamer(&text));
+                (true, beamer)
+            }
+            Engine::Slidev => (true, false),
+            // A Typst deck says itself whether it reads `--input handout=true` or `mode=script`.
+            Engine::Typst => {
+                let text = self.file_text(main, cx).unwrap_or_default();
+                (build::typst_reads_input(main, &text, "handout"), build::typst_reads_input(main, &text, "mode"))
+            }
+            _ => (false, false),
+        }
+    }
+
     fn download_handout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.download_variant(Variant::Handout, window, cx);
+    }
+
+    fn download_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.download_variant(Variant::Script, window, cx);
+    }
+
+    fn download_variant(&mut self, variant: Variant, window: &mut Window, cx: &mut Context<Self>) {
+        let what = if variant == Variant::Script { "script" } else { "handout" };
         let (Some(root), Some(main), Some(engine)) = (self.root.clone(), self.pdf_main.clone(), self.engine) else {
-            self.show_notice("There are no slides yet", "Compile the slides, then download the handout.", window, cx);
+            self.show_notice("There are no slides yet", &format!("Compile the slides, then download the {what}."), window, cx);
             return;
         };
         self.start_export(window, cx, async move |this, cx| {
@@ -4337,10 +4369,10 @@ impl Workspace {
                     Err(_) => return,
                 }
             }
-            show_status(&this, cx, "Building the handout…");
+            show_status(&this, cx, &format!("Building the {what}…"));
             let Ok(mut events) = this.update(cx, |this, _| {
                 let tex_folders = build::tex_folders(&root, &this.config);
-                this.build.start(BuildRequest { root: root.clone(), main: main.clone(), engine, clean: false, frame: None, tex_folders, handout: true })
+                this.build.start(BuildRequest { root: root.clone(), main: main.clone(), engine, clean: false, frame: None, tex_folders, variant })
             }) else {
                 return;
             };
@@ -4354,18 +4386,18 @@ impl Workspace {
                 Some(outcome) if outcome.success && outcome.pdf.is_some() => outcome.pdf.unwrap_or_default(),
                 Some(outcome) => {
                     let reason = outcome.diagnostics.iter().find(|diagnostic| diagnostic.severity == Severity::Error).map(|diagnostic| diagnostic.message.clone());
-                    let detail = reason.unwrap_or_else(|| "No handout came out.".to_string());
-                    return fail_export(&this, cx, &format!("The handout did not build. {detail}")).await;
+                    let detail = reason.unwrap_or_else(|| format!("No {what} came out."));
+                    return fail_export(&this, cx, &format!("The {what} did not build. {detail}")).await;
                 }
-                None => return show_status(&this, cx, "The handout build was stopped."),
+                None => return show_status(&this, cx, &format!("The {what} build was stopped.")),
             };
-            let name = pdf.file_name().map_or_else(|| "handout.pdf".to_string(), |name| name.to_string_lossy().into_owned());
+            let name = pdf.file_name().map_or_else(|| format!("{what}.pdf"), |name| name.to_string_lossy().into_owned());
             let Some(target) = Self::ask_target(&this, cx, root, name).await else {
                 return show_status(&this, cx, "");
             };
             let destination = target.clone();
             match cx.background_spawn(async move { export::copy_pdf(&pdf, &destination) }).await {
-                Ok(()) => show_status(&this, cx, &format!("Handout saved to {}", target.display())),
+                Ok(()) => show_status(&this, cx, &format!("The {what} is saved to {}", target.display())),
                 Err(error) => fail_export(&this, cx, &error).await,
             }
         });
@@ -5922,13 +5954,17 @@ impl Workspace {
             let save = entries.len() - 1;
             entries.insert(save, entry("Convert to UTF-8", "", |this, _, cx| this.with_active(cx, |view, cx| view.convert_to_utf8(cx))));
         }
-        // Beamer slides also give a handout, one page per frame.
+        // Slides also give a handout, one page per slide, and a lecture its script.
         if menu == Menu::File
-            && self.pdf_is_deck
-            && matches!(self.engine, Some(Engine::PdfLatex | Engine::LuaLatex | Engine::Slidev))
             && let Some(pdf) = entries.iter().position(|entry| entry.label == "PDF…")
         {
-            entries.insert(pdf + 1, entry("Handout (PDF)…", "", |this, window, cx| this.download_handout(window, cx)));
+            let (handout, script) = self.deck_variants(cx);
+            if script {
+                entries.insert(pdf + 1, entry("Script (PDF)…", "", |this, window, cx| this.download_script(window, cx)));
+            }
+            if handout {
+                entries.insert(pdf + 1, entry("Handout (PDF)…", "", |this, window, cx| this.download_handout(window, cx)));
+            }
         }
         #[cfg(feature = "collab")]
         self.add_collab_entries(menu, &mut entries);
