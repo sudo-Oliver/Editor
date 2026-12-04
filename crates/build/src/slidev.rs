@@ -220,6 +220,22 @@ fn pick(total: usize, range: Option<&str>) -> Vec<usize> {
     picked
 }
 
+/// The lines of each slide in one file, the end exclusive, with the
+/// frontmatter of a slide counted in.
+pub(crate) fn split_lines(text: &str) -> Vec<(usize, usize)> {
+    split(text).into_iter().map(|raw| (raw.first, raw.end)).collect()
+}
+
+/// The first line after the frontmatter that opens at `first`, or `first`
+/// for a slide without one.
+pub(crate) fn content_line(text: &str, first: usize) -> usize {
+    let lines: Vec<&str> = text.split('\n').collect();
+    if lines.get(first).is_none_or(|line| line.trim_end() != "---") {
+        return first;
+    }
+    (first + 1..lines.len()).find(|&index| lines[index].trim_end() == "---").map_or(first, |close| close + 1)
+}
+
 /// Splits one file into slides, as `parseSync` of `@slidev/parser` does.
 fn split(text: &str) -> Vec<Raw> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);

@@ -146,7 +146,7 @@ fn is_latex_deck(path: &Path, text: &str) -> bool {
 const TYPST_SLIDE_PACKAGES: [&str; 8] = ["touying", "polylux", "minideck", "slydst", "diatypst", "typslides", "presentate", "slipst"];
 
 /// Typst text without its comments, line by line.
-fn typst_code(text: &str) -> Vec<String> {
+pub(crate) fn typst_code(text: &str) -> Vec<String> {
     let mut in_block = false;
     text.lines()
         .map(|line| {
@@ -212,7 +212,7 @@ fn typst_lines_make_slides(lines: &[String]) -> bool {
 }
 
 /// The project files a Typst line imports or includes, such as `"theme.typ"`.
-fn typst_local_file(code: &str) -> Option<&str> {
+pub(crate) fn typst_local_file(code: &str) -> Option<&str> {
     let rest = code.trim_start();
     let rest = rest.strip_prefix("#import").or_else(|| rest.strip_prefix("#include"))?.trim_start();
     let file = rest.strip_prefix('"')?.split('"').next()?;

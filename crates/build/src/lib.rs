@@ -10,6 +10,7 @@ mod parse;
 mod preamble;
 mod process;
 mod runner;
+mod slides;
 mod tidy;
 mod tools;
 
@@ -21,5 +22,6 @@ pub use explain::{Explanation, explain};
 pub use packages::{Fix, Loaded, PackageFinding, ProjectUsage, check, loaded};
 pub use parse::{Diagnostic, Severity, parse_latex_log, parse_pandoc, parse_tectonic, parse_typst};
 pub use process::{Group, detach, no_window, running as process_running, spawn as spawn_group};
+pub use slides::{Aspect, Dialect, SlideEdit, dialect as slide_dialect, duplicate_slide, move_slide, new_slide, set_aspect};
 pub use runner::{BuildEvent, BuildManager, BuildOutcome, BuildRequest, OUTPUT_DIRECTORY, Variant};
 pub use tools::{add_directory, child_env, child_path, find_tool, plain_path, pretend_fresh, remove_directory, set_cache_directories};

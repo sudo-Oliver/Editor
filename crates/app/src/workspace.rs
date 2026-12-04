@@ -676,6 +676,15 @@ pub struct Workspace {
     git: git_sync::GitUi,
 }
 
+/// What a slide command does with the slide under the cursor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlideOp {
+    New,
+    Duplicate,
+    Up,
+    Down,
+}
+
 impl Workspace {
     pub fn new(root: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let pdf = cx.new(PdfView::new);
@@ -2524,6 +2533,79 @@ impl Workspace {
         self.update_slide_view(cx);
         self.recompile(cx);
         cx.notify();
+    }
+
+    /// How the deck that the active file belongs to writes its slides, when
+    /// it is a deck and the active file is part of its source. `None` for
+    /// everything else, which keeps slide commands away from papers.
+    fn slide_dialect(&self, cx: &App) -> Option<build::Dialect> {
+        let (main, text) = self.typed_document(cx)?;
+        if !build::deck_mode(&main, &text, self.file_mode(&main)) {
+            return None;
+        }
+        let dialect = build::slide_dialect(&main, &text)?;
+        let active = self.active_view()?.read(cx).path.clone()?;
+        let extension = active.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
+        let source = match dialect {
+            build::Dialect::Beamer => matches!(extension, "tex" | "ltx"),
+            build::Dialect::Slidev => matches!(extension, "md" | "markdown"),
+            build::Dialect::Touying | build::Dialect::TypstSlide => extension == "typ",
+        };
+        source.then_some(dialect)
+    }
+
+    /// A new slide, a copy, or a move, in the active file of a deck.
+    fn edit_slide(&mut self, op: SlideOp, cx: &mut Context<Self>) {
+        let (Some(dialect), Some(view)) = (self.slide_dialect(cx), self.active_view()) else {
+            return;
+        };
+        let (text, line, cursor) = {
+            let state = &view.read(cx).state;
+            let head = state.selections().primary().head;
+            (state.buffer().to_string(), state.buffer().offset_to_line(head), head)
+        };
+        let edit = match op {
+            SlideOp::New => Ok(build::new_slide(dialect, &text, line)),
+            SlideOp::Duplicate => build::duplicate_slide(dialect, &text, line, cursor).ok_or("The cursor is on no slide."),
+            SlideOp::Up => build::move_slide(dialect, &text, line, cursor, true),
+            SlideOp::Down => build::move_slide(dialect, &text, line, cursor, false),
+        };
+        match edit {
+            Ok(edit) => view.update(cx, |view, cx| view.replace_range(edit.range, &edit.text, edit.cursor, op == SlideOp::New, cx)),
+            Err(message) => self.set_status(message, cx),
+        }
+    }
+
+    /// The aspect ratio of the deck, changed in its main file, which must be open.
+    fn set_aspect(&mut self, aspect: build::Aspect, cx: &mut Context<Self>) {
+        let Some(dialect) = self.slide_dialect(cx) else {
+            return;
+        };
+        let Some((main, _)) = self.typed_document(cx) else {
+            return;
+        };
+        let Some(view) = self.documents.iter().map(|document| document.view.clone()).find(|view| view.read(cx).path.as_deref() == Some(main.as_path())) else {
+            let name = main.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            self.set_status(format!("Open {name} to change the aspect ratio."), cx);
+            return;
+        };
+        let (text, cursor) = {
+            let state = &view.read(cx).state;
+            (state.buffer().to_string(), state.selections().primary().head)
+        };
+        match build::set_aspect(dialect, &text, aspect) {
+            Ok(edit) => {
+                // The cursor keeps its place in the text around the change.
+                let shift = edit.text.len() as isize - edit.range.len() as isize;
+                let cursor = if cursor >= edit.range.end { (cursor as isize + shift) as usize } else { cursor.min(edit.range.start) };
+                view.update(cx, |view, cx| {
+                    view.replace_range(edit.range, &edit.text, 0, false, cx);
+                    view.state.set_selections(vec![editor_core::Selection::cursor(cursor)]);
+                });
+                self.set_status("Aspect ratio changed. Save to build the deck again.", cx);
+            }
+            Err(message) => self.set_status(message, cx),
+        }
     }
 
     /// What the user set `path` to be in `.editor.toml`, if anything.
@@ -5142,9 +5224,11 @@ impl Workspace {
     /// command's id, since commands have no file.
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let os = keymap::host_os();
+        // Slide commands only for a deck: a paper never sees them.
+        let deck = self.slide_dialect(cx).is_some();
         let mut entries: Vec<picker::PickerItem> = COMMANDS
             .iter()
-            .filter(|command| command.runs_anywhere())
+            .filter(|command| command.runs_anywhere() && (deck || command.group != "Slides"))
             .map(|command| picker::PickerItem {
                 path: PathBuf::from(command.id),
                 label: format!("{}: {}", command.group, command.label),
@@ -6080,15 +6164,27 @@ impl Workspace {
                 entry("Undo", self.shortcut("undo"), |this, _, cx| this.with_active(cx, |view, cx| view.undo_edit(cx))),
                 entry("Redo", self.shortcut("redo"), |this, _, cx| this.with_active(cx, |view, cx| view.redo_edit(cx))),
             ],
-            Menu::Insert => vec![
-                entry("Citation from a DOI", "", |this, _, cx| this.lookup_doi(cx)),
-                entry("Inline math", "", |this, _, cx| {
-                    this.with_active(cx, |view, cx| view.format(FormatKind::Math, cx))
-                }),
-                entry("Link", "", |this, _, cx| {
-                    this.with_active(cx, |view, cx| view.format(FormatKind::Link, cx))
-                }),
-            ],
+            Menu::Insert => {
+                let mut entries = vec![
+                    entry("Citation from a DOI", "", |this, _, cx| this.lookup_doi(cx)),
+                    entry("Inline math", "", |this, _, cx| {
+                        this.with_active(cx, |view, cx| view.format(FormatKind::Math, cx))
+                    }),
+                    entry("Link", "", |this, _, cx| {
+                        this.with_active(cx, |view, cx| view.format(FormatKind::Link, cx))
+                    }),
+                ];
+                if self.slide_dialect(cx).is_some() {
+                    entries.extend([
+                        menu_separator(),
+                        entry("New slide", self.shortcut("new_slide"), |this, _, cx| this.edit_slide(SlideOp::New, cx)),
+                        entry("Duplicate slide", self.shortcut("duplicate_slide"), |this, _, cx| this.edit_slide(SlideOp::Duplicate, cx)),
+                        entry("Move slide up", self.shortcut("move_slide_up"), |this, _, cx| this.edit_slide(SlideOp::Up, cx)),
+                        entry("Move slide down", self.shortcut("move_slide_down"), |this, _, cx| this.edit_slide(SlideOp::Down, cx)),
+                    ]);
+                }
+                entries
+            }
             Menu::View | Menu::Layout => {
                 let layout = self.layout;
                 let layout_entry = |target: PaneLayout, label: &str, shortcut: SharedString| {
@@ -10149,6 +10245,13 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &StartPresentation, window, cx| this.start_presentation(window, cx)))
             .on_action(cx.listener(|this, _: &RehearsePresentation, window, cx| this.rehearse_presentation(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSlideView, _, cx| this.toggle_slide_view(cx)))
+            .on_action(cx.listener(|this, _: &NewSlide, _, cx| this.edit_slide(SlideOp::New, cx)))
+            .on_action(cx.listener(|this, _: &DuplicateSlide, _, cx| this.edit_slide(SlideOp::Duplicate, cx)))
+            .on_action(cx.listener(|this, _: &MoveSlideUp, _, cx| this.edit_slide(SlideOp::Up, cx)))
+            .on_action(cx.listener(|this, _: &MoveSlideDown, _, cx| this.edit_slide(SlideOp::Down, cx)))
+            .on_action(cx.listener(|this, _: &AspectWide, _, cx| this.set_aspect(build::Aspect::Wide, cx)))
+            .on_action(cx.listener(|this, _: &AspectWide1610, _, cx| this.set_aspect(build::Aspect::Wide1610, cx)))
+            .on_action(cx.listener(|this, _: &AspectClassic, _, cx| this.set_aspect(build::Aspect::Classic, cx)))
             .on_action(cx.listener(|this, _: &ToggleSlidePictures, window, cx| this.toggle_slide_pictures(window, cx)))
             .on_action(cx.listener(|this, _: &DocumentTypeAuto, _, cx| this.set_document_type(None, cx)))
             .on_action(cx.listener(|this, _: &DocumentTypeSlides, _, cx| this.set_document_type(Some(build::Mode::Slides), cx)))

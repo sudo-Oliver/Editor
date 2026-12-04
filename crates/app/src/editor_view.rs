@@ -907,6 +907,20 @@ impl EditorView {
         cx.notify();
     }
 
+    /// One edit of the workspace, such as a new slide, with the cursor placed
+    /// in it. With `typing`, vim goes to insert mode, as for a title to type.
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str, cursor: usize, typing: bool, cx: &mut Context<Self>) {
+        let at = range.start + cursor.min(text.len());
+        // One step to undo, apart from typing before or after it.
+        self.state.seal_undo_group();
+        self.state.replace_range(range, text, Selection::cursor(at));
+        self.state.seal_undo_group();
+        if typing && let Some(vim) = &mut self.vim {
+            vim.enter_insert(&self.state);
+        }
+        self.changed(cx);
+    }
+
     /// Puts `text` in place of the selection, as pasting would.
     pub fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(vim) = &mut self.vim {
