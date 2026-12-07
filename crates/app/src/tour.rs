@@ -95,7 +95,7 @@ pub const STEPS: &[Step] = &[
         needs_addons: true,
         anchor: TourAnchor::AddonsRail,
         title: "Add-ons",
-        body: "Extras such as Zotero come as add-ons. Find them here, and turn them on or off in Settings, Add-ons.",
+        body: "Extras such as Zotero come as add-ons. Find them here, install them, and turn each one on or off.",
     },
     Step {
         id: "home",

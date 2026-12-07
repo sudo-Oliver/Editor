@@ -6192,6 +6192,7 @@ impl Workspace {
         let available = !self.citations_ready
             || !self.citations.entries.is_empty()
             || !self.offered_citations(cx).is_empty()
+            || self.addon_panels.iter().any(|entry| entry.panel.read(cx).may_offer_citations())
             || (language == Some(Language::Typst) && !self.typst_labels(cx).is_empty());
         if available {
             self.open_citations_soon = true;
@@ -6863,6 +6864,12 @@ impl Workspace {
 
     /// A round place on the rail. The open panel sits on a raised disc, the rest
     /// only shade on hover.
+    /// The name of what a rail button opens, shown when the pointer rests on it.
+    fn rail_tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+        let text = text.into();
+        move |_, cx| cx.new(|_| RailTip(text.clone())).into()
+    }
+
     fn rail_spot(id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful<gpui::Div> {
         let palette = theme::palette();
         div()
@@ -6881,7 +6888,14 @@ impl Workspace {
         let palette = theme::palette();
         let rail_button = |id: &'static str, icon: &'static str, panel: LeftPanel, cx: &mut Context<Self>| -> gpui::Stateful<gpui::Div> {
             let on = self.show_file_panel && self.left_panel == panel;
+            let tip = match panel {
+                LeftPanel::Files => "Files",
+                LeftPanel::Git => "Git",
+                LeftPanel::Addons => "Add-ons",
+                _ => "Work together",
+            };
             Self::rail_spot(id, on)
+                .tooltip(Self::rail_tip(tip))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.show_file_panel = !(this.show_file_panel && this.left_panel == panel);
                     this.left_panel = panel;
@@ -6920,9 +6934,11 @@ impl Workspace {
                     .children(self.addon_panels.iter().enumerate().map(|(index, entry)| {
                         let panel = LeftPanel::Addon(index);
                         let on = self.show_file_panel && self.left_panel == panel;
-                        let icon = entry.panel.read(cx).add_on.icon();
+                        let add_on = &entry.panel.read(cx).add_on;
+                        let (icon, name) = (add_on.icon(), add_on.manifest.name.clone());
                         let path: SharedString = icon.map_or_else(|| "icons/puzzle.svg".to_string(), |icon| icon.display().to_string()).into();
                         Self::rail_spot(("rail-addon", index), on)
+                            .tooltip(Self::rail_tip(name))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.show_file_panel = !(this.show_file_panel && this.left_panel == panel);
                                 this.left_panel = panel;
@@ -6943,6 +6959,7 @@ impl Workspace {
                             .relative()
                             .child(
                                 Self::rail_spot("rail-logs", false)
+                                    .tooltip(Self::rail_tip("Build log"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_logs();
                                         cx.notify();
@@ -6953,11 +6970,13 @@ impl Workspace {
                     )
                     .child(
                         Self::rail_spot("rail-help", false)
+                            .tooltip(Self::rail_tip("Help and shortcuts"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_dialog(Dialog::Shortcuts, window, cx)))
                             .child(Self::icon("help", 18., palette.ui_text)),
                     )
                     .child(
                         Self::rail_spot("rail-settings", false)
+                            .tooltip(Self::rail_tip("Settings"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_dialog(Dialog::Settings(SettingsPage::Editor), window, cx);
                             }))
@@ -10085,6 +10104,8 @@ impl Workspace {
             PickerKind::Fonts(FontSlot::Interface) => "Interface font",
             PickerKind::Commands => "Run a command",
         };
+        // An add-on such as Zotero still reading its library says so, not "none".
+        let reading = self.addon_panels.iter().map(|entry| entry.panel.read(cx)).find(|panel| panel.reading_citations()).map(|panel| format!("Reading your {} library\u{2026}", panel.add_on.manifest.name));
         let empty = match (picker.kind, picker.query.is_empty()) {
             (PickerKind::Text, true) => "Type to search the project.",
             (PickerKind::Figures, true) => "No images in this project.",
@@ -10092,6 +10113,10 @@ impl Workspace {
             (PickerKind::Branches, true) => "Type a name to create a branch.",
             (PickerKind::History, true) => "No earlier versions yet. Each save keeps the one before.",
             _ => "No results.",
+        };
+        let empty: SharedString = match reading.filter(|_| picker.kind == PickerKind::Citations) {
+            Some(reading) => reading.into(),
+            None => empty.into(),
         };
         let detail = self.citation_detail(picker);
         // Each source shows what kind of work it is, and one an add-on
@@ -11027,4 +11052,23 @@ mod tests {
 struct SlidevMap {
     slides: Vec<build::slidev::Slide>,
     pages: Vec<usize>,
+}
+
+/// A rail button's name beside the pointer.
+struct RailTip(SharedString);
+
+impl Render for RailTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let palette = theme::palette();
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(theme::color(theme::raised(&palette)))
+            .border_1()
+            .border_color(theme::color(palette.divider))
+            .text_size(px(12.))
+            .text_color(theme::color(palette.ui_text))
+            .child(self.0.clone())
+    }
 }
