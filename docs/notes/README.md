@@ -36,6 +36,16 @@ Open for the next session on the Mac:
   or TinyTeX is there. Done names the TeX that compiled the test. Test by
   hand: Mac with `brew install --cask basictex`, Windows with MiKTeX.
 
+## What's new after an update (2026-12-07)
+
+The tour (`tour.rs`) doubles as the news: each step has a stable `id`, and
+`settings.tour_seen` keeps the ids a user has seen. After an update a bar
+under the top bar says "Editor has N new things" (No, thanks / Show me);
+Show me runs only the unseen steps, Help > What's new runs them any time.
+A new feature that people should notice gets its own step with a new id;
+`FIRST_RELEASE` stays as v0.1.0 shipped it. Steps with `needs_addons` show
+only in builds with add-ons.
+
 ## Slides (on `main` since 2026-12-04)
 
 Slides are core, plan in [plans/slides.md](plans/slides.md).
