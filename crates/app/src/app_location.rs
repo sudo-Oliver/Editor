@@ -210,17 +210,17 @@ pub fn banner(mover: &Entity<Mover>, cx: &App) -> Option<AnyElement> {
             }
             .into(),
             vec![
-                updater::bar_button("move-never", "Don't ask again", false, move |cx| never.update(cx, |mover, cx| mover.never(cx))).into_any_element(),
-                updater::bar_button("move-later", "Not now", false, move |cx| not_now.update(cx, |mover, cx| mover.not_now(cx))).into_any_element(),
-                updater::bar_button("move-now", "Move to Applications", true, move |cx| move_now.update(cx, |mover, cx| mover.start(cx))).into_any_element(),
+                updater::bar_button("move-never", "Don't ask again", false, move |_, cx| never.update(cx, |mover, cx| mover.never(cx))).into_any_element(),
+                updater::bar_button("move-later", "Not now", false, move |_, cx| not_now.update(cx, |mover, cx| mover.not_now(cx))).into_any_element(),
+                updater::bar_button("move-now", "Move to Applications", true, move |_, cx| move_now.update(cx, |mover, cx| mover.start(cx))).into_any_element(),
             ],
         ),
         State::Moving => ("Moving Editor to Applications…".into(), Vec::new()),
         State::Failed(error) => (
             format!("Editor could not move. {error}").into(),
             vec![
-                updater::bar_button("move-later", "Not now", false, move |cx| not_now.update(cx, |mover, cx| mover.not_now(cx))).into_any_element(),
-                updater::bar_button("move-again", "Try again", true, move |cx| move_now.update(cx, |mover, cx| mover.start(cx))).into_any_element(),
+                updater::bar_button("move-later", "Not now", false, move |_, cx| not_now.update(cx, |mover, cx| mover.not_now(cx))).into_any_element(),
+                updater::bar_button("move-again", "Try again", true, move |_, cx| move_now.update(cx, |mover, cx| mover.start(cx))).into_any_element(),
             ],
         ),
     };

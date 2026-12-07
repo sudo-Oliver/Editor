@@ -499,7 +499,7 @@ impl Updater {
     }
 }
 
-pub(crate) fn bar_button(id: &'static str, label: &'static str, primary: bool, on_click: impl Fn(&mut App) + 'static) -> impl IntoElement {
+pub(crate) fn bar_button(id: &'static str, label: &'static str, primary: bool, on_click: impl Fn(&mut gpui::Window, &mut App) + 'static) -> impl IntoElement {
     let palette = theme::palette();
     div()
         .id(id)
@@ -512,7 +512,7 @@ pub(crate) fn bar_button(id: &'static str, label: &'static str, primary: bool, o
         .when(primary, |style| style.bg(theme::color(palette.accent)).text_color(theme::color(palette.on_accent)))
         .when(!primary, |style| style.text_color(theme::color(palette.ui_muted)))
         .hover(|style| style.opacity(0.85))
-        .on_click(move |_, _, cx| on_click(cx))
+        .on_click(move |_, window, cx| on_click(window, cx))
         .child(label)
 }
 
@@ -527,9 +527,9 @@ pub fn banner(updater: &Entity<Updater>, cx: &App) -> Option<AnyElement> {
             (
                 format!("Editor {} is available.", release.version).into(),
                 vec![
-                    bar_button("update-notes", "What's new", false, move |cx| cx.open_url(&page)).into_any_element(),
-                    bar_button("update-later", "Later", false, move |cx| later.update(cx, |updater, cx| updater.later(cx))).into_any_element(),
-                    bar_button("update-install", "Update and restart", true, move |cx| install.update(cx, |updater, cx| updater.install(cx))).into_any_element(),
+                    bar_button("update-notes", "What's new", false, move |_, cx| cx.open_url(&page)).into_any_element(),
+                    bar_button("update-later", "Later", false, move |_, cx| later.update(cx, |updater, cx| updater.later(cx))).into_any_element(),
+                    bar_button("update-install", "Update and restart", true, move |_, cx| install.update(cx, |updater, cx| updater.install(cx))).into_any_element(),
                 ],
             )
         }
@@ -542,7 +542,7 @@ pub fn banner(updater: &Entity<Updater>, cx: &App) -> Option<AnyElement> {
                 format!("Installing Editor {}…", release.version)
             };
             let stop = updater.clone();
-            (text.into(), vec![bar_button("update-stop", "Stop", false, move |cx| stop.update(cx, |updater, _| updater.cancel())).into_any_element()])
+            (text.into(), vec![bar_button("update-stop", "Stop", false, move |_, cx| stop.update(cx, |updater, _| updater.cancel())).into_any_element()])
         }
         State::Failed(release, _) if state.dismissed.as_deref() == Some(release.version.as_str()) => return None,
         State::Failed(_, error) => {
@@ -550,8 +550,8 @@ pub fn banner(updater: &Entity<Updater>, cx: &App) -> Option<AnyElement> {
             (
                 format!("The update did not work. {error}").into(),
                 vec![
-                    bar_button("update-later", "Later", false, move |cx| later.update(cx, |updater, cx| updater.later(cx))).into_any_element(),
-                    bar_button("update-again", "Try again", true, move |cx| again.update(cx, |updater, cx| updater.install(cx))).into_any_element(),
+                    bar_button("update-later", "Later", false, move |_, cx| later.update(cx, |updater, cx| updater.later(cx))).into_any_element(),
+                    bar_button("update-again", "Try again", true, move |_, cx| again.update(cx, |updater, cx| updater.install(cx))).into_any_element(),
                 ],
             )
         }

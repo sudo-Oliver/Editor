@@ -1,6 +1,9 @@
 //! The editor tour: one part of the window at a time is lit up and explained,
 //! while the rest dims. The tour only marks where the parts are, so the layout
 //! of the editor stays exactly as it is without it.
+//!
+//! After an update the same tour shows only the steps this user has not seen,
+//! so that what is new is explained where it is, without the whole tour again.
 
 use std::time::{Duration, Instant};
 
@@ -16,9 +19,15 @@ pub enum TourAnchor {
     FileMenu,
     Home,
     HelpMenu,
+    ViewMenu,
+    AddonsRail,
 }
 
 pub struct Step {
+    /// Stays the same for good: settings remember seen steps by it.
+    pub id: &'static str,
+    /// Only in builds with add-ons, which releases leave out for now.
+    pub needs_addons: bool,
     pub anchor: TourAnchor,
     pub title: &'static str,
     pub body: &'static str,
@@ -26,51 +35,121 @@ pub struct Step {
 
 pub const STEPS: &[Step] = &[
     Step {
+        id: "files",
+        needs_addons: false,
         anchor: TourAnchor::FileTree,
         title: "Your files",
         body: "Everything in this project. Click a file to open it. The buttons on top add files, folders and images.",
     },
     Step {
+        id: "write",
+        needs_addons: false,
         anchor: TourAnchor::Editor,
         title: "Write here",
         body: if cfg!(windows) { "This is your document. Type, or paste the LaTeX that Claude wrote for you. Ctrl+S saves and updates the PDF." } else { "This is your document. Type, or paste the LaTeX that Claude wrote for you. ⌘S saves and updates the PDF." },
     },
     Step {
+        id: "toolbar",
+        needs_addons: false,
         anchor: TourAnchor::Toolbar,
         title: "Insert without code",
         body: "Bold, lists, formulas, tables, figures and citations. These buttons write the code for you.",
     },
     Step {
+        id: "recompile",
+        needs_addons: false,
         anchor: TourAnchor::Recompile,
         title: "Make the PDF",
         body: "Recompile turns your text into a PDF. The arrow next to it sets when this happens by itself.",
     },
     Step {
+        id: "pdf",
+        needs_addons: false,
         anchor: TourAnchor::Pdf,
         title: "Your PDF",
         body: if cfg!(windows) { "The result, next to what you write. Ctrl-click a spot to jump to its line in the text." } else { "The result, next to what you write. ⌘-click a spot to jump to its line in the text." },
     },
     Step {
+        id: "logs",
+        needs_addons: false,
         anchor: TourAnchor::Logs,
         title: "When something breaks",
         body: "If the PDF cannot be made, a card above it says why and on which line, in plain words. This button lists every message.",
     },
     Step {
+        id: "file-menu",
+        needs_addons: false,
         anchor: TourAnchor::FileMenu,
         title: "Take your work along",
         body: "The File menu downloads the PDF, the source as a zip and drafts for Word.",
     },
     Step {
+        id: "document-type",
+        needs_addons: false,
+        anchor: TourAnchor::ViewMenu,
+        title: "Paper or slides",
+        body: "Editor tells by itself whether a document is a paper or slides. If it guesses wrong, View, Document type sets it.",
+    },
+    Step {
+        id: "addons",
+        needs_addons: true,
+        anchor: TourAnchor::AddonsRail,
+        title: "Add-ons",
+        body: "Extras such as Zotero come as add-ons. Find them here, and turn them on or off in Settings, Add-ons.",
+    },
+    Step {
+        id: "home",
+        needs_addons: false,
         anchor: TourAnchor::Home,
         title: "All your projects",
         body: "This leads back to your projects, the templates and the writing tools.",
     },
     Step {
+        id: "help",
+        needs_addons: false,
         anchor: TourAnchor::HelpMenu,
         title: "That's it",
         body: "Help, Editor tour plays this again whenever you like.",
     },
 ];
+
+/// The steps of the first release: people who finished the tour then have
+/// seen these, though their settings list none.
+const FIRST_RELEASE: [&str; 9] = ["files", "write", "toolbar", "recompile", "pdf", "logs", "file-menu", "home", "help"];
+
+/// The steps this build can show.
+pub fn available() -> impl Iterator<Item = &'static Step> {
+    STEPS.iter().filter(|step| !step.needs_addons || crate::addons::ENABLED)
+}
+
+/// The ids of every step this build can show, to mark them all as seen.
+pub fn all_ids() -> Vec<String> {
+    available().map(|step| step.id.to_string()).collect()
+}
+
+/// The steps someone who has seen `seen` has not seen yet.
+pub fn unseen(seen: &[String]) -> Vec<&'static Step> {
+    let known = |id: &str| if seen.is_empty() { FIRST_RELEASE.contains(&id) } else { seen.iter().any(|seen| seen == id) };
+    available().filter(|step| !known(step.id)).collect()
+}
+
+/// What counts as seen after a tour of `shown`, for someone who had seen
+/// `seen` before: with settings from the first release, its steps too.
+pub fn seen_after<'a>(seen: &[String], shown: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut after: Vec<String> = if seen.is_empty() { FIRST_RELEASE.iter().map(|id| id.to_string()).collect() } else { seen.to_vec() };
+    for id in shown {
+        if !after.iter().any(|seen| seen == id) {
+            after.push(id.to_string());
+        }
+    }
+    after
+}
+
+/// Everything that came after the first release, for "What's new" in the
+/// Help menu when nothing is unseen.
+pub fn since_first_release() -> Vec<&'static Step> {
+    available().filter(|step| !FIRST_RELEASE.contains(&step.id)).collect()
+}
 
 /// How long the light takes to move from one part to the next.
 const GLIDE: Duration = Duration::from_millis(280);
@@ -111,6 +190,9 @@ impl Rect {
 
 pub struct Tour {
     pub step: usize,
+    steps: Vec<&'static Step>,
+    /// Only what is new, rather than the whole tour.
+    pub news: bool,
     from: Rect,
     to: Option<Rect>,
     started: Instant,
@@ -118,17 +200,30 @@ pub struct Tour {
 
 impl Default for Tour {
     fn default() -> Self {
-        Self { step: 0, from: Rect::default(), to: None, started: Instant::now() }
+        Self::new(available().collect(), false)
     }
 }
 
 impl Tour {
+    /// A tour of `steps`, which must not be empty.
+    pub fn new(steps: Vec<&'static Step>, news: bool) -> Self {
+        Self { step: 0, steps, news, from: Rect::default(), to: None, started: Instant::now() }
+    }
+
     pub fn current(&self) -> &'static Step {
-        &STEPS[self.step.min(STEPS.len() - 1)]
+        self.steps[self.step.min(self.steps.len().saturating_sub(1))]
+    }
+
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.steps.iter().map(|step| step.id)
     }
 
     pub fn is_last(&self) -> bool {
-        self.step + 1 >= STEPS.len()
+        self.step + 1 >= self.steps.len()
     }
 
     /// Returns false when there is no next step, so the tour ends.
@@ -212,14 +307,47 @@ mod tests {
         let mut tour = Tour::default();
         tour.back();
         assert_eq!(tour.step, 0);
-        for _ in 1..STEPS.len() {
+        for _ in 1..tour.len() {
             assert!(tour.next());
         }
         assert!(tour.is_last());
         assert!(!tour.next());
-        assert_eq!(tour.step, STEPS.len() - 1);
+        assert_eq!(tour.step, tour.len() - 1);
         tour.back();
-        assert_eq!(tour.step, STEPS.len() - 2);
+        assert_eq!(tour.step, tour.len() - 2);
+    }
+
+    #[test]
+    fn after_an_update_only_unseen_steps_are_new() {
+        // Settings from the first release list nothing, but had its tour.
+        let news: Vec<&str> = unseen(&[]).iter().map(|step| step.id).collect();
+        assert!(news.contains(&"document-type"));
+        assert!(!news.contains(&"files") && !news.contains(&"help"));
+        assert_eq!(news.contains(&"addons"), crate::addons::ENABLED);
+        // Whoever saw everything has nothing new.
+        assert!(unseen(&all_ids()).is_empty());
+        // Whoever saw part sees the rest.
+        let seen = vec!["files".to_string(), "document-type".to_string()];
+        assert!(unseen(&seen).iter().any(|step| step.id == "write"));
+        assert!(!unseen(&seen).iter().any(|step| step.id == "document-type"));
+    }
+
+    #[test]
+    fn a_tour_of_the_news_marks_them_and_the_first_release_seen() {
+        let after = seen_after(&[], ["document-type"].into_iter());
+        assert!(after.iter().any(|id| id == "files") && after.iter().any(|id| id == "document-type"));
+        assert!(!unseen(&after).iter().any(|step| step.id == "document-type"));
+        assert_eq!(seen_after(&["files".to_string()], ["files"].into_iter()), ["files"]);
+    }
+
+    #[test]
+    fn step_ids_are_unique_and_the_first_release_is_in_the_tour() {
+        let mut ids: Vec<&str> = STEPS.iter().map(|step| step.id).collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count);
+        assert!(FIRST_RELEASE.iter().all(|id| ids.contains(id)));
     }
 
     #[test]

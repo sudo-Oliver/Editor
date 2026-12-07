@@ -29,6 +29,7 @@ mod math_text;
 mod marketplace;
 mod material_icons;
 mod nvim_themes;
+mod other_tex;
 mod outline;
 mod paper;
 mod package_check;

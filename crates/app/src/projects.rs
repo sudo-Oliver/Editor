@@ -454,6 +454,7 @@ const SLIDES_TYPST: &str = r#"#set page(paper: "presentation-16-9", margin: (x: 
 /// of a slide holds its notes.
 const SLIDES_SLIDEV: &str = "---
 theme: default
+colorSchema: auto
 title: Title of the Talk
 ---
 
@@ -1117,6 +1118,16 @@ mod tests {
             let TemplateSource::Builtin(files) = template.source else { unreachable!() };
             let (name, text) = files[0];
             assert!(build::is_deck(Path::new(name), text), "{}", template.name);
+        }
+    }
+
+    #[test]
+    fn paper_templates_never_open_as_decks() {
+        for template in builtins().into_iter().filter(|template| !template.name.ends_with("slides") && !template.name.contains("ecture")) {
+            let TemplateSource::Builtin(files) = template.source else { unreachable!() };
+            for (name, text) in files {
+                assert!(!build::is_deck(Path::new(name), text), "{} {name}", template.name);
+            }
         }
     }
 

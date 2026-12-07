@@ -5,6 +5,8 @@ use std::{
 };
 
 #[cfg(not(windows))]
+// `/Library/TeX/texbin` last: any TeX there, such as BasicTeX, serves only
+// when no complete MacTeX is found (`tex_bin`), as the user chose.
 const EXTRA_DIRECTORIES: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/Library/TeX/texbin"];
 
 /// Folders of tools that the app installed itself. They come last, so that a
@@ -35,27 +37,102 @@ fn search_path() -> Vec<PathBuf> {
     directories
 }
 
-/// Searched before the `PATH`.
-#[cfg(not(windows))]
+/// Searched before the `PATH`: the one TeX the editor uses, so that its
+/// programs win over any other LaTeX.
 fn preferred_directories() -> Vec<PathBuf> {
-    Vec::new()
+    tex_bin().into_iter().collect()
 }
 
-/// TeX Live before anything on the `PATH`: the editor is made for it, as for
-/// MacTeX on the Mac, and another LaTeX, such as a MiKTeX someone installed
-/// for another editor, stays where it is, unused. The app's own first, then
-/// the newest year of one installed for everyone.
+/// The TeX found before, as `Some(answer)`, until something changes.
+static TEX_BIN: RwLock<Option<Option<PathBuf>>> = RwLock::new(None);
+
+/// The programs folder of the one TeX the editor uses: MacTeX on the Mac,
+/// TeX Live on Windows. Any other LaTeX, such as BasicTeX, TinyTeX, MacPorts
+/// or MiKTeX, stays where it is, unused: it lacks packages, or reads logs and
+/// installs packages differently. Elsewhere, such as on Linux, there is no
+/// such rule and TeX comes from the `PATH`.
+pub fn tex_bin() -> Option<PathBuf> {
+    if pretend_fresh() || !cfg!(any(target_os = "macos", windows)) {
+        return None;
+    }
+    if let Some(known) = TEX_BIN.read().ok().and_then(|known| known.clone()) {
+        return known;
+    }
+    let found = find_tex_bin();
+    if let Ok(mut known) = TEX_BIN.write() {
+        *known = Some(found.clone());
+    }
+    found
+}
+
+#[cfg(target_os = "macos")]
+fn find_tex_bin() -> Option<PathBuf> {
+    mactex_bin_in(Path::new(MACTEX_TEXBIN), Path::new(MACTEX_ROOT))
+}
+
 #[cfg(windows)]
-fn preferred_directories() -> Vec<PathBuf> {
-    let mut directories: Vec<PathBuf> = std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("Programs\\TeXLive\\bin\\windows")).into_iter().collect();
-    // Read once, since every search for a program comes here.
-    static TEXLIVE: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-    directories.extend(TEXLIVE.get_or_init(|| {
-        let mut years: Vec<PathBuf> = std::fs::read_dir("C:\\texlive").into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.join("bin\\windows").is_dir()).collect();
-        years.sort();
-        years.into_iter().rev().map(|year| year.join("bin\\windows")).collect()
-    }).iter().cloned());
-    directories
+fn find_tex_bin() -> Option<PathBuf> {
+    texlive_bin_in(std::env::var_os("LOCALAPPDATA").filter(|local| !local.is_empty()).map(PathBuf::from).as_deref(), Path::new("C:\\texlive"))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn find_tex_bin() -> Option<PathBuf> {
+    None
+}
+
+/// The link MacTeX keeps to the year in use.
+pub const MACTEX_TEXBIN: &str = "/Library/TeX/texbin";
+/// Where MacTeX puts each year.
+pub const MACTEX_ROOT: &str = "/usr/local/texlive";
+
+/// Whether `bin`, such as `/usr/local/texlive/2026/bin/universal-darwin`, is
+/// the programs folder of a complete MacTeX: its year folder is named only by
+/// the year (BasicTeX's is `2026basic`), and it has tlmgr and biber, which
+/// BasicTeX lacks, and pdflatex.
+pub fn complete_mactex(bin: &Path) -> bool {
+    let Some(year) = bin.parent().and_then(Path::parent).and_then(Path::file_name).and_then(|name| name.to_str()) else {
+        return false;
+    };
+    year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit()) && ["tlmgr", "biber", "pdflatex"].iter().all(|program| bin.join(program).is_file())
+}
+
+/// The MacTeX that `texbin` links to, or else the newest complete year in
+/// `root`, for a Mac where the link points to another TeX.
+pub fn mactex_bin_in(texbin: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(linked) = std::fs::canonicalize(texbin)
+        && complete_mactex(&linked)
+    {
+        return Some(linked);
+    }
+    let mut years: Vec<PathBuf> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    years.sort();
+    years.into_iter().rev().flat_map(|year| std::fs::read_dir(year.join("bin")).into_iter().flatten().flatten().map(|entry| entry.path()).collect::<Vec<_>>()).find(|bin| complete_mactex(bin))
+}
+
+/// Whether `bin` is the programs folder of a TeX Live on Windows: `tlmgr.bat`
+/// next to `pdflatex.exe` tells it from MiKTeX and TinyTeX's leftovers.
+pub fn complete_texlive_windows(bin: &Path) -> bool {
+    bin.join("tlmgr.bat").is_file() && bin.join("pdflatex.exe").is_file()
+}
+
+/// The TeX Live of the app, in `local\Programs\TeXLive`, or else the newest
+/// year of one installed for everyone in `system`.
+pub fn texlive_bin_in(local: Option<&Path>, system: &Path) -> Option<PathBuf> {
+    let own = local.map(|local| local.join("Programs").join("TeXLive").join("bin").join("windows"));
+    let mut years: Vec<PathBuf> = std::fs::read_dir(system).into_iter().flatten().flatten().map(|entry| entry.path().join("bin").join("windows")).collect();
+    years.sort();
+    own.into_iter().chain(years.into_iter().rev()).find(|bin| complete_texlive_windows(bin))
+}
+
+/// Programs of a TeX distribution, which only ever come from `tex_bin`.
+const TEX_PROGRAMS: &[&str] = &[
+    "latex", "pdflatex", "lualatex", "xelatex", "platex", "uplatex", "latexmk", "biber", "bibtex", "bibtex8", "bibtexu", "makeindex", "makeglossaries", "xindy", "texindy", "upmendex",
+    "kpsewhich", "tlmgr", "synctex", "dvipdfmx", "dvips", "tex", "pdftex", "luatex", "xetex", "etex", "mktexlsr",
+];
+
+fn tex_program(name: &str) -> bool {
+    let stem = Path::new(name).file_stem().and_then(|stem| stem.to_str()).unwrap_or(name);
+    TEX_PROGRAMS.contains(&stem)
 }
 
 /// The usual install places, for apps started without the shell's `PATH`.
@@ -180,15 +257,26 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
     search_tool(name)
 }
 
-/// A new folder to search may hold a program that comes before a found one.
-fn forget_found() {
+/// A new folder to search may hold a program that comes before a found one,
+/// and a TeX may have come or gone.
+pub fn forget_found() {
     if let Ok(mut found) = FOUND.write() {
         found.clear();
+    }
+    if let Ok(mut known) = TEX_BIN.write() {
+        *known = None;
     }
 }
 
 fn search_tool(name: &str) -> Option<PathBuf> {
     let names = program_names(name);
+    // A complete TeX wins over any other on the `PATH`. Without one, another
+    // TeX the user keeps on purpose (BasicTeX, MiKTeX) still compiles.
+    if cfg!(any(target_os = "macos", windows)) && tex_program(name)
+        && let Some(bin) = tex_bin()
+    {
+        return names.iter().map(|name| bin.join(name)).find(|path| path.is_file());
+    }
     search_path()
         .into_iter()
         // On Windows each folder costs one look for every ending, and many
@@ -238,6 +326,67 @@ pub fn child_env() -> Vec<(&'static str, OsString)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn programs(bin: &Path, names: &[&str]) {
+        std::fs::create_dir_all(bin).unwrap();
+        for name in names {
+            std::fs::write(bin.join(name), "").unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_complete_mactex_counts() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("texlive");
+        let texbin = directory.path().join("texbin");
+        let basic = root.join("2026basic/bin/universal-darwin");
+        programs(&basic, &["pdflatex", "tlmgr"]);
+        std::os::unix::fs::symlink(&basic, &texbin).unwrap();
+        // BasicTeX alone: no LaTeX for the editor.
+        assert_eq!(mactex_bin_in(&texbin, &root), None);
+        // A year without biber is not complete either.
+        let full = root.join("2026/bin/universal-darwin");
+        programs(&full, &["pdflatex", "tlmgr"]);
+        assert_eq!(mactex_bin_in(&texbin, &root), None);
+        // MacTeX beside BasicTeX is found, also while the link points to BasicTeX.
+        programs(&full, &["biber"]);
+        assert_eq!(mactex_bin_in(&texbin, &root), Some(full.clone()));
+        // The newest complete year wins.
+        let older = root.join("2025/bin/universal-darwin");
+        programs(&older, &["pdflatex", "tlmgr", "biber"]);
+        assert_eq!(mactex_bin_in(&texbin, &root), Some(full.clone()));
+        // The year the link points to wins over a newer one.
+        std::fs::remove_file(&texbin).unwrap();
+        std::os::unix::fs::symlink(&older, &texbin).unwrap();
+        assert_eq!(mactex_bin_in(&texbin, &root).map(|bin| std::fs::canonicalize(bin).unwrap()), Some(std::fs::canonicalize(&older).unwrap()));
+    }
+
+    #[test]
+    fn only_texlive_counts_on_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = directory.path().join("local");
+        let system = directory.path().join("texlive");
+        // A half-installed TeX Live of the app and a MiKTeX do not count.
+        programs(&local.join("Programs/TeXLive/bin/windows"), &["pdflatex.exe"]);
+        programs(&local.join("Programs/MiKTeX/miktex/bin/x64"), &["pdflatex.exe", "miktex.exe"]);
+        assert_eq!(texlive_bin_in(Some(&local), &system), None);
+        let year = system.join("2025/bin/windows");
+        programs(&year, &["pdflatex.exe", "tlmgr.bat"]);
+        assert_eq!(texlive_bin_in(Some(&local), &system), Some(year));
+        let own = local.join("Programs/TeXLive/bin/windows");
+        programs(&own, &["tlmgr.bat"]);
+        assert_eq!(texlive_bin_in(Some(&local), &system), Some(own));
+    }
+
+    #[test]
+    fn tex_programs_are_known_with_or_without_ending() {
+        assert!(tex_program("pdflatex"));
+        assert!(tex_program("latexmk.exe"));
+        assert!(tex_program("tlmgr.bat"));
+        assert!(!tex_program("typst"));
+        assert!(!tex_program("tectonic"));
+    }
 
     #[test]
     fn added_directories_come_last_and_can_go() {

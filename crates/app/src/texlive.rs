@@ -187,16 +187,16 @@ pub fn older_years(names: impl IntoIterator<Item = String>, current: u16) -> Vec
     years
 }
 
-/// tlmgr of the MacTeX in use, which `/Library/TeX/texbin` points to.
+/// tlmgr of the MacTeX the editor uses (`build::tex_bin`).
 fn tlmgr() -> Option<PathBuf> {
-    let tlmgr = Path::new(toolchain::MACTEX_TEXBIN).join("tlmgr");
+    let tlmgr = build::tex_bin()?.join("tlmgr");
     (tlmgr.is_file() && !build::pretend_fresh()).then_some(tlmgr)
 }
 
 /// The year of the MacTeX in use. Blocks briefly, as it follows links.
 pub fn installed_year() -> Option<u16> {
     tlmgr()?;
-    year_in(&std::fs::canonicalize(toolchain::MACTEX_TEXBIN).ok()?)
+    year_in(&build::tex_bin()?)
 }
 
 /// The year the server has, from tlmgr's refusal to update across years.
@@ -329,7 +329,7 @@ fn update_path(year: u16, extension: &str) -> PathBuf {
 
 /// The folder of tlmgr within the year, such as `bin/universal-darwin`.
 fn bin_within(year: u16) -> Option<PathBuf> {
-    let bin = std::fs::canonicalize(toolchain::MACTEX_TEXBIN).ok()?;
+    let bin = build::tex_bin()?;
     Some(bin.strip_prefix(Path::new(TEXLIVE_ROOT).join(year.to_string())).ok()?.to_path_buf())
 }
 

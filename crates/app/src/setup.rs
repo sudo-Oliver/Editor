@@ -12,6 +12,7 @@ use gpui::{
 };
 
 use crate::{
+    other_tex::{self, Fate, OtherTex},
     projects::TemplateLanguage,
     theme,
     toolchain::{self, Found, Tool, Toolchain},
@@ -20,6 +21,17 @@ use crate::{
 const WIDTH: f32 = 640.0;
 /// How often the manual way looks into Editor Tools.
 const LOOK: Duration = Duration::from_secs(2);
+
+/// Which LaTeX the user wants. Only the complete one is recommended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LatexChoice {
+    /// MacTeX on the Mac, TeX Live on Windows.
+    Complete,
+    /// Tectonic, which fetches packages as documents need them.
+    Small,
+    /// The other TeX already on the computer, such as BasicTeX.
+    Mine,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -68,8 +80,9 @@ pub struct SetupView {
     step: Step,
     latex: bool,
     typst: bool,
-    /// MacTeX instead of Tectonic.
-    full_latex: bool,
+    latex_choice: LatexChoice,
+    /// The incomplete TeX already here, by name, such as "BasicTeX 2025".
+    mine: Option<String>,
     way: Way,
     /// Whether the other ways to install are open. People without Homebrew
     /// see only the app's folder unless they ask.
@@ -81,6 +94,8 @@ pub struct SetupView {
     free: Option<u64>,
     /// Whether Apple's developer tools are there, once known.
     apple_tools: Option<bool>,
+    /// Other LaTeX on this computer, which the editor does not use.
+    others: Vec<OtherTex>,
     toolchain: Entity<Toolchain>,
     focus: FocusHandle,
     _looking: Option<Task<()>>,
@@ -121,13 +136,15 @@ impl SetupView {
             step: if again { Step::Choose } else { Step::Welcome },
             latex: has_latex || !has_typst,
             typst: has_typst,
-            full_latex: true,
+            latex_choice: LatexChoice::Complete,
+            mine: toolchain::incomplete_latex(),
             way,
             show_ways: false,
             started: Vec::new(),
             probes: HashMap::new(),
             free: None,
             apple_tools: None,
+            others: other_tex::look(),
             toolchain,
             focus: cx.focus_handle(),
             _looking: None,
@@ -139,7 +156,7 @@ impl SetupView {
     fn chosen(&self) -> Vec<Tool> {
         let mut tools = Vec::new();
         if self.latex {
-            tools.push(if self.full_latex { Tool::MacTex } else { Tool::Tectonic });
+            tools.push(if self.latex_choice == LatexChoice::Small { Tool::Tectonic } else { Tool::MacTex });
         }
         if self.typst {
             tools.push(Tool::Typst);
@@ -160,7 +177,11 @@ impl SetupView {
     /// while `ready` already counts Tectonic as LaTeX.
     fn has(&self, tool: Tool, cx: &App) -> bool {
         let state = self.toolchain.read(cx);
-        if tool == Tool::MacTex { state.has_complete_latex() } else { state.ready(tool) }
+        match tool {
+            Tool::MacTex if self.latex_choice == LatexChoice::Mine && self.mine.is_some() => state.ready(tool),
+            Tool::MacTex => state.has_complete_latex(),
+            _ => state.ready(tool),
+        }
     }
 
     /// Whether every chosen language can make a PDF, maybe with the quick
@@ -197,8 +218,10 @@ impl SetupView {
     fn go(&mut self, step: Step, cx: &mut Context<Self>) {
         self.step = step;
         self._looking = None;
-        // The user may have installed something meanwhile.
+        // The user may have installed or removed something meanwhile.
         self.toolchain.read(cx).forget_found();
+        self.others = other_tex::look();
+        self.mine = toolchain::incomplete_latex();
         match step {
             Step::Way => self.measure(cx),
             Step::Install if self.way == Way::Manual => self.look_for_downloads(cx),
@@ -373,8 +396,9 @@ impl SetupView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn choice(&self, id: &'static str, icon: &'static str, name: &'static str, text: &'static str, chosen: bool, ready: bool, cx: &mut Context<Self>, toggle: fn(&mut Self)) -> impl IntoElement {
+    fn choice(&self, id: &'static str, icon: &'static str, name: &'static str, text: &'static str, chosen: bool, ready: Option<SharedString>, cx: &mut Context<Self>, toggle: fn(&mut Self)) -> impl IntoElement {
         let palette = theme::palette();
+        let locked = ready.is_some();
         div()
             .id(id)
             .flex()
@@ -384,13 +408,13 @@ impl SetupView {
             .gap(px(8.))
             .p(px(16.))
             .rounded(px(theme::RADIUS_LG))
-            .when(!ready, |element| element.cursor_pointer())
+            .when(!locked, |element| element.cursor_pointer())
             .bg(theme::color(if chosen { palette.accent_soft } else { palette.panel }))
             .border_2()
             .border_color(theme::color(if chosen { palette.accent } else { palette.divider }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 // What is set up stays: removing happens in the settings.
-                if !ready {
+                if !locked {
                     toggle(this);
                     cx.notify();
                 }
@@ -410,7 +434,7 @@ impl SetupView {
             )
             .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(name))
             .child(div().text_color(theme::color(palette.ui_muted)).child(text))
-            .when(ready, |element| element.child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::color(palette.accent)).child("Already set up")))
+            .when_some(ready, |element, ready| element.child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::color(palette.accent)).child(ready)))
     }
 
     fn option(&self, id: &'static str, label: impl Into<SharedString>, text: impl Into<SharedString>, chosen: bool, cx: &mut Context<Self>, pick: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> AnyElement {
@@ -437,7 +461,20 @@ impl SetupView {
 
     fn render_choose(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let any = self.latex || self.typst;
-        let (latex_ready, typst_ready) = (self.ready(Tool::Tectonic, cx), self.ready(Tool::Typst, cx));
+        let complete_ready = self.toolchain.read(cx).has_complete_latex();
+        // The incomplete LaTeX that works already, such as BasicTeX or Tectonic.
+        let current = match &self.mine {
+            _ if complete_ready => None,
+            Some(mine) => Some(mine.clone()),
+            None if self.ready(Tool::Tectonic, cx) => Some("Tectonic".to_string()),
+            None => None,
+        };
+        let latex_badge: Option<SharedString> = match &current {
+            _ if complete_ready => Some("Already set up".into()),
+            Some(current) => Some(format!("Already set up, with {current}").into()),
+            None => None,
+        };
+        let typst_ready = self.ready(Tool::Typst, cx);
         let mut elements = vec![
             title("What do you write?"),
             paragraph("Pick one or both. Only what you pick is installed. To add the other one later, open this setup again from the project hub."),
@@ -449,8 +486,8 @@ impl SetupView {
                     "file-tex",
                     "LaTeX",
                     "What Overleaf uses, and what Claude writes when you ask for a paper, a thesis or slides.",
-                    self.latex || latex_ready,
-                    latex_ready,
+                    self.latex || latex_badge.is_some(),
+                    latex_badge,
                     cx,
                     |this| this.latex = !this.latex,
                 ))
@@ -460,43 +497,101 @@ impl SetupView {
                     "Typst",
                     "A newer language for the same kind of documents, shorter to write and faster to compile.",
                     self.typst || typst_ready,
-                    typst_ready,
+                    typst_ready.then(|| "Already set up".into()),
                     cx,
                     |this| this.typst = !this.typst,
                 ))
                 .into_any_element(),
         ];
-        if self.latex && !latex_ready {
-            let mactex = toolchain::size(Tool::MacTex.megabytes().unwrap_or(0));
-            elements.push(div().pt(px(4.)).font_weight(FontWeight::SEMIBOLD).child("Which LaTeX?").into_any_element());
-            elements.push(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(self.option(
-                        "setup-mactex",
-                        "Complete (recommended)",
-                        format!("Every package at once. One {mactex} download, then everything works, also offline."),
-                        self.full_latex,
-                        cx,
-                        |this, cx| {
-                            this.full_latex = true;
-                            cx.notify();
-                        },
-                    ))
-                    .child(self.option(
-                        "setup-tectonic",
-                        "Small",
-                        "About 20 MB, ready in a minute. Fetches each package from the internet the first time a document uses it.",
-                        !self.full_latex,
-                        cx,
-                        |this, cx| {
-                            this.full_latex = false;
-                            cx.notify();
-                        },
-                    ))
-                    .into_any_element(),
+        if self.latex && !complete_ready {
+            let palette = theme::palette();
+            let size = toolchain::size(Tool::MacTex.megabytes().unwrap_or(0));
+            let complete = if cfg!(windows) { "TeX Live" } else { "MacTeX" };
+            let pick = |choice: LatexChoice| {
+                move |this: &mut Self, cx: &mut Context<Self>| {
+                    this.latex_choice = choice;
+                    cx.notify();
+                }
+            };
+            let recommended = self.option(
+                "setup-mactex",
+                match &current {
+                    Some(_) => format!("Switch to {complete} (recommended)"),
+                    None => format!("{complete}, complete (recommended)"),
+                },
+                format!("Every package at once. One {size} download, then every document compiles, for good, also offline."),
+                self.latex_choice == LatexChoice::Complete,
+                cx,
+                pick(LatexChoice::Complete),
             );
+            if let Some(current) = &current {
+                // It works, so it is the user's call; but they hear plainly why to switch.
+                let replaced = self.others.iter().any(|other| other.fate == Fate::Replaced);
+                let afterwards = if replaced {
+                    format!("The setup removes {current} first, so that the two never clash.")
+                } else {
+                    format!("{current} stays for other programs; Editor then uses {complete}.")
+                };
+                elements.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .px(px(16.))
+                        .py(px(12.))
+                        .rounded(px(theme::RADIUS_LG))
+                        .bg(theme::color(palette.panel))
+                        .border_1()
+                        .border_color(theme::color(palette.error))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("LaTeX works here with {current}, but it is not complete")))
+                        .child(format!(
+                            "Editor strongly recommends {complete} instead: one big download now, and then never again a document that fails for a missing package. With {current}, every document that uses a package it lacks fails to compile, often only later, in your own projects. {afterwards}"
+                        ))
+                        .child(div().text_color(theme::color(palette.ui_muted)).child(format!("If you are sure you want to stay with {current}, that is fine too: Editor works with it.")))
+                        .into_any_element(),
+                );
+                let keep = if self.mine.is_some() { LatexChoice::Mine } else { LatexChoice::Small };
+                elements.push(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(recommended)
+                        .child(self.option(
+                            "setup-keep",
+                            format!("Keep {current}"),
+                            "Nothing to install. Some documents will not compile.",
+                            self.latex_choice == keep,
+                            cx,
+                            pick(keep),
+                        ))
+                        .into_any_element(),
+                );
+            } else {
+                elements.push(div().pt(px(4.)).font_weight(FontWeight::SEMIBOLD).child("Which LaTeX?").into_any_element());
+                elements.push(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(recommended)
+                        .child(self.option(
+                            "setup-tectonic",
+                            "Tectonic, small",
+                            "About 20 MB, ready in a minute. Fetches each package from the internet the first time a document uses it.",
+                            self.latex_choice == LatexChoice::Small,
+                            cx,
+                            pick(LatexChoice::Small),
+                        ))
+                        .into_any_element(),
+                );
+                if self.latex_choice != LatexChoice::Complete {
+                    elements.push(
+                        div()
+                            .text_color(theme::color(palette.error))
+                            .child(format!("Editor recommends a complete LaTeX, here {complete}. With any other, documents can fail to compile because packages they use are missing. You can install {complete} later from this setup."))
+                            .into_any_element(),
+                    );
+                }
+            }
         } else {
             elements.push(
                 div()
@@ -505,8 +600,37 @@ impl SetupView {
                     .into_any_element(),
             );
         }
+        if self.latex && self.latex_choice == LatexChoice::Complete && !self.others.is_empty() {
+            elements.push(self.render_others());
+        }
         elements.push(self.nav(if any { Some(("Continue", |this: &mut Self, cx: &mut Context<Self>| this.after_choice(cx))) } else { None }, cx));
         elements
+    }
+
+    /// Other LaTeX found on this computer, each with what happens to it.
+    fn render_others(&self) -> AnyElement {
+        let palette = theme::palette();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .px(px(16.))
+            .py(px(12.))
+            .rounded(px(theme::RADIUS_LG))
+            .bg(theme::color(palette.panel))
+            .border_1()
+            .border_color(theme::color(palette.divider))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Other LaTeX on this computer"))
+            .children(self.others.iter().map(|other| {
+                let color = if other.fate == Fate::Kept { palette.ui_muted } else { palette.ui_text };
+                div().text_color(theme::color(color)).child(other.said())
+            }))
+            .into_any_element()
+    }
+
+    /// Whether BasicTeX goes before MacTeX installs.
+    fn replaces_basictex(&self, cx: &App) -> bool {
+        self.to_install(cx).contains(&Tool::MacTex) && self.others.iter().any(|other| other.fate == Fate::Replaced)
     }
 
     /// The ways to install, for people who have Homebrew or ask for them.
@@ -573,6 +697,9 @@ impl SetupView {
             let download = tool.megabytes().unwrap_or(0);
             parts.push((tool.name().to_string(), format!("{} download, {} on the disk", toolchain::size(download), toolchain::size(tool.installed_megabytes()))));
         }
+        if self.replaces_basictex(cx) {
+            parts.insert(0, ("BasicTeX".to_string(), "removed first, in the same password dialog".to_string()));
+        }
         let needed = self.megabytes_needed(cx);
         let free = self.free;
         let enough = free.is_none_or(|free| free >= needed);
@@ -637,6 +764,7 @@ impl SetupView {
         let next: Option<(&'static str, fn(&mut Self, &mut Context<Self>))> = match (enough, self.way) {
             (false, _) => None,
             (true, Way::Manual) => Some(("Show me the files", |this, cx| this.go(Step::Install, cx))),
+            (true, _) if self.replaces_basictex(cx) => Some(("Replace BasicTeX with MacTeX", |this, cx| this.install_missing(cx))),
             (true, _) => Some(("Install", |this, cx| this.install_missing(cx))),
         };
         elements.push(self.nav(next, cx));
@@ -755,9 +883,21 @@ impl SetupView {
                 steps.push(numbered(2, format!("Open it from your Downloads folder, choose to install for yourself only and keep the other answers as they are. It fetches about {} and needs no password.", toolchain::size(tool.megabytes().unwrap_or(0)))).into_any_element());
             } else if tool == Tool::MacTex {
                 let page = tool.download_page();
-                steps.push(numbered(1, format!("Download MacTeX.pkg ({}) from tug.org.", toolchain::size(tool.megabytes().unwrap_or(0)))).into_any_element());
+                let mut number = 0;
+                let mut next = || {
+                    number += 1;
+                    number
+                };
+                for other in self.others.iter().filter(|other| other.fate == Fate::Replaced) {
+                    let (folder, name) = match (other.path.parent(), other.path.file_name()) {
+                        (Some(parent), Some(name)) if !other.path.ends_with("Caskroom/basictex") => (parent.display().to_string(), name.to_string_lossy().into_owned()),
+                        _ => continue,
+                    };
+                    steps.push(numbered(next(), format!("Remove {} first: MacTeX does not install beside it. In Finder choose Go > Go to Folder, enter {folder}, and move the folder {name} to the Trash. Finder asks for your Mac password.", other.name)).into_any_element());
+                }
+                steps.push(numbered(next(), format!("Download MacTeX.pkg ({}) from tug.org.", toolchain::size(tool.megabytes().unwrap_or(0)))).into_any_element());
                 steps.push(link(("manual-page", index), "Open the download page", move |cx| cx.open_url(page)).into_any_element());
-                steps.push(numbered(2, "Open MacTeX.pkg in your Downloads folder and click through the installer. It asks for your Mac password.").into_any_element());
+                steps.push(numbered(next(), "Open MacTeX.pkg in your Downloads folder and click through the installer. It asks for your Mac password.").into_any_element());
             } else if let (Some(file), Some(url)) = (toolchain::manual_file(tool), toolchain::manual_url(tool)) {
                 steps.push(numbered(1, format!("Download {file} ({}).", toolchain::size(tool.megabytes().unwrap_or(0)))).into_any_element());
                 steps.push(link(("manual-download", index), "Download the file", move |cx| cx.open_url(url)).into_any_element());
@@ -843,14 +983,34 @@ impl SetupView {
             }),
         ];
         for tool in &chosen {
+            // Which LaTeX made the test PDF, so that nobody wonders.
+            let used = match (tool, toolchain::find(Tool::MacTex), &self.mine) {
+                (Tool::MacTex, Found::Own(path), _) => format!(", uses {}", toolchain::tex_name(&path)),
+                (Tool::MacTex, Found::Missing, Some(mine)) => format!(", uses {mine}"),
+                _ => String::new(),
+            };
             let (text, color): (SharedString, _) = match self.probes.get(tool) {
                 _ if missing.contains(tool) => ("Not installed".into(), palette.ui_muted),
                 Some(Probe::Running) => ("Testing…".into(), palette.ui_muted),
-                Some(Probe::Passed) => ("Works".into(), palette.accent),
+                Some(Probe::Passed) => (format!("Works{used}").into(), palette.accent),
                 Some(Probe::Failed(_)) => ("Did not work".into(), palette.error),
                 None => ("Ready".into(), palette.accent),
             };
             elements.push(div().flex().justify_between().child(tool.language()).child(div().text_color(theme::color(color)).child(text)).into_any_element());
+        }
+        let incomplete = match self.latex_choice {
+            _ if !self.latex || self.toolchain.read(cx).has_complete_latex() || background => None,
+            LatexChoice::Small => Some("Tectonic".to_string()),
+            _ => self.mine.clone(),
+        };
+        if let Some(name) = incomplete {
+            let complete = if cfg!(windows) { "TeX Live" } else { "MacTeX" };
+            elements.push(
+                div()
+                    .text_color(theme::color(palette.ui_muted))
+                    .child(format!("{name} is not a complete LaTeX. Documents that use a package it lacks fail to compile. Editor recommends {complete}, which you can install any time from this setup."))
+                    .into_any_element(),
+            );
         }
         for (index, (tool, error)) in failed.into_iter().enumerate() {
             let handle = cx.entity().downgrade();

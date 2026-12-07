@@ -3616,8 +3616,9 @@ impl Workspace {
 
     /// The presenter view with notes, next slide and clock on this one screen,
     /// to practise a talk without a projector.
+    /// A paper has no notes or next slide: its Shift+F5 presents as F5 does.
     fn rehearse_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.present(true, window, cx);
+        self.present(self.pdf_is_deck, window, cx);
     }
 
     fn present(&mut self, rehearse: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -5393,6 +5394,7 @@ impl Workspace {
         let mut entries: Vec<picker::PickerItem> = COMMANDS
             .iter()
             .filter(|command| command.runs_anywhere() && (deck || command.group != "Slides"))
+            .filter(|command| self.pdf_is_deck || command.id != "rehearse_presentation")
             .map(|command| picker::PickerItem {
                 path: PathBuf::from(command.id),
                 label: format!("{}: {}", command.group, command.label),
@@ -6529,8 +6531,11 @@ impl Workspace {
                     menu_separator(),
                     entry(check(self.focus_mode, "Focus mode"), self.shortcut("focus_mode"), |this, window, cx| this.toggle_focus_mode(window, cx)),
                     entry("  Presentation mode", self.shortcut("start_presentation"), |this, window, cx| this.start_presentation(window, cx)),
-                    entry("  Rehearse presentation", self.shortcut("rehearse_presentation"), |this, window, cx| this.rehearse_presentation(window, cx)),
                 ];
+                // Rehearsing with notes and the next slide is for decks only.
+                if self.pdf_is_deck {
+                    entries.push(entry("  Rehearse presentation", self.shortcut("rehearse_presentation"), |this, window, cx| this.rehearse_presentation(window, cx)));
+                }
                 if let Some((main, text)) = self.typed_document(cx) {
                     let set = self.file_mode(&main);
                     let guess = if build::is_deck(&main, &text) { "slides" } else { "text" };
@@ -6576,6 +6581,7 @@ impl Workspace {
             Menu::Help => {
                 let mut entries = vec![
                     entry("Editor tour", "", |this, window, cx| this.start_tour(window, cx)),
+                    entry("What's new", "", |this, window, cx| this.start_whats_new(window, cx)),
                     entry("Keyboard shortcuts", "", |this, window, cx| {
                         this.open_dialog(Dialog::Shortcuts, window, cx);
                     }),
@@ -6822,7 +6828,7 @@ impl Workspace {
                     .child(div().relative().child(self.menu_button(Menu::File, "File", cx)).children(self.tour_anchor(TourAnchor::FileMenu)))
                     .child(self.menu_button(Menu::Edit, "Edit", cx))
                     .child(self.menu_button(Menu::Insert, "Insert", cx))
-                    .child(self.menu_button(Menu::View, "View", cx))
+                    .child(div().relative().child(self.menu_button(Menu::View, "View", cx)).children(self.tour_anchor(TourAnchor::ViewMenu)))
                     .child(self.menu_button(Menu::Format, "Format", cx))
                     .child(div().relative().child(self.menu_button(Menu::Help, "Help", cx)).children(self.tour_anchor(TourAnchor::HelpMenu))),
             )
@@ -6907,7 +6913,9 @@ impl Workspace {
                     .gap(px(8.))
                     .child(rail_button("rail-files", "file", LeftPanel::Files, cx))
                     .child(rail_button("rail-git", "git-branch", LeftPanel::Git, cx))
-                    .when(addons::ENABLED, |rail| rail.child(rail_button("rail-addons", "addon", LeftPanel::Addons, cx)))
+                    .when(addons::ENABLED, |rail| {
+                        rail.child(div().relative().child(rail_button("rail-addons", "addon", LeftPanel::Addons, cx)).children(self.tour_anchor(TourAnchor::AddonsRail)))
+                    })
                     .children(collab_rail)
                     .children(self.addon_panels.iter().enumerate().map(|(index, entry)| {
                         let panel = LeftPanel::Addon(index);
@@ -8631,11 +8639,11 @@ impl Workspace {
         Some(updater::bar(
             "This looks like slides. Show it as slides?".into(),
             vec![
-                updater::bar_button("slides-no", "No, it is text", false, move |cx| {
+                updater::bar_button("slides-no", "No, it is text", false, move |_, cx| {
                     no.update(cx, |this, cx| this.set_document_type(Some(build::Mode::Text), cx));
                 })
                 .into_any_element(),
-                updater::bar_button("slides-yes", "Slides", true, move |cx| {
+                updater::bar_button("slides-yes", "Slides", true, move |_, cx| {
                     yes.update(cx, |this, cx| this.set_document_type(Some(build::Mode::Slides), cx));
                 })
                 .into_any_element(),
@@ -9548,7 +9556,9 @@ impl Workspace {
                 self.config.trigger = Trigger::Type;
             }
         } else {
+            // Skipping the tour of a new install skips what is new in it too.
             self.settings.tour_done = true;
+            self.settings.tour_seen = tour::all_ids();
         }
         self.save_settings(cx);
         if let Some(path) = self.pending_open.take() {
@@ -9600,13 +9610,91 @@ impl Workspace {
         self.prepare_tour_step(window, cx);
     }
 
-    fn end_tour(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tour = None;
-        self.tour_anchors.borrow_mut().clear();
-        if !self.settings.tour_done {
-            self.settings.tour_done = true;
-            self.save_settings(cx);
+    /// The steps added since this user last saw the tour, or with none of
+    /// those, all that came after the first release.
+    fn start_whats_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut steps = tour::unseen(&self.settings.tour_seen);
+        if steps.is_empty() {
+            steps = tour::since_first_release();
         }
+        if steps.is_empty() {
+            return self.set_status("Nothing new since the first version.", cx);
+        }
+        self.start_tour(window, cx);
+        self.tour = Some(Tour::new(steps, true));
+        self.prepare_tour_step(window, cx);
+    }
+
+    /// The bars that ask for something: move to Applications, an update, what is new.
+    fn render_banners(&self, hub: bool, presenting: bool, no_setup: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if presenting {
+            return None;
+        }
+        let mut bars: Vec<AnyElement> = app_location::banner(&self.mover, cx).into_iter().collect();
+        if no_setup {
+            bars.extend(updater::banner(&self.updater, cx));
+            bars.extend(self.render_news_banner(cx));
+        }
+        if bars.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .when(cfg!(target_os = "macos") && hub, |column| column.pl(px(TRAFFIC_LIGHT_SPACE)))
+                .children(bars)
+                .into_any_element(),
+        )
+    }
+
+    /// Offered once after an update that brought steps this user has not
+    /// seen. Either answer marks them seen, so it never asks again.
+    fn render_news_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.settings.tour_done || self.tour.is_some() {
+            return None;
+        }
+        let count = tour::unseen(&self.settings.tour_seen).len();
+        if count == 0 {
+            return None;
+        }
+        let (show, dismiss) = (cx.entity(), cx.entity());
+        let things = if count == 1 { "1 new thing".to_string() } else { format!("{count} new things") };
+        Some(updater::bar(
+            format!("Editor has {things} since you last looked.").into(),
+            vec![
+                updater::bar_button("news-dismiss", "No, thanks", false, move |_, cx| {
+                    dismiss.update(cx, |this, cx| {
+                        this.settings.tour_seen = tour::all_ids();
+                        this.save_settings(cx);
+                        cx.notify();
+                    });
+                })
+                .into_any_element(),
+                updater::bar_button("news-show", "Show me", true, move |window, cx| {
+                    show.update(cx, |this, cx| this.start_whats_new(window, cx));
+                })
+                .into_any_element(),
+            ],
+        ))
+    }
+
+    fn end_tour(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Seen once, a step is never offered as new again, also when skipped.
+        if let Some(tour) = self.tour.take() {
+            let seen = if tour.news {
+                tour::seen_after(&self.settings.tour_seen, tour.ids())
+            } else {
+                tour::all_ids()
+            };
+            if seen != self.settings.tour_seen || !self.settings.tour_done {
+                self.settings.tour_seen = seen;
+                self.settings.tour_done = true;
+                self.save_settings(cx);
+            }
+        }
+        self.tour_anchors.borrow_mut().clear();
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -9654,8 +9742,9 @@ impl Workspace {
             canvas(
                 move |bounds, window, _| {
                     let previous = anchors.borrow_mut().insert(anchor, bounds);
+                    // refresh() does nothing while drawing; ask for one more frame instead.
                     if previous != Some(bounds) {
-                        window.refresh();
+                        window.on_next_frame(|window, _| window.refresh());
                     }
                 },
                 |_, _, _, _| {},
@@ -9692,7 +9781,7 @@ impl Workspace {
             window.request_animation_frame();
         }
         let step = tour.current();
-        let (number, last) = (tour.step + 1, tour.is_last());
+        let (number, last, count, news) = (tour.step + 1, tour.is_last(), tour.len(), tour.news);
         let (bubble_x, bubble_y) = tour::place_bubble(light, BUBBLE, (width, height), 14.);
         let palette = theme::palette();
         let shade = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(x)).top(px(y)).w(px(w.max(0.))).h(px(h.max(0.))).bg(black().opacity(0.55));
@@ -9755,7 +9844,7 @@ impl Workspace {
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::color(palette.accent))
-                                .child(format!("STEP {number} OF {}", tour::STEPS.len())),
+                                .child(format!("{} {number} OF {count}", if news { "NEW" } else { "STEP" })),
                         )
                         .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(step.title))
                         .child(div().line_height(px(19.)).text_color(theme::color(palette.ui_muted)).child(step.body))
@@ -9765,7 +9854,7 @@ impl Workspace {
                                 .items_center()
                                 .gap(px(4.))
                                 .pt(px(4.))
-                                .child(button("tour-skip", "Skip tour", false, cx, None))
+                                .child(button("tour-skip", if news { "Close" } else { "Skip tour" }, false, cx, None))
                                 .child(div().flex_1())
                                 .when(number > 1, |element| element.child(button("tour-back", "Back", false, cx, Some(false))))
                                 .child(button("tour-next", if last { "Done" } else { "Next" }, true, cx, Some(true))),
@@ -10536,6 +10625,7 @@ impl Render for Workspace {
         let dragging = self.dragging;
         let presenting = self.presenting.is_some();
         let setup = self.setup.as_ref().map(|(setup, _)| setup.clone());
+        let no_setup = setup.is_none();
         let hub = self.hub_shown() || setup.is_some();
         let focus = self.focus_mode && !presenting && !hub;
         let tour = if hub || presenting { None } else { self.render_tour(window, cx) };
@@ -10674,8 +10764,9 @@ impl Render for Workspace {
             .on_action(|_: &Quit, _, cx: &mut App| cx.quit())
             .on_action(cx.listener(|this, _: &MoveToApplications, _, cx| this.mover.update(cx, |mover, cx| mover.start(cx))))
             // Before the setup too: moving first saves a second setup in the copy.
-            .when(!presenting, |element| element.children(app_location::banner(&self.mover, cx)))
-            .when(!presenting && setup.is_none(), |element| element.children(updater::banner(&self.updater, cx)))
+            // On the hub they sit at the top, past the Mac's traffic lights;
+            // in a project under the top bar, which holds the window's controls.
+            .when(hub, |element| element.children(self.render_banners(hub, presenting, no_setup, cx)))
             .when(hub, |element| {
                 let page = match setup {
                     Some(setup) => setup.into_any_element(),
@@ -10684,7 +10775,9 @@ impl Render for Workspace {
                 element.child(div().flex().flex_1().min_h_0().child(page))
             })
             .on_action(cx.listener(|this, _: &StartTour, window, cx| this.start_tour(window, cx)))
+            .on_action(cx.listener(|this, _: &WhatsNew, window, cx| this.start_whats_new(window, cx)))
             .when(!presenting && !focus && !hub, |element| element.child(self.render_top_bar(window, cx)))
+            .when(!hub, |element| element.children(self.render_banners(hub, presenting, no_setup, cx)))
             // In focus mode Windows still needs a way to move and close the window,
             // as the Mac keeps its traffic lights.
             .when(cfg!(windows) && focus && !presenting, |element| {

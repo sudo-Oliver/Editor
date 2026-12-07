@@ -92,8 +92,10 @@ fn slidev_key(key: &str, value: &str) -> bool {
     if ONLY_SLIDEV.contains(&key) {
         return true;
     }
+    // "default" and "none" are themes of Pandoc, Quarto and Jekyll as well: a
+    // paper with them stays a paper unless the folder is a Slidev project.
     key == "theme"
-        && (["default", "seriph", "apple-basic", "bricks", "shibainu", "none"].contains(&value)
+        && (["seriph", "apple-basic", "bricks", "shibainu"].contains(&value)
             || value.starts_with("slidev-theme-")
             || value.starts_with("@slidev/")
             || value.contains("/slidev-theme-")
@@ -558,14 +560,15 @@ mod tests {
     fn imports_bring_their_slides() {
         let main = "# Main\n\n---\nsrc: ./part.md#2\n---\n\n---\n\n# Last\n";
         let part = "# P1\n\n---\n\n# P2\n<!-- from the part -->\n";
-        let slides = slides(Path::new("/t/slides.md"), &|path| match path.to_str() {
-            Some("/t/slides.md") => Some(main.to_string()),
-            Some("/t/part.md") => Some(part.to_string()),
+        // Joined paths use `\` on Windows.
+        let slides = slides(Path::new("/t/slides.md"), &|path| match path.to_string_lossy().replace('\\', "/").as_str() {
+            "/t/slides.md" => Some(main.to_string()),
+            "/t/part.md" => Some(part.to_string()),
             _ => None,
         });
         assert_eq!(slides.len(), 3);
         assert_eq!(slides[1].note, "from the part");
-        assert_eq!(slides[1].file, Path::new("/t/part.md"));
+        assert_eq!(slides[1].file, Path::new("/t").join("part.md"));
     }
 
     #[test]
