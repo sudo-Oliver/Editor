@@ -354,7 +354,7 @@ mod tests {
         assert!(text.starts_with("tex_folders = [\"../lecture-theme\", \"../gone\"]\nmain"), "{text}");
         std::fs::write(root.join(".editor.toml"), text.replace("[extra]\n", "")).unwrap();
         let config = Config::load(&root).unwrap();
-        assert_eq!(tex_folders(&root, &config), vec![theme.canonicalize().unwrap()]);
+        assert_eq!(tex_folders(&root, &config), vec![crate::tools::plain_path(theme.canonicalize().unwrap())]);
         write_tex_folders(&root, &[]).unwrap();
         assert_eq!(std::fs::read_to_string(root.join(".editor.toml")).unwrap(), "main = 'main.tex'\n");
         std::fs::write(root.join(".editor.toml"), "tex_folders = ['../lecture-theme']\n").unwrap();
