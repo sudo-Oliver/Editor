@@ -100,6 +100,8 @@ pub struct AddonPanel {
     inputs: HashMap<String, Entity<EditorView>>,
     scrolls: HashMap<String, ScrollHandle>,
     citations: Vec<CitationEntry>,
+    /// Whether the running program offered its citations yet.
+    offered: bool,
     citations_generation: u64,
     open_dropdown: Option<OpenDropdown>,
     viewport: Size<Pixels>,
@@ -138,6 +140,7 @@ impl AddonPanel {
             inputs: HashMap::new(),
             scrolls: HashMap::new(),
             citations: Vec::new(),
+            offered: false,
             citations_generation: 0,
             open_dropdown: None,
             viewport: size(px(0.), px(0.)),
@@ -199,8 +202,26 @@ impl AddonPanel {
         }
     }
 
+    /// Offers citations, or starts when the citation menu opens and may
+    /// then: `\cite{` opens the menu for it even in a project without a
+    /// bibliography of its own yet.
+    pub fn may_offer_citations(&self) -> bool {
+        self.stopped.is_none()
+            && self.add_on.manifest.permissions.contains(&Permission::Citations)
+            && match self.process {
+                // Running: until it said what it offers, then only if anything.
+                Some(_) => !self.offered || !self.citations.is_empty(),
+                None => self.add_on.manifest.activates(&Activation::Citations),
+            }
+    }
+
     pub fn citations(&self) -> &[CitationEntry] {
         &self.citations
+    }
+
+    /// Runs and offers citations, but has not said which yet: still reading.
+    pub fn reading_citations(&self) -> bool {
+        self.process.is_some() && !self.offered && self.add_on.manifest.permissions.contains(&Permission::Citations)
     }
 
     /// Counts up whenever the add-on offers other citations.
@@ -342,6 +363,7 @@ impl AddonPanel {
         self.dialog = None;
         cx.emit(AddonPanelEvent::DialogChanged);
         self.citations.clear();
+        self.offered = false;
         self.toggled.clear();
         self.sync_view(cx);
         if self.visible || self.starts_with_project() {
@@ -512,6 +534,7 @@ impl AddonPanel {
             ProcessEvent::Message(AddonMessage::SetCitations { entries }) => {
                 if self.add_on.manifest.permissions.contains(&Permission::Citations) {
                     self.citations = entries;
+                    self.offered = true;
                     self.citations_generation += 1;
                     cx.emit(AddonPanelEvent::CitationsChanged);
                 }
@@ -545,9 +568,20 @@ impl AddonPanel {
                 self.status.clear();
                 cx.emit(AddonPanelEvent::Stopped);
                 self.citations.clear();
+                self.offered = false;
                 self.dialog = None;
                 cx.emit(AddonPanelEvent::DialogChanged);
                 let pause = if clean { None } else { restart_pause(&mut self.crashes, Instant::now()) };
+                // A crash shows in the status line too, in plain words; the
+                // reason stays in the panel for a problem report.
+                if !clean {
+                    let name = &self.add_on.manifest.name;
+                    let text = match pause {
+                        Some(pause) => format!("{name} stopped unexpectedly and starts again in {} s.", pause.as_secs()),
+                        None => format!("{name} stopped unexpectedly. Open it in the side bar to start it again."),
+                    };
+                    cx.emit(AddonPanelEvent::Notify(text, addon_api::Tone::Warning));
+                }
                 match pause {
                     Some(pause) => {
                         self.stopped = Some(format!("{reason}. Starting again in {} s.", pause.as_secs()));

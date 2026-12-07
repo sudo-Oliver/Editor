@@ -412,14 +412,43 @@ impl Workspace {
         }
         let index = self.citations.clone();
         let managed = |path: &Path| std::fs::read(path).is_ok_and(|bytes| addition::is_managed(&String::from_utf8_lossy(&bytes[..bytes.len().min(64)])));
-        let target = addition::target(&index, &root, &managed)?.to_path_buf();
+        // A bibliography the document declares but nobody made yet: the
+        // first entry makes it, where TeX and Typst look for it.
+        let unmade = || {
+            index.project.bibliographies.iter().filter(|bibliography| !bibliography.elsewhere && bibliography.path.is_none()).find_map(|bibliography| {
+                let name = bibliography.name.trim();
+                let typst = bibliography.declared_in.extension().is_some_and(|extension| extension == "typ");
+                let folder = if typst { bibliography.declared_in.parent() } else { index.project.main.as_deref().and_then(Path::parent).or(bibliography.declared_in.parent()) }?;
+                let file = if name.to_lowercase().ends_with(".bib") { name.to_string() } else if typst { return None } else { format!("{name}.bib") };
+                let path = folder.join(file);
+                (path.starts_with(&root) && !path.components().any(|part| part == std::path::Component::ParentDir)).then_some(path)
+            })
+        };
+        let target = addition::target(&index, &root, &managed)
+            .map(Path::to_path_buf)
+            .or_else(|error| unmade().ok_or(error))
+            .map_err(|error| {
+                let typst = index.project.main.as_deref().is_some_and(|main| main.extension().is_some_and(|extension| extension == "typ"));
+                if !index.project.bibliographies.is_empty() {
+                    error
+                } else if typst {
+                    "Your document has no bibliography yet. Add #bibliography(\"references.bib\") where it should be, then pick the source again.".to_string()
+                } else {
+                    "Your document has no bibliography yet. Add \\bibliography{references} (or \\addbibresource{references.bib} with biblatex) where it should be, then pick the source again.".to_string()
+                }
+            })?;
         if index.bib_files.iter().any(|(path, windows_1252)| *windows_1252 && path.as_path() == target) {
             return Err(format!("{} is not UTF-8. Save it as UTF-8 first, so that new entries cannot garble it.", target.display()));
         }
         let relative = self.relative_to_project(&target);
         let text = match self.document_at(&target, cx) {
             Some(index) => self.documents[index].view.read(cx).state.buffer().to_string(),
-            None => std::fs::read_to_string(&target).map_err(|error| format!("Cannot read {relative}: {error}"))?,
+            None => match std::fs::read_to_string(&target) {
+                Ok(text) => text,
+                // Declared but not made yet: the first entry makes it.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(format!("Cannot read {relative}: {error}")),
+            },
         };
         let mut known = Known::of_index(&index);
         known.add_text(&text);
@@ -461,9 +490,10 @@ impl Workspace {
             return Err(format!("{relative} is a bibliography of your own. Choose another file name."));
         }
         let ledger_path = root.join(".editor/managed").join(format!("{}.json", relative.replace(['/', '\\'], "_")));
-        let ledger: managed::Ledger = std::fs::read_to_string(&ledger_path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        let ledger_before = std::fs::read_to_string(&ledger_path).ok();
+        let ledger: managed::Ledger = ledger_before
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
             .map(|value| {
                 let set = |name: &str| value.get(name).and_then(|list| list.as_array()).into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect();
                 managed::Ledger { written: set("written"), excluded: set("excluded") }
@@ -511,11 +541,14 @@ impl Workspace {
             ids.sort();
             ids
         };
-        let ledger_text = serde_json::json!({ "written": sorted(&ledger.written), "excluded": sorted(&ledger.excluded) });
-        if let Some(parent) = ledger_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| format!("Cannot keep the sync state: {error}"))?;
+        let ledger_text = serde_json::json!({ "written": sorted(&ledger.written), "excluded": sorted(&ledger.excluded) }).to_string();
+        // Written only when it changed: a sync every few seconds touches no disk.
+        if ledger_before.as_deref() != Some(ledger_text.as_str()) {
+            if let Some(parent) = ledger_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| format!("Cannot keep the sync state: {error}"))?;
+            }
+            crate::atomic::write(&ledger_path, ledger_text.as_bytes()).map_err(|error| format!("Cannot keep the sync state: {error}"))?;
         }
-        crate::atomic::write(&ledger_path, ledger_text.to_string().as_bytes()).map_err(|error| format!("Cannot keep the sync state: {error}"))?;
         let entries = citations::bib::parse(&text).entries.len();
         Ok(Reply::Synced {
             report: addon_api::SyncReport {
