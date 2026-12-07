@@ -460,7 +460,9 @@ impl SetupView {
 
     fn render_choose(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let any = self.latex || self.typst;
-        let (latex_ready, typst_ready) = (self.ready(Tool::Tectonic, cx), self.ready(Tool::Typst, cx));
+        // Only a complete LaTeX is "Already set up". BasicTeX or Tectonic leave
+        // the card open, so that the choice below shows what is there.
+        let (latex_ready, typst_ready) = (self.toolchain.read(cx).has_complete_latex(), self.ready(Tool::Typst, cx));
         let mut elements = vec![
             title("What do you write?"),
             paragraph("Pick one or both. Only what you pick is installed. To add the other one later, open this setup again from the project hub."),
