@@ -24,4 +24,7 @@ pub use parse::{Diagnostic, Severity, parse_latex_log, parse_pandoc, parse_tecto
 pub use process::{Group, detach, no_window, running as process_running, spawn as spawn_group};
 pub use slides::{Aspect, Dialect, SlideEdit, dialect as slide_dialect, duplicate_slide, move_slide, new_slide, set_aspect, slide_lines};
 pub use runner::{BuildEvent, BuildManager, BuildOutcome, BuildRequest, OUTPUT_DIRECTORY, Variant};
-pub use tools::{add_directory, child_env, child_path, find_tool, plain_path, pretend_fresh, remove_directory, set_cache_directories};
+pub use tools::{
+    MACTEX_ROOT, MACTEX_TEXBIN, add_directory, child_env, child_path, complete_mactex, complete_texlive_windows, find_tool, forget_found, mactex_bin_in, plain_path, pretend_fresh, remove_directory, set_cache_directories, tex_bin,
+    texlive_bin_in,
+};

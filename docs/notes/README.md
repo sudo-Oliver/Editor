@@ -24,13 +24,17 @@ other logs, package dialogs, a package database that broke under two writers.
 
 Open for the next session on the Mac:
 
-- **Only a complete TeX counts on the Mac too.** Windows counts only TeX Live
-  as complete LaTeX (`tlmgr` next to `pdflatex`) and searches it before the
-  `PATH`, so a MiKTeX for another editor stays unused and the setup offers
-  TeX Live beside it. On the Mac, `toolchain::complete_latex` still counts
-  any `pdflatex`, so BasicTeX or MacPorts leftovers skip the MacTeX offer.
-  Count only MacTeX or a full TeX Live, and search `/Library/TeX/texbin`
-  first. Test with BasicTeX installed.
+- **Setup and other LaTeX (branch `fix/setup-existing-latex`, 2026-12-07).**
+  Only the complete TeX counts as complete: MacTeX on the Mac, TeX Live on
+  Windows (`build::tex_bin`). It always wins over any other TeX on the
+  `PATH`. The setup recommends it, but the user chooses: complete, Tectonic,
+  or keep the TeX already there (BasicTeX, MiKTeX, TinyTeX), each other
+  choice with a warning that documents can fail for missing packages. The
+  setup lists other TeX found (`other_tex.rs`); with MacTeX chosen it removes
+  BasicTeX first in the same password dialog, since MacTeX.pkg will not
+  install beside it. TeX Live on Windows leaves the `PATH` alone when MiKTeX
+  or TinyTeX is there. Done names the TeX that compiled the test. Test by
+  hand: Mac with `brew install --cask basictex`, Windows with MiKTeX.
 
 ## Slides (on `main` since 2026-12-04)
 

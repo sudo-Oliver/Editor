@@ -96,3 +96,13 @@ Build with `cargo run -p app --features addons`, install the add-on from `editor
 - [ ] New file > From Zotero links a collection with its subcollections; a change in Zotero reaches the `.bib` within a few seconds; an entry edited in the file stays.
 - [ ] Two linked files never hold the same work; no key twice across all `.bib` files.
 - [ ] Without Zotero installed: no error, the add-on says Zotero was not found.
+
+## Other LaTeX already installed
+
+- MiKTeX installed, no TeX Live: the setup lists MiKTeX and offers TeX Live
+  (recommended), Tectonic and "Keep MiKTeX", with a warning for the last two.
+  With TeX Live chosen: it installs, the user `PATH` stays unchanged, and
+  TeXstudio still uses MiKTeX. With "Keep MiKTeX": the test compiles and Done
+  names MiKTeX.
+- TeX Live install stopped halfway (end install-tl in the Task Manager): the
+  next setup lists it as not finished and installs it again.

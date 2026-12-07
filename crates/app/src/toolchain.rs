@@ -60,7 +60,6 @@ pub struct Package {
     bytes: u64,
 }
 
-pub const MACTEX_TEXBIN: &str = "/Library/TeX/texbin";
 /// What TeX Live's installer fetches for everything without manuals and
 /// sources, roughly, and what that takes on the disk in megabytes.
 const TEXLIVE_BYTES: u64 = 2_600_000_000;
@@ -570,24 +569,27 @@ fn found_program(program: &str, tools: Option<&Path>) -> Found {
 
 pub fn find(tool: Tool) -> Found {
     match tool {
-        // TeX Live, wherever its installer put it: `tlmgr` next to `pdflatex`
-        // tells it from MiKTeX, which latexmk and the log reading do not suit.
-        Tool::MacTex if cfg!(windows) => match found_program("pdflatex", tools_directory().as_deref()) {
-            Found::Own(path) if !path.with_file_name("tlmgr.bat").is_file() => Found::Missing,
-            found => found,
+        // Only MacTeX on the Mac and TeX Live on Windows: BasicTeX lacks most
+        // packages, MiKTeX suits neither latexmk nor the log reading.
+        Tool::MacTex => match build::tex_bin() {
+            Some(bin) => match tools_directory() {
+                Some(tools) if bin.starts_with(&tools) => Found::Installed,
+                _ => Found::Own(bin.join(executable("pdflatex"))),
+            },
+            None => Found::Missing,
         },
-        Tool::MacTex => {
-            let pdflatex = Path::new(MACTEX_TEXBIN).join("pdflatex");
-            if pdflatex.is_file() && !build::pretend_fresh() { Found::Own(pdflatex) } else { Found::Missing }
-        }
         Tool::Homebrew => homebrew().map_or(Found::Missing, Found::Own),
         _ => found_program(tool.program(), tools_directory().as_deref()),
     }
 }
 
-/// Whether some LaTeX works: any TeX distribution counts, since the build
-/// prefers it, and Tectonic does too.
+/// Whether some LaTeX works: the complete TeX first (MacTeX, TeX Live),
+/// then another TeX the user keeps, such as BasicTeX, then Tectonic.
 pub fn latex() -> Found {
+    let complete = find(Tool::MacTex);
+    if complete != Found::Missing {
+        return complete;
+    }
     let tools = tools_directory();
     for program in ["latexmk", "pdflatex"] {
         if let Found::Own(path) = found_program(program, tools.as_deref()) {
@@ -597,10 +599,10 @@ pub fn latex() -> Found {
     find(Tool::Tectonic)
 }
 
-/// Whether a complete TeX distribution is there, such as MacTeX or TeX Live
-/// from Homebrew, rather than only Tectonic.
+/// Whether the complete TeX is there: MacTeX on the Mac, TeX Live on
+/// Windows, rather than only Tectonic or an incomplete TeX such as BasicTeX.
 pub fn complete_latex() -> bool {
-    if cfg!(windows) {
+    if cfg!(any(target_os = "macos", windows)) {
         return find(Tool::MacTex) != Found::Missing;
     }
     let tools = tools_directory();
@@ -636,12 +638,51 @@ fn from_homebrew(path: &Path) -> bool {
 pub fn describe(found: &Found) -> String {
     match found {
         Found::Installed => "Ready".to_string(),
-        Found::Own(path) if path.starts_with("/Library/TeX") => "Ready, uses your MacTeX".to_string(),
+        Found::Own(path) if build::tex_bin().is_some_and(|bin| path.starts_with(bin)) => format!("Ready, uses {}", tex_name(path)),
+        Found::Own(path) if path.file_stem().is_some_and(|stem| stem == "pdflatex" || stem == "latexmk") => format!("Works with {}, which lacks packages. MacTeX is recommended", tex_name(path)),
         Found::Own(path) if path.ends_with("bin/brew") => "Ready".to_string(),
         Found::Own(path) if from_homebrew(path) => "Ready, from Homebrew".to_string(),
         Found::Own(path) if manual_directory().is_some_and(|manual| path.starts_with(manual)) => "Ready, from Editor Tools".to_string(),
         Found::Own(path) => format!("Ready, uses {}", crate::projects::tilde(path)),
         Found::Missing => "Not installed".to_string(),
+    }
+}
+
+/// The TeX a program belongs to, as people know it, such as "your MacTeX
+/// 2026", "TeX Live 2025" or "BasicTeX 2025".
+pub fn tex_name(program: &Path) -> String {
+    let complete = build::tex_bin().is_some_and(|bin| program.starts_with(bin));
+    // `/Library/TeX/texbin` links into the TeX it belongs to.
+    let real = if complete { program.to_path_buf() } else { std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf()) };
+    let year = real.ancestors().filter_map(|folder| folder.file_name()?.to_str()).find_map(|name| {
+        let year = name.get(..4)?;
+        (year.bytes().all(|byte| byte.is_ascii_digit()) && (name.len() == 4 || name.ends_with("basic"))).then_some(year)
+    });
+    let text = real.to_string_lossy().to_lowercase();
+    let name = if complete {
+        if cfg!(windows) { "TeX Live" } else { "your MacTeX" }
+    } else if text.contains("basic") {
+        "BasicTeX"
+    } else if text.contains("tinytex") {
+        "TinyTeX"
+    } else if text.contains("miktex") {
+        "MiKTeX"
+    } else if text.starts_with("/opt/local") {
+        "the TeX Live of MacPorts"
+    } else if text.contains("homebrew") || text.contains("cellar") {
+        "the TeX Live of Homebrew"
+    } else {
+        return format!("the LaTeX in {}", crate::projects::tilde(real.parent().unwrap_or(&real)));
+    };
+    year.map_or(name.to_string(), |year| format!("{name} {year}"))
+}
+
+/// The other TeX the editor compiles with when no complete one is there,
+/// by name, such as "BasicTeX 2025".
+pub fn incomplete_latex() -> Option<String> {
+    match latex() {
+        Found::Own(path) if !complete_latex() && path.file_stem().is_some_and(|stem| stem != "tectonic") => Some(tex_name(&path)),
+        _ => None,
     }
 }
 
@@ -782,22 +823,31 @@ fn install_package(tool: Tool, package: &Package, tools: &Path, received: &Atomi
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped.".to_string());
     }
+    // BasicTeX goes in the same dialog, right before: MacTeX does not install beside it.
+    let leftovers = if tool == Tool::MacTex { crate::other_tex::basictex_leftovers(&crate::other_tex::MacPlaces::real()) } else { Default::default() };
+    let removal = crate::other_tex::removal_script(&leftovers);
+    let replaces = if removal.is_empty() { "" } else { " BasicTeX is removed first." };
     // Said before the dialog comes up, so that it does not come out of nowhere.
     let place = if tool == Tool::MacTex { "/Library/TeX" } else { "a folder for the whole Mac" };
-    set_stage(&format!("macOS asks for your password next, since {name} goes into {place}. Editor never sees it."));
+    set_stage(&format!("macOS asks for your password next, since {name} goes into {place}.{replaces} Editor never sees it."));
     std::thread::sleep(Duration::from_secs(2));
-    let prompt = format!("Editor wants to install {name} into {place}, which needs your Mac password.");
+    let prompt = if removal.is_empty() {
+        format!("Editor wants to install {name} into {place}, which needs your Mac password.")
+    } else {
+        format!("Editor wants to replace BasicTeX with {name} in {place}, which needs your Mac password.")
+    };
     let output = crate::platform::command("osascript")
         .args([
             "-e",
             "on run argv",
             "-e",
-            "do shell script \"/usr/sbin/installer -pkg \" & quoted form of item 1 of argv & \" -target /\" with prompt (item 2 of argv) with administrator privileges",
+            "do shell script (item 3 of argv) & \"/usr/sbin/installer -pkg \" & quoted form of item 1 of argv & \" -target /\" with prompt (item 2 of argv) with administrator privileges",
             "-e",
             "end run",
         ])
         .arg(&file)
         .arg(&prompt)
+        .arg(&removal)
         .output()
         .map_err(|error| format!("Cannot ask for the password: {error}"))?;
     if !output.status.success() {
@@ -818,14 +868,14 @@ pub fn texlive_directory() -> Option<PathBuf> {
 /// What TeX Live's installer is told, so that it asks nothing. Everything
 /// LaTeX has, as with MacTeX, without the manuals and sources, which no
 /// document needs and which would double the download.
-fn texlive_profile(root: &str) -> String {
+fn texlive_profile(root: &str, take_path: bool) -> String {
     [
         "selected_scheme scheme-full".to_string(),
         format!("TEXDIR {root}"),
         format!("TEXMFLOCAL {root}/texmf-local"),
         format!("TEXMFSYSCONFIG {root}/texmf-config"),
         format!("TEXMFSYSVAR {root}/texmf-var"),
-        "instopt_adjustpath 1".to_string(),
+        format!("instopt_adjustpath {}", take_path as u8),
         "instopt_adjustrepo 1".to_string(),
         "instopt_letter 0".to_string(),
         "instopt_portable 0".to_string(),
@@ -899,11 +949,14 @@ fn install_texlive(package: &Package, received: &Arc<AtomicU64>, line: &Arc<Mute
         .find(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("install-tl-")))
         .ok_or("TeX Live's installer is not in its download.")?;
     // A stopped install leaves half a TeX Live, which the installer refuses to continue.
-    if !root.join("bin\\windows\\pdflatex.exe").is_file() {
+    if !build::complete_texlive_windows(&root.join("bin\\windows")) {
         std::fs::remove_dir_all(&root).ok();
     }
     let profile = work.join("editor.profile");
-    std::fs::write(&profile, texlive_profile(&root.display().to_string().replace('\\', "/"))).map_err(|error| format!("Cannot prepare TeX Live's installer: {error}"))?;
+    // With MiKTeX or TinyTeX there, TeX Live stays off the PATH, so that the
+    // editors that use them keep doing so. This app finds TeX Live itself.
+    let take_path = crate::other_tex::may_take_path(&crate::other_tex::look());
+    std::fs::write(&profile, texlive_profile(&root.display().to_string().replace('\\', "/"), take_path)).map_err(|error| format!("Cannot prepare TeX Live's installer: {error}"))?;
     let mut command = crate::platform::command(installer.join("install-tl-windows.bat"));
     command
         .args(["-no-gui", "-non-admin", "-profile"])
@@ -1285,6 +1338,7 @@ impl Toolchain {
 
     /// Forgets what was found, after installs or changes from outside.
     pub fn forget_found(&self) {
+        build::forget_found();
         self.found.borrow_mut().clear();
         self.latex.borrow_mut().take();
         self.complete.borrow_mut().take();
@@ -1938,9 +1992,12 @@ mod tests {
         assert_eq!(texlive_progress("Installing [1234/5281, time/total: 10:31/38:02]: pgf [4.6M]"), Some((1234, 5281)));
         assert_eq!(texlive_progress("Installing [0001/5281, time/total: ??:??/??:??]: 12many [3k]"), Some((1, 5281)));
         assert_eq!(texlive_progress("Installing to: C:/Users/x/TeXLive"), None);
-        let profile = texlive_profile("C:/Users/Ada Lovelace/AppData/Local/Programs/TeXLive");
+        let profile = texlive_profile("C:/Users/Ada Lovelace/AppData/Local/Programs/TeXLive", true);
         assert!(profile.contains("TEXDIR C:/Users/Ada Lovelace/AppData/Local/Programs/TeXLive\n"));
         assert!(profile.contains("tlpdbopt_install_docfiles 0\n"));
+        assert!(profile.contains("instopt_adjustpath 1\n"));
+        // Beside a MiKTeX, TeX Live leaves the PATH to it.
+        assert!(texlive_profile("C:/TeXLive", false).contains("instopt_adjustpath 0\n"));
     }
 
     #[test]
