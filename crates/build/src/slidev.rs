@@ -92,8 +92,10 @@ fn slidev_key(key: &str, value: &str) -> bool {
     if ONLY_SLIDEV.contains(&key) {
         return true;
     }
+    // "default" and "none" are themes of Pandoc, Quarto and Jekyll as well: a
+    // paper with them stays a paper unless the folder is a Slidev project.
     key == "theme"
-        && (["default", "seriph", "apple-basic", "bricks", "shibainu", "none"].contains(&value)
+        && (["seriph", "apple-basic", "bricks", "shibainu"].contains(&value)
             || value.starts_with("slidev-theme-")
             || value.starts_with("@slidev/")
             || value.contains("/slidev-theme-")

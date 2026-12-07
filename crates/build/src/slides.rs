@@ -359,7 +359,8 @@ pub fn duplicate_slide(dialect: Dialect, text: &str, line: usize, cursor: usize)
     };
     let lead_break = if end == text.len() && !text.ends_with('\n') { "\n" } else { "" };
     let cursor = lead_break.len() + lead + offset;
-    Some(SlideEdit { range: end..end, text: format!("{lead_break}{copy}"), cursor: cursor.min(lead_break.len() + copy.len()) })
+    let text = format!("{lead_break}{copy}");
+    Some(SlideEdit { range: end..end, cursor: on_char(&text, cursor), text })
 }
 
 /// Swaps the slide at `line` with the one before (`up`) or after it, with
@@ -376,6 +377,11 @@ pub fn move_slide(dialect: Dialect, text: &str, line: usize, cursor: usize, up: 
     let starts = line_starts(text);
     let at = |line: usize| starts[line.min(starts.len() - 1)];
     let (a, b) = (&units[first].lines, &units[second].lines);
+    // Two frames on one line, such as `\end{frame}\begin{frame}`, share it:
+    // no swap of whole lines can keep both intact.
+    if a.end > b.start {
+        return Err("These slides share a line. Put each on lines of its own to move it.");
+    }
     let a_text = &text[at(a.start)..at(a.end)];
     let gap = &text[at(a.end)..at(b.start)];
     let b_text = &text[at(b.start)..at(b.end)];
@@ -390,7 +396,17 @@ pub fn move_slide(dialect: Dialect, text: &str, line: usize, cursor: usize, up: 
     let moved_start = at(units[index].lines.start);
     let offset = cursor.saturating_sub(moved_start);
     let cursor = if up { offset } else { b_text.len() + gap.len() + offset };
-    Ok(SlideEdit { range: at(a.start)..at(b.end), cursor: cursor.min(joined.len()), text: joined })
+    Ok(SlideEdit { range: at(a.start)..at(b.end), cursor: on_char(&joined, cursor), text: joined })
+}
+
+/// `at` within `text` and on a character boundary, so that the editor never
+/// gets a cursor inside a character.
+fn on_char(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 /// The aspect ratios a deck can take, as the user picks them.
@@ -516,6 +532,13 @@ mod tests {
         let mut out = text.to_string();
         out.replace_range(edit.range.clone(), &edit.text);
         (out, edit.range.start + edit.cursor)
+    }
+
+    #[test]
+    fn frames_sharing_a_line_refuse_to_move_instead_of_crashing() {
+        let text = "\\begin{frame}{One}\na\n\\end{frame}\\begin{frame}{Two}\nb\n\\end{frame}\n";
+        assert!(move_slide(Dialect::Beamer, text, 4, 0, true).is_err());
+        assert!(move_slide(Dialect::Beamer, text, 0, 0, false).is_err());
     }
 
     const BEAMER: &str = "\\documentclass{beamer}\n\\begin{document}\n\\begin{frame}{One}\n  a\n\\end{frame}\n\n\\begin{frame}{Two}\n  b\n\\end{frame}\n\\end{document}\n";
