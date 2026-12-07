@@ -9742,8 +9742,9 @@ impl Workspace {
             canvas(
                 move |bounds, window, _| {
                     let previous = anchors.borrow_mut().insert(anchor, bounds);
+                    // refresh() does nothing while drawing; ask for one more frame instead.
                     if previous != Some(bounds) {
-                        window.refresh();
+                        window.on_next_frame(|window, _| window.refresh());
                     }
                 },
                 |_, _, _, _| {},
