@@ -79,6 +79,8 @@ struct Operation {
 /// More than a long day of work, and small enough that an undo history never
 /// becomes the reason for running out of memory.
 const MAX_UNDO_BYTES: usize = 256 * 1024 * 1024;
+/// How many line changes a document keeps for a view that has not taken them.
+pub const MAX_LINE_CHANGES: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GroupKind {
@@ -293,6 +295,8 @@ impl EditorState {
         self.decorations = decorations;
     }
 
+    /// The lines changed since the last call. More than `MAX_LINE_CHANGES`
+    /// entries mean "too many to list": treat everything as changed.
     pub fn take_line_changes(&mut self) -> Vec<LineChange> {
         std::mem::take(&mut self.line_changes)
     }
@@ -1161,11 +1165,15 @@ impl EditorState {
         };
         self.syntax.edit(&edit);
         self.edits_since_job.push(edit);
-        self.line_changes.push(LineChange {
-            start_line,
-            removed_lines: old_end_line - start_line + 1,
-            inserted_lines: new_end_line - start_line + 1,
-        });
+        // A view that is not drawn takes none of these, and past a few dozen
+        // it wraps everything again anyway: more entries tell it nothing new.
+        if self.line_changes.len() <= MAX_LINE_CHANGES {
+            self.line_changes.push(LineChange {
+                start_line,
+                removed_lines: old_end_line - start_line + 1,
+                inserted_lines: new_end_line - start_line + 1,
+            });
+        }
         self.version += 1;
 
         if self.active_snippet.as_mut().is_some_and(|active| !active.edited(&range, text.len())) {

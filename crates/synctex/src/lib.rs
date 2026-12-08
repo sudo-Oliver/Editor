@@ -59,9 +59,10 @@ pub struct SyncTex {
 
 impl SyncTex {
     pub fn open(path: &Path) -> std::io::Result<Self> {
-        let mut text = String::new();
-        GzDecoder::new(std::fs::File::open(path)?).read_to_string(&mut text)?;
-        Ok(Self::parse(&text))
+        // pdfTeX writes file names as raw bytes, which need not be UTF-8.
+        let mut bytes = Vec::new();
+        GzDecoder::new(std::fs::File::open(path)?).read_to_end(&mut bytes)?;
+        Ok(Self::parse(&String::from_utf8_lossy(&bytes)))
     }
 
     pub fn parse(text: &str) -> Self {

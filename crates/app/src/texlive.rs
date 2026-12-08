@@ -265,7 +265,16 @@ pub fn parse_list(said: &str, success: bool) -> Listed {
 /// Runs `command` and returns what it printed on both streams, and whether it
 /// succeeded. Stops it after `timeout`. Blocks.
 fn run_for(mut command: Command, timeout: Duration) -> Result<(String, bool), String> {
-    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|error| format!("Cannot start tlmgr: {error}"))?;
+    // In a group of its own: tlmgr starts helpers (wget, xz) that would keep
+    // the pipes, and the reader threads, open after a timeout.
+    let (mut child, group) = build::spawn_group(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|error| format!("Cannot start tlmgr: {error}"))?;
+    let stop = |child: &mut std::process::Child| {
+        match &group {
+            Some(group) => group.kill(),
+            None => drop(child.kill()),
+        }
+        child.wait().ok();
+    };
     let readers: Vec<_> = [child.stdout.take().map(|out| Box::new(out) as Box<dyn Read + Send>), child.stderr.take().map(|err| Box::new(err) as Box<dyn Read + Send>)]
         .into_iter()
         .flatten()
@@ -282,12 +291,14 @@ fn run_for(mut command: Command, timeout: Duration) -> Result<(String, bool), St
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() > timeout => {
-                child.kill().ok();
-                child.wait().ok();
+                stop(&mut child);
                 return Err("No connection to the TeX Live server. Editor tries again later.".to_string());
             }
             Ok(None) => std::thread::sleep(POLL),
-            Err(error) => return Err(format!("tlmgr stopped: {error}")),
+            Err(error) => {
+                stop(&mut child);
+                return Err(format!("tlmgr stopped: {error}"));
+            }
         }
     };
     let said = readers.into_iter().filter_map(|reader| reader.join().ok()).collect::<Vec<_>>().join("\n");

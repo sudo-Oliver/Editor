@@ -344,10 +344,10 @@ fn parse_slide(lines: &[&str], first: usize, end: usize) -> Raw {
     // The notes: a comment that ends the slide.
     let mut note = String::new();
     let mut shown = content;
-    if content.ends_with("-->")
-        && let Some(start) = content.rfind("<!--")
+    if let Some(start) = content.rfind("<!--")
+        && let Some(inner) = content[start + 4..].strip_suffix("-->")
     {
-        note = content[start + 4..content.len() - 3].trim().to_string();
+        note = inner.trim().to_string();
         shown = content[..start].trim();
     }
     let start = body.iter().skip(content_from).position(|line| !line.trim().is_empty()).map_or(first, |offset| first + content_from + offset);
@@ -554,6 +554,14 @@ mod tests {
         let slides = deck(text);
         assert_eq!(slides.iter().map(|slide| slide.titled).collect::<Vec<_>>(), [true, false, true]);
         assert_eq!(slides[1].note, "");
+    }
+
+    #[test]
+    fn a_half_typed_comment_is_no_note() {
+        for end in ["<!-->", "<!--->", "<!---->"] {
+            let slides = deck(&format!("# A\n\n{end}\n"));
+            assert_eq!(slides[0].note, "", "{end}");
+        }
     }
 
     #[test]

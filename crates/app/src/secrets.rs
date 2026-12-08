@@ -69,10 +69,10 @@ pub fn set(service: &str, label: &str, account: &str, value: &str) -> Result<(),
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("The system keychain is unavailable: {error}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).map_err(|error| format!("Cannot store the secret: {error}"))?;
-    }
+    // Always wait for the helper, also when it quit before reading.
+    let written = child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes()));
     let output = child.wait_with_output().map_err(|error| format!("Cannot store the secret: {error}"))?;
+    written.map_err(|error| format!("Cannot store the secret: {error}"))?;
     let failure = String::from_utf8_lossy(&output.stderr);
     if output.status.success() && failure.trim().is_empty() {
         Ok(())

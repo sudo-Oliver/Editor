@@ -461,5 +461,10 @@ mod tests {
         assert_eq!(smallest_change("abcdef", "abXYef"), (2..4, "XY"));
         assert_eq!(smallest_change("äöü", "äxü"), (2..4, "x"));
         assert_eq!(smallest_change("same", "same"), (4..4, ""));
+        // Two characters that share their first byte (ü and ä).
+        let old = "\\addbibresource{Bäume.bib}";
+        let new = "\\addbibresource{Bücher.bib}\n\\addbibresource{Bäume.bib}";
+        let (range, text) = smallest_change(old, new);
+        assert_eq!(format!("{}{text}{}", &old[..range.start], &old[range.end..]), new);
     }
 }

@@ -603,11 +603,9 @@ impl Workspace {
             return Ok(Reply::Text { text: format!("{name} is declared already.") });
         };
         // Only the inserted part changes, so undo and the cursor keep their place.
-        let start = text.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
-        let end_old = text.len() - text.bytes().rev().zip(new.bytes().rev()).take_while(|(a, b)| a == b).count().min(text.len() - start);
-        let end_new = new.len() - (text.len() - end_old);
+        let (range, inserted) = super::review::smallest_change(&text, &new);
         match open {
-            Some(view) => view.update(cx, |view, cx| view.edit_from_outside(start..end_old, &new[start..end_new], cx)),
+            Some(view) => view.update(cx, |view, cx| view.edit_from_outside(range, inserted, cx)),
             None => crate::atomic::write(&file, new.as_bytes()).map_err(|error| format!("Cannot write {}: {error}", file.display()))?,
         }
         self.schedule_citations(cx);

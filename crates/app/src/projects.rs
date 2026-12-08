@@ -816,12 +816,21 @@ fn scan_sources(dir: &Path, depth: usize, tex: &mut bool, typ: &mut bool) {
 /// Keeps build output out of git, without touching other lines.
 pub fn ensure_gitignore(dir: &Path) -> io::Result<()> {
     let path = dir.join(".gitignore");
-    let text = fs::read_to_string(&path).unwrap_or_default();
-    if text.lines().any(|line| matches!(line.trim(), ".build" | ".build/" | "/.build" | "/.build/")) {
+    // As bytes: a file in another encoding keeps every line it has, and one
+    // that cannot be read is never replaced by a one-line one.
+    let mut bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    if String::from_utf8_lossy(&bytes).lines().any(|line| matches!(line.trim(), ".build" | ".build/" | "/.build" | "/.build/")) {
         return Ok(());
     }
-    let separator = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-    fs::write(&path, format!("{text}{separator}.build/\n"))
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(b".build/\n");
+    crate::atomic::write(&path, &bytes)
 }
 
 /// The folder a new project goes to, or why it cannot.
@@ -1072,6 +1081,10 @@ mod tests {
         fs::write(&path, "*.aux").unwrap();
         ensure_gitignore(directory.path()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "*.aux\n.build/\n");
+        // A file that is not UTF-8 keeps its lines.
+        fs::write(&path, b"caf\xe9/\n").unwrap();
+        ensure_gitignore(directory.path()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"caf\xe9/\n.build/\n");
     }
 
     #[test]

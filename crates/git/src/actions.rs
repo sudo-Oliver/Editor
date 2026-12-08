@@ -96,11 +96,14 @@ impl Repository {
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|error| format!("Cannot start git: {error}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(message.as_bytes()).map_err(|error| format!("Cannot pass the message: {error}"))?;
-        }
+        // Git may quit before it reads the message (nothing staged, no
+        // identity): wait for it anyway, its own words beat a broken pipe.
+        let written = child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(message.as_bytes()));
         let output = child.wait_with_output().map_err(|error| format!("Cannot run git: {error}"))?;
-        if output.status.success() { Ok(()) } else { Err(short_error(&output)) }
+        if !output.status.success() {
+            return Err(short_error(&output));
+        }
+        written.map_err(|error| format!("Cannot pass the message: {error}"))
     }
 
     /// The local branches, by name.

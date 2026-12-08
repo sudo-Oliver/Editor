@@ -398,7 +398,7 @@ impl Project {
 
     /// Drops the changes waiting to be taken, for a copy that nobody shows.
     pub fn forget_events(&mut self) {
-        self.remote.lock().unwrap().clear();
+        self.remote.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         let txn = self.doc.transact();
         for path in self.blobs.keys(&txn) {
             if !self.known_blobs.contains(path) {
@@ -521,7 +521,7 @@ impl Project {
         // A file shared by someone else arrives as a whole, even when empty.
         for path in new_paths {
             let content = self.content(&path);
-            self.remote.lock().unwrap().push((
+            self.remote.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((
                 path,
                 vec![TextChange::new(0, 0, content)],
             ));
@@ -548,7 +548,7 @@ impl Project {
     }
 
     pub fn take_remote(&mut self) -> RemoteChanges {
-        std::mem::take(&mut self.remote.lock().unwrap())
+        std::mem::take(&mut self.remote.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     pub fn state_vector(&self) -> Vec<u8> {
@@ -576,7 +576,7 @@ impl Project {
             }
             let changes = delta_to_changes(event.delta(txn));
             if !changes.is_empty() {
-                remote.lock().unwrap().push((key.clone(), changes));
+                remote.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key.clone(), changes));
             }
         });
         self.texts.insert(path, text.clone());

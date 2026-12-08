@@ -300,7 +300,7 @@ impl LanBrowser {
                 let _endpoint = endpoint;
                 let mut events = mdns.subscribe().await;
                 while let Some(event) = events.next().await {
-                    let mut sessions = found.lock().unwrap();
+                    let mut sessions = found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     match event {
                         DiscoveryEvent::Discovered { endpoint_info, .. } => {
                             let Some(name) = endpoint_info.data.user_data() else {
@@ -328,7 +328,7 @@ impl LanBrowser {
     }
 
     pub fn sessions(&self) -> Vec<LanSession> {
-        self.sessions.lock().unwrap().clone()
+        self.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 }
 
@@ -435,7 +435,7 @@ impl ProtocolHandler for Host {
         let remote = connection.remote_id();
         let peer = self.next_peer.fetch_add(1, Ordering::Relaxed);
         let (banned, known) = {
-            let admission = self.admission.lock().unwrap();
+            let admission = self.admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (admission.banned.contains(&remote), admission.known.get(&remote).copied())
         };
         let role = match &hello.secret {
@@ -462,7 +462,7 @@ impl ProtocolHandler for Host {
             connection.closed().await;
             return Ok(());
         };
-        self.admission.lock().unwrap().known.insert(remote, role);
+        self.admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner).known.insert(remote, role);
         if write_frame(&mut send, &Frame::Welcome(peer, role)).await.is_err() {
             return Ok(());
         }
@@ -794,7 +794,7 @@ impl Actor {
         };
         let name = removed.guest.as_ref().map_or_else(String::new, |guest| guest.name.clone());
         if let (Link::Host(_, admission), Some(guest)) = (&self.link, &removed.guest) {
-            let mut admission = admission.lock().unwrap();
+            let mut admission = admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             admission.known.remove(&guest.endpoint);
             admission.banned.insert(guest.endpoint);
         }

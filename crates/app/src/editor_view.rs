@@ -437,6 +437,8 @@ impl EditorView {
     /// Changes the text from outside, leaving the cursors where they are.
     pub fn edit_from_outside(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
         self.state.edit_keeping_selections(range, text);
+        // The popup's range may no longer point at the typed word.
+        self.completion = None;
         self.schedule_parse(cx);
         cx.emit(EditorEvent::Edited);
         cx.notify();
@@ -445,6 +447,7 @@ impl EditorView {
     /// Empties a text field.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.state.reload("");
+        self.completion = None;
         self.schedule_parse(cx);
         cx.notify();
     }
@@ -582,6 +585,7 @@ impl EditorView {
         self.set_disk_hash(&text);
         self.may_conflict = text.contains(CONFLICT_START);
         self.state.reload(&text);
+        self.completion = None;
         self.schedule_parse(cx);
         cx.notify();
         Ok(())
@@ -615,6 +619,7 @@ impl EditorView {
             // A merge writes its conflicts to disk.
             self.may_conflict = text.contains(CONFLICT_START);
             self.state.reload(text);
+            self.completion = None;
             self.schedule_parse(cx);
             cx.notify();
         }
@@ -1007,7 +1012,14 @@ impl EditorView {
         let Some(completion) = self.completion.take() else {
             return;
         };
-        let entry = &completion.items[completion.selected];
+        let Some(entry) = completion.items.get(completion.selected) else {
+            return;
+        };
+        // A popup left from before an outside change must not reach past the text.
+        let buffer = self.state.buffer();
+        if completion.start > completion.head || buffer.clip(completion.start) != completion.start || buffer.clip(completion.head) != completion.head {
+            return;
+        }
         let prefix = completion.start..completion.head;
         if let Some(vim) = &mut self.vim {
             let typed = self.state.buffer().slice(prefix.clone());
