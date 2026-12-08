@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvError, TryRecvError},
     },
@@ -136,28 +136,62 @@ impl Drop for PdfWorker {
     }
 }
 
+/// Why PDFium did not load, once its thread found out.
+static LOAD_ERROR: OnceLock<String> = OnceLock::new();
+
+/// Why PDFium did not load, if it did not. Workers then get only
+/// `PdfEvent::Failed`.
+pub fn load_error() -> Option<&'static str> {
+    LOAD_ERROR.get().map(String::as_str)
+}
+
+/// Starts the PDFium thread without waiting for the library to load, which
+/// would hold up the first frame of the window. A library that does not load
+/// answers every command with `PdfEvent::Failed`.
 fn start(library: &Path) -> Result<mpsc::Sender<Message>, String> {
     let library = library.to_path_buf();
     let (messages, receiver) = mpsc::channel();
-    let (ready, ready_receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("pdfium".into())
         .spawn(move || {
             let path = Pdfium::pdfium_platform_library_name_at_path(&library);
             match Pdfium::bind_to_library(path) {
-                Ok(bindings) => {
-                    ready.send(Ok(())).ok();
-                    run(Pdfium::new(bindings), receiver);
-                }
+                Ok(bindings) => run(Pdfium::new(bindings), receiver),
                 Err(error) => {
-                    let message = format!("Cannot load PDFium from {}: {error}", library.display());
-                    ready.send(Err(message)).ok();
+                    let message = LOAD_ERROR.get_or_init(|| format!("Cannot load PDFium from {}: {error}", library.display()));
+                    refuse(message, receiver);
                 }
             }
         })
         .map_err(|error| format!("Cannot start the PDF thread: {error}"))?;
-    ready_receiver.recv().map_err(|_| "The PDF thread stopped.".to_string())??;
     Ok(messages)
+}
+
+/// Without PDFium: every command fails, so no client waits for an answer.
+fn refuse(message: &str, messages: mpsc::Receiver<Message>) {
+    let mut clients: HashMap<u64, UnboundedSender<PdfEvent>> = HashMap::new();
+    for incoming in messages {
+        match incoming {
+            Message::Attach { client, events } => {
+                clients.insert(client, events);
+            }
+            Message::Detach { client } => {
+                clients.remove(&client);
+            }
+            Message::Command { client, command } => {
+                let generation = match command {
+                    Command::Load { generation, .. }
+                    | Command::Open { generation, .. }
+                    | Command::Outline { generation }
+                    | Command::Render { generation, .. }
+                    | Command::Content { generation, .. } => generation,
+                };
+                if let Some(events) = clients.get(&client) {
+                    events.send(PdfEvent::Failed { generation, message: message.to_string() }).ok();
+                }
+            }
+        }
+    }
 }
 
 /// A worker's document and the pages it still wants.

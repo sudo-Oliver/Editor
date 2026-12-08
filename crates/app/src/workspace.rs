@@ -465,7 +465,13 @@ fn tab_edges(position: usize, count: usize, active: Option<usize>) -> (bool, boo
 
 pub struct Workspace {
     root: Option<PathBuf>,
+    /// The rows of the file tree: `all_entries` without what closed folders hide.
     entries: Vec<TreeEntry>,
+    /// The whole project as last read from disk.
+    all_entries: Vec<TreeEntry>,
+    /// `find_main` per active file, which reads files to answer. Cleared
+    /// whenever the project is read again or its settings change.
+    main_cache: RefCell<HashMap<Option<PathBuf>, Option<PathBuf>>>,
     collapsed: HashSet<PathBuf>,
     documents: Vec<OpenDocument>,
     active: Option<usize>,
@@ -869,6 +875,8 @@ impl Workspace {
         let mut workspace = Self {
             root: None,
             entries: Vec::new(),
+            all_entries: Vec::new(),
+            main_cache: RefCell::default(),
             collapsed: HashSet::new(),
             documents: Vec::new(),
             active: None,
@@ -1201,7 +1209,7 @@ impl Workspace {
         #[cfg(feature = "collab")]
         self.collab_root_changing(&root, cx);
         self.cancel_refresh();
-        self.entries = file_tree::scan(&root, &self.collapsed);
+        self.set_tree(file_tree::scan_all(&root));
         self.tree_target = None;
         self.tree_input = None;
         self.tree_error = None;
@@ -1247,6 +1255,7 @@ impl Workspace {
         if !self.config.trigger_set && self.settings.compile_while_typing {
             self.config.trigger = Trigger::Type;
         }
+        self.main_cache.get_mut().clear();
 
         let first = ["main.tex", "main.typ", "README.md"]
             .iter()
@@ -1320,7 +1329,6 @@ impl Workspace {
             return;
         }
         let root = self.root.clone();
-        let collapsed = self.collapsed.clone();
         let documents: Vec<_> = self
             .documents
             .iter()
@@ -1357,11 +1365,11 @@ impl Workspace {
                 })
                 .ok();
             }
-            let entries = cx.background_spawn(async move { root.map(|root| file_tree::scan(&root, &collapsed)) }).await;
+            let entries = cx.background_spawn(async move { root.map(|root| file_tree::scan_all(&root)) }).await;
             this.update(cx, |this, cx| {
                 this.refresh_task = None;
                 if let Some(entries) = entries {
-                    this.entries = entries;
+                    this.set_tree(entries);
                 }
                 this.git_panel.update(cx, |panel, cx| panel.refresh(cx));
                 this.refresh_git(cx);
@@ -1382,10 +1390,37 @@ impl Workspace {
         self.refresh_again = false;
     }
 
+    /// The main document for `active`, as `build::find_main` finds it, kept
+    /// until the project changes on disk: menus and tab switches ask often.
+    fn main_document(&self, active: Option<&Path>) -> Option<PathBuf> {
+        let root = self.root.as_deref()?;
+        let key = active.map(Path::to_path_buf);
+        if let Some(found) = self.main_cache.borrow().get(&key) {
+            return found.clone();
+        }
+        let found = find_main(root, &self.config, active);
+        self.main_cache.borrow_mut().insert(key, found.clone());
+        found
+    }
+
+    /// Takes a new full scan of the project.
+    fn set_tree(&mut self, all: Vec<TreeEntry>) {
+        self.main_cache.get_mut().clear();
+        self.all_entries = all;
+        self.entries = file_tree::visible(&self.all_entries, &self.collapsed);
+    }
+
+    /// Shows the tree again after folders opened or closed. No disk: the
+    /// watcher keeps `all_entries` current.
+    fn show_tree(&mut self, cx: &mut Context<Self>) {
+        self.entries = file_tree::visible(&self.all_entries, &self.collapsed);
+        cx.notify();
+    }
+
     fn refresh_from_disk(&mut self, cx: &mut Context<Self>) {
         self.cancel_refresh();
         if let Some(root) = &self.root {
-            self.entries = file_tree::scan(root, &self.collapsed);
+            self.set_tree(file_tree::scan_all(root));
         }
         for document in &self.documents {
             document.view.update(cx, |view, cx| view.reload_from_disk(cx));
@@ -1495,7 +1530,7 @@ impl Workspace {
             return;
         }
         let active = self.active_view().and_then(|view| view.read(cx).path.clone());
-        let main = self.root.as_deref().and_then(|root| find_main(root, &self.config, active.as_deref()));
+        let main = self.main_document(active.as_deref());
         let engine = self.engine.or_else(|| Engine::for_path(main.as_deref()?));
         let directory = main.as_deref().and_then(Path::parent).or(self.root.as_deref());
         let relative = directory.map_or_else(|| path.display().to_string(), |directory| relative_path(directory, &path));
@@ -2566,11 +2601,11 @@ impl Workspace {
         if self.markdown_view(cx).is_some() {
             return;
         }
-        let (Some(root), Some(last_main)) = (&self.root, &self.last_main) else {
+        let (Some(_), Some(last_main)) = (&self.root, &self.last_main) else {
             return;
         };
         let active = self.active_view().and_then(|view| view.read(cx).path.clone());
-        let main = build::find_main(root, &self.config, active.as_deref());
+        let main = self.main_document(active.as_deref());
         // Another file of the deck shows nothing of the frame on screen.
         let left_frame = self.frame_preview.is_some() && active.as_ref() != Some(last_main);
         if left_frame || main.is_some_and(|main| main != *last_main) {
@@ -2596,9 +2631,8 @@ impl Workspace {
     /// The document whose type View > Document type sets: the main file that
     /// the active one belongs to, with its text.
     fn typed_document(&self, cx: &App) -> Option<(PathBuf, String)> {
-        let root = self.root.as_deref()?;
         let active = self.active_view().and_then(|view| view.read(cx).path.clone());
-        let main = build::find_main(root, &self.config, active.as_deref())?;
+        let main = self.main_document(active.as_deref())?;
         let text = self.file_text(&main, cx)?;
         Some((main, text))
     }
@@ -3568,7 +3602,7 @@ impl Workspace {
             for ancestor in path.ancestors().skip(1) {
                 self.collapsed.remove(ancestor);
             }
-            self.refresh_from_disk(cx);
+            self.show_tree(cx);
         }
         self.focus_tree(window, cx);
     }
@@ -5038,6 +5072,7 @@ impl Workspace {
             Ok(()) => {
                 self.set_status(format!("{} is the main document", relative.display()), cx);
                 self.config.main = Some(relative);
+                self.main_cache.get_mut().clear();
                 self.recompile(cx);
             }
             Err(error) => self.set_status(format!("Cannot set the main document: {error}"), cx),
@@ -5236,7 +5271,7 @@ impl Workspace {
             if !self.collapsed.remove(&entry.path) {
                 self.collapsed.insert(entry.path);
             }
-            self.refresh_from_disk(cx);
+            self.show_tree(cx);
         }
     }
 
@@ -5257,7 +5292,7 @@ impl Workspace {
             self.tree_cursor = index;
         }
         self.collapsed.insert(folder);
-        self.refresh_from_disk(cx);
+        self.show_tree(cx);
         self.tree_scroll.scroll_to_item(self.tree_cursor, ScrollStrategy::Nearest);
     }
 
@@ -6207,7 +6242,7 @@ impl Workspace {
         // Typst and Markdown look next to the current file, LaTeX next to the main file.
         let main = match language {
             Language::Typst | Language::Markdown => active,
-            _ => self.root.as_deref().and_then(|root| find_main(root, &self.config, active.as_deref())),
+            _ => self.main_document(active.as_deref()),
         };
         let directory = main.as_deref().and_then(Path::parent).or(self.root.as_deref());
         let relative = directory.map_or_else(|| path.display().to_string(), |directory| relative_path(directory, path));
@@ -7067,7 +7102,7 @@ impl Workspace {
                             if !this.collapsed.remove(&path) {
                                 this.collapsed.insert(path.clone());
                             }
-                            this.refresh_from_disk(cx);
+                            this.show_tree(cx);
                         } else {
                             this.open_file(path.clone(), window, cx);
                         }
@@ -9336,7 +9371,7 @@ impl Workspace {
     fn build_directory(&self, cx: &App) -> Option<PathBuf> {
         let root = self.root.clone()?;
         let active = self.active_view().and_then(|view| view.read(cx).path.clone());
-        let main = self.last_main.clone().or_else(|| find_main(&root, &self.config, active.as_deref()));
+        let main = self.last_main.clone().or_else(|| self.main_document(active.as_deref()));
         let engine = self.config.engine.or_else(|| main.as_deref().and_then(Engine::for_path));
         let folder = match main {
             Some(main) if engine != Some(Engine::Typst) => main.parent().map_or_else(|| root.clone(), Path::to_path_buf),

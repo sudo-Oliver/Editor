@@ -20,6 +20,22 @@ pub struct TreeEntry {
 /// Lists the project, honoring `.gitignore`. Directories come before files, and
 /// children of collapsed directories are left out.
 pub fn scan(root: &Path, collapsed: &HashSet<PathBuf>) -> Vec<TreeEntry> {
+    visible(&scan_all(root), collapsed)
+}
+
+/// The entries of a full scan that show while `collapsed` folders are closed.
+/// Opening or closing a folder needs only this, no disk.
+pub fn visible(all: &[TreeEntry], collapsed: &HashSet<PathBuf>) -> Vec<TreeEntry> {
+    all.iter()
+        .filter(|entry| {
+            collapsed.is_empty() || !entry.path.ancestors().skip(1).any(|ancestor| collapsed.contains(ancestor))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Lists the whole project, collapsed folders included, in tree order.
+pub fn scan_all(root: &Path) -> Vec<TreeEntry> {
     let mut directories: Vec<TreeEntry> = Vec::new();
     let walker = WalkBuilder::new(root)
         .hidden(false)
@@ -48,15 +64,6 @@ pub fn scan(root: &Path, collapsed: &HashSet<PathBuf>) -> Vec<TreeEntry> {
     }
     directories.sort_by_cached_key(|entry| tree_key(entry, root));
     directories
-        .into_iter()
-        .filter(|entry| {
-            !entry
-                .path
-                .ancestors()
-                .skip(1)
-                .any(|ancestor| collapsed.contains(ancestor))
-        })
-        .collect()
 }
 
 /// Sorts per path component, so that each directory sits above its own children

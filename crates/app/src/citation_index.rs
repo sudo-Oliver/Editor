@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use build::find_main;
+
 use citations::{
     Severity,
     index::{self, CitationIndex, Inputs},
@@ -153,7 +153,7 @@ impl Workspace {
         self.citations_stale = false;
         let root = self.root.clone()?;
         let active = self.active_view().and_then(|view| view.read(cx).path.clone());
-        let main = find_main(&root, &self.config, active.as_deref());
+        let main = self.main_document(active.as_deref());
         let mut texts = HashMap::new();
         for document in &self.documents {
             let view = document.view.read(cx);

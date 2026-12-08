@@ -289,14 +289,7 @@ impl PdfView {
                     }
                 }));
             }
-            Err(error) => {
-                eprintln!("PDFium did not load: {error}");
-                view.error = Some(if cfg!(debug_assertions) {
-                    format!("{error} Run scripts/fetch-pdfium.sh.")
-                } else {
-                    "The PDF viewer is missing from this copy of the app. Install Editor again from the download page.".to_string()
-                });
-            }
+            Err(error) => view.error = Some(pdfium_missing(&error)),
         }
         view
     }
@@ -748,7 +741,13 @@ impl PdfView {
                 }
             }
             PdfEvent::Failed { generation, message } => {
-                if generation == self.generation {
+                // PDFium loads in the background; without it no PDF can open.
+                if let Some(error) = pdf::load_error() {
+                    if self.error.is_none() {
+                        self.error = Some(pdfium_missing(error));
+                        cx.notify();
+                    }
+                } else if generation == self.generation {
                     cx.emit(PdfViewEvent::Failed(message));
                 }
             }
@@ -1643,6 +1642,16 @@ fn slide_shaped(pages: &[(f32, f32)]) -> bool {
         && pages.iter().all(|&(width, height)| {
             height > 0. && [16. / 9., 16. / 10., 4. / 3.].iter().any(|ratio| ((width / height) / ratio - 1.).abs() < 0.02)
         })
+}
+
+/// What the PDF view says when PDFium did not load.
+fn pdfium_missing(error: &str) -> String {
+    eprintln!("PDFium did not load: {error}");
+    if cfg!(debug_assertions) {
+        format!("{error} Run scripts/fetch-pdfium.sh.")
+    } else {
+        "The PDF viewer is missing from this copy of the app. Install Editor again from the download page.".to_string()
+    }
 }
 
 #[cfg(test)]

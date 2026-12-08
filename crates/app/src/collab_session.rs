@@ -56,7 +56,10 @@ pub(super) struct CollabUi {
     comment: Option<CommentDraft>,
     /// Whether a new session shows up for others on the local network.
     visible_on_lan: bool,
-    lan: Option<(LanBrowser, Task<()>)>,
+    /// The search for sessions on this network while the join dialog is
+    /// open. No browser while it starts, or when it could not start, which is
+    /// then not tried again until the dialog opens again.
+    lan: Option<(Option<LanBrowser>, Task<()>)>,
     lan_sessions: Vec<LanSession>,
     error: Option<SharedString>,
 }
@@ -1263,16 +1266,28 @@ impl Workspace {
             return;
         }
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let Ok(browser) = LanBrowser::start(move || {
-            sender.send(()).ok();
-        }) else {
-            return;
-        };
+        // Binding the network takes a moment, never in a frame.
+        let started = cx.background_spawn(async move {
+            LanBrowser::start(move || {
+                sender.send(()).ok();
+            })
+        });
         let task = cx.spawn_in(window, async move |this, cx| {
+            let Ok(browser) = started.await else {
+                return;
+            };
+            let kept = this.update(cx, |this, _| {
+                if let Some((slot, _)) = &mut this.collab.lan {
+                    *slot = Some(browser);
+                }
+            });
+            if kept.is_err() {
+                return;
+            }
             while receiver.recv().await.is_some() {
                 while receiver.try_recv().is_ok() {}
                 let updated = this.update(cx, |this, cx| {
-                    if let Some((browser, _)) = &this.collab.lan {
+                    if let Some((Some(browser), _)) = &this.collab.lan {
                         this.collab.lan_sessions = browser.sessions();
                         cx.notify();
                     }
@@ -1282,7 +1297,7 @@ impl Workspace {
                 }
             }
         });
-        self.collab.lan = Some((browser, task));
+        self.collab.lan = Some((None, task));
     }
 
     pub(super) fn add_collab_entries(&self, menu: Menu, entries: &mut Vec<MenuEntry>) {

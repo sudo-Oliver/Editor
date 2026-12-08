@@ -83,6 +83,7 @@ fn main() {
     storage::migrate();
     std::thread::spawn(storage::sweep);
     toolchain::register_installed();
+    editor_core::Syntax::warm_up();
 
     // Files and folders from Finder, the Dock and the `editor` command arrive
     // here, at the start as well as while the app runs.
