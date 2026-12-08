@@ -45,3 +45,21 @@ Umsetzung in 5 Phasen, je eigener Commit, ein PR. Nach jeder Phase `cargo build`
 - Messungen vorher/nachher (Release, Instant-Logs temporär, danach entfernt): Start bis erstes Frame; Projekt öffnen (overleaf-sample + synthetisches 300-Seiten-Projekt); Speichern; Ordner auf/zu; Tastendruck-zu-Frame bei 13k-Zeilen-Datei; Divider-Drag.
 - Manuell durch User (ich steuere die App nicht fern, da User parallel arbeitet): tippen, speichern, bauen, Ordner auf/zu, Projekt öffnen, Hub-Vorschau, Collab-Dialog.
 - Binärgröße `target/release/editor` vorher/nachher.
+
+## Stand (2026-12-08, Branch `perf/reliability`)
+Neu auf aktuellem `main` umgesetzt, `perf/no-waiting` damit ersetzt:
+- Erledigt: Phase 1.3 (Ordner auf/zu filtert letzten Scan), 1.4 (PDFium ohne
+  Warten), 1.5 (`find_main` gecacht), 1.6 (Setup-Seite), 1.7 (Queries im
+  Thread), 1.8 nur `LanBrowser::start` im Hintergrund; Phase 2 eigene Saves
+  (`atomic::written_by_us`, 2 s), `TEMP_PREFIX` ignoriert, ein `git status`
+  pro Refresh; Menüs und Add-on-Kontext lesen das Dokument nicht mehr pro
+  Frame (`Workspace::doc_facts`, `relative_cache`); sha2 0.11.
+- Dazu Absturz-/Datenverlust-Fixes (Slidev `<!-->`, Completion nach Reload,
+  Add-on-Diff, `.gitignore`-Encoding, Kindprozesse immer abwarten, tlmgr
+  Prozessgruppe, Collab-Locks, SyncTeX nicht UTF-8).
+- Bewusst nicht: Speichern im Hintergrund (gemessen median 4.4 ms, max
+  22 ms; 14 Aufrufer, Konfliktdialog, Quit-Pfad: Risiko größer als Gewinn),
+  `strip = "symbols"` (Absturzberichte brauchen Symbole), `Session::host`
+  asynchron, Theme-Snapshot (Mikrosekunden), View-Caching, Soft-Wrap in
+  Häppchen, Listen-Virtualisierung, PDF-`content_size`, Marks per
+  `partition_point`, Dead Code (Phase 4).

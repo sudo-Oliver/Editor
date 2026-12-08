@@ -235,9 +235,12 @@ reviews with supervisors.
 
 ## Branches not merged
 
-- `perf/no-waiting`: five perf commits (disk, PDFium and network off the main
-  thread, drawing only what shows, one sha2, stripped release). Branched off
-  an old `main`; merging conflicts in 9 files. Worth porting piece by piece.
+- `perf/reliability` (2026-12-08): crash and data-loss fixes plus the safe
+  parts of `perf/no-waiting`, redone on current `main`; status in
+  [plans/performance-audit.md](plans/performance-audit.md). Not merged yet.
+- `perf/no-waiting`: superseded by `perf/reliability`; what it has beyond
+  that (background save, stripped release, view caching) was left out on
+  purpose.
 - `chore/release-without-apple`: publishing from the Mac without a Developer
   ID. Superseded by the release workflow, which builds unsigned on CI.
 
