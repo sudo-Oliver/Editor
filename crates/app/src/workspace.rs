@@ -472,6 +472,12 @@ pub struct Workspace {
     /// `find_main` per active file, which reads files to answer. Cleared
     /// whenever the project is read again or its settings change.
     main_cache: RefCell<HashMap<Option<PathBuf>, Option<PathBuf>>>,
+    /// What menus and the palette ask about the document on every frame, kept
+    /// until a text, the active file, the build or the project changes.
+    doc_facts: RefCell<Option<(FactsKey, DocFacts)>>,
+    /// `relative_to_project` per path: it resolves links on disk, and add-ons
+    /// ask on every frame. Cleared with `main_cache`.
+    relative_cache: RefCell<HashMap<PathBuf, String>>,
     collapsed: HashSet<PathBuf>,
     documents: Vec<OpenDocument>,
     active: Option<usize>,
@@ -727,6 +733,29 @@ pub struct Workspace {
     git: git_sync::GitUi,
 }
 
+/// What `DocFacts` were found from.
+#[derive(PartialEq)]
+struct FactsKey {
+    active: Option<PathBuf>,
+    main: Option<PathBuf>,
+    main_version: Option<u64>,
+    pdf_main: Option<PathBuf>,
+    pdf_version: Option<u64>,
+    engine: Option<Engine>,
+    pdf_is_deck: bool,
+}
+
+/// What menus and the palette show depends on.
+#[derive(Clone)]
+struct DocFacts {
+    /// The main document and whether it looks like a deck.
+    typed: Option<(PathBuf, bool)>,
+    /// See `Workspace::slide_dialect`.
+    dialect: Option<build::Dialect>,
+    /// Handout and script of the built deck.
+    variants: (bool, bool),
+}
+
 /// What a slide command does with the slide under the cursor.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlideOp {
@@ -878,6 +907,8 @@ impl Workspace {
             entries: Vec::new(),
             all_entries: Vec::new(),
             main_cache: RefCell::default(),
+            doc_facts: RefCell::default(),
+            relative_cache: RefCell::default(),
             collapsed: HashSet::new(),
             documents: Vec::new(),
             active: None,
@@ -1191,6 +1222,7 @@ impl Workspace {
         self.entries.clear();
         self.tree_input = None;
         self.root = None;
+        self.forget_main();
         self.git_branch = None;
         self.git_panel.update(cx, |panel, cx| panel.set_root(None, cx));
         self.addon_project_closed(cx);
@@ -1256,7 +1288,7 @@ impl Workspace {
         if !self.config.trigger_set && self.settings.compile_while_typing {
             self.config.trigger = Trigger::Type;
         }
-        self.main_cache.get_mut().clear();
+        self.forget_main();
 
         let first = ["main.tex", "main.typ", "README.md"]
             .iter()
@@ -1331,7 +1363,7 @@ impl Workspace {
                     // A save of ours to a file the tree knows leaves the tree
                     // and the open files as they are: no walk, no reading back.
                     Some(paths) if paths.iter().all(|path| this.in_tree(path)) => {
-                        this.main_cache.get_mut().clear();
+                        this.forget_main();
                         this.refresh_git_status(cx);
                         this.schedule_citations(cx);
                     }
@@ -1442,9 +1474,50 @@ impl Workspace {
         found
     }
 
+    /// Forgets what was found out about the documents, after the project
+    /// changed on disk or its settings changed.
+    fn forget_main(&mut self) {
+        self.main_cache.get_mut().clear();
+        self.doc_facts.get_mut().take();
+        self.relative_cache.get_mut().clear();
+    }
+
+    /// The version of `file` while it is open, which changes with every edit.
+    fn open_version(&self, file: &Path, cx: &App) -> Option<u64> {
+        self.documents.iter().map(|document| document.view.read(cx)).find(|view| view.path.as_deref() == Some(file)).map(|view| view.state.version())
+    }
+
+    /// See `DocFacts`. Reads the texts only when something they depend on changed.
+    fn doc_facts(&self, cx: &App) -> DocFacts {
+        let active = self.active_view().and_then(|view| view.read(cx).path.clone());
+        let main = self.main_document(active.as_deref());
+        let key = FactsKey {
+            main_version: main.as_deref().and_then(|main| self.open_version(main, cx)),
+            pdf_version: self.pdf_main.as_deref().and_then(|main| self.open_version(main, cx)),
+            pdf_main: self.pdf_main.clone(),
+            engine: self.engine,
+            pdf_is_deck: self.pdf_is_deck,
+            active,
+            main,
+        };
+        if let Some((cached, facts)) = &*self.doc_facts.borrow()
+            && *cached == key
+        {
+            return facts.clone();
+        }
+        let typed = key.main.as_ref().and_then(|main| Some((main.clone(), self.file_text(main, cx)?)));
+        let facts = DocFacts {
+            typed: typed.as_ref().map(|(main, text)| (main.clone(), build::is_deck(main, text))),
+            dialect: typed.as_ref().and_then(|(main, text)| self.dialect_of(key.active.as_deref()?, main, text)),
+            variants: self.deck_variants(typed.as_ref(), cx),
+        };
+        *self.doc_facts.borrow_mut() = Some((key, facts.clone()));
+        facts
+    }
+
     /// Takes a new full scan of the project.
     fn set_tree(&mut self, all: Vec<TreeEntry>) {
-        self.main_cache.get_mut().clear();
+        self.forget_main();
         self.all_entries = all;
         self.entries = file_tree::visible(&self.all_entries, &self.collapsed);
     }
@@ -2224,6 +2297,15 @@ impl Workspace {
     }
 
     fn relative_to_project(&self, path: &Path) -> String {
+        if let Some(relative) = self.relative_cache.borrow().get(path) {
+            return relative.clone();
+        }
+        let relative = self.resolve_relative(path);
+        self.relative_cache.borrow_mut().insert(path.to_path_buf(), relative.clone());
+        relative
+    }
+
+    fn resolve_relative(&self, path: &Path) -> String {
         let root = self.root.as_deref().and_then(|root| root.canonicalize().map(crate::platform::plain_path).ok());
         let real = path.canonicalize().map(crate::platform::plain_path).unwrap_or_else(|_| path.to_path_buf());
         root.and_then(|root| real.strip_prefix(root).ok().map(|inner| inner.display().to_string()))
@@ -2694,6 +2776,7 @@ impl Workspace {
         if let Some(mode) = mode {
             self.config.modes.insert(relative.clone(), mode);
         }
+        self.doc_facts.get_mut().take();
         let slides = build::deck_mode(&main, &text, mode);
         let how = if mode.is_some() { "" } else { " (automatic)" };
         let kind = if slides { "slides" } else { "text" };
@@ -2708,12 +2791,14 @@ impl Workspace {
     /// it is a deck and the active file is part of its source. `None` for
     /// everything else, which keeps slide commands away from papers.
     fn slide_dialect(&self, cx: &App) -> Option<build::Dialect> {
-        let (main, text) = self.typed_document(cx)?;
-        if !build::deck_mode(&main, &text, self.file_mode(&main)) {
+        self.doc_facts(cx).dialect
+    }
+
+    fn dialect_of(&self, active: &Path, main: &Path, text: &str) -> Option<build::Dialect> {
+        if !build::deck_mode(main, text, self.file_mode(main)) {
             return None;
         }
-        let dialect = build::slide_dialect(&main, &text)?;
-        let active = self.active_view()?.read(cx).path.clone()?;
+        let dialect = build::slide_dialect(main, text)?;
         let extension = active.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
         let source = match dialect {
             build::Dialect::Beamer => matches!(extension, "tex" | "ltx"),
@@ -4650,22 +4735,25 @@ impl Workspace {
     /// Beamer's handout of the deck, built beside it in the output folder
     /// from a file that sets the class option. The deck's source stays as it is.
     /// What the deck on screen can also be built as, besides itself.
-    fn deck_variants(&self, cx: &App) -> (bool, bool) {
+    /// Whether the built deck has a handout and a script, reusing `typed`
+    /// when it is the same file.
+    fn deck_variants(&self, typed: Option<&(PathBuf, String)>, cx: &App) -> (bool, bool) {
         let (Some(main), Some(engine)) = (self.pdf_main.as_deref(), self.engine) else {
             return (false, false);
         };
         if !self.pdf_is_deck {
             return (false, false);
         }
+        let text = || match typed {
+            Some((typed, text)) if typed == main => Some(text.clone()),
+            _ => self.file_text(main, cx),
+        };
         match engine {
-            Engine::PdfLatex | Engine::LuaLatex => {
-                let beamer = self.file_text(main, cx).is_some_and(|text| build::is_beamer(&text));
-                (true, beamer)
-            }
+            Engine::PdfLatex | Engine::LuaLatex => (true, text().is_some_and(|text| build::is_beamer(&text))),
             Engine::Slidev => (true, false),
             // A Typst deck says itself whether it reads `--input handout=true` or `mode=script`.
             Engine::Typst => {
-                let text = self.file_text(main, cx).unwrap_or_default();
+                let text = text().unwrap_or_default();
                 (build::typst_reads_input(main, &text, "handout"), build::typst_reads_input(main, &text, "mode"))
             }
             _ => (false, false),
@@ -5111,7 +5199,7 @@ impl Workspace {
             Ok(()) => {
                 self.set_status(format!("{} is the main document", relative.display()), cx);
                 self.config.main = Some(relative);
-                self.main_cache.get_mut().clear();
+                self.forget_main();
                 self.recompile(cx);
             }
             Err(error) => self.set_status(format!("Cannot set the main document: {error}"), cx),
@@ -6517,7 +6605,7 @@ impl Workspace {
         if menu == Menu::File
             && let Some(pdf) = entries.iter().position(|entry| entry.label == "PDF…")
         {
-            let (handout, script) = self.deck_variants(cx);
+            let (handout, script) = self.doc_facts(cx).variants;
             if script {
                 entries.insert(pdf + 1, entry("Script (PDF)…", "", |this, window, cx| this.download_script(window, cx)));
             }
@@ -6610,9 +6698,9 @@ impl Workspace {
                 if self.pdf_is_deck {
                     entries.push(entry("  Rehearse presentation", self.shortcut("rehearse_presentation"), |this, window, cx| this.rehearse_presentation(window, cx)));
                 }
-                if let Some((main, text)) = self.typed_document(cx) {
+                if let Some((main, deck)) = self.doc_facts(cx).typed {
                     let set = self.file_mode(&main);
-                    let guess = if build::is_deck(&main, &text) { "slides" } else { "text" };
+                    let guess = if deck { "slides" } else { "text" };
                     entries.extend([
                         menu_separator(),
                         menu_heading("Document type"),
