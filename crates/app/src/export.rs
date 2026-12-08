@@ -38,7 +38,16 @@ fn commit(temp: NamedTempFile, target: &Path) -> Result<(), String> {
 
 fn hash_file(path: &Path) -> io::Result<Vec<u8>> {
     let mut hasher = Sha256::new();
-    io::copy(&mut File::open(path)?, &mut hasher)?;
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok(hasher.finalize().to_vec())
 }
 
