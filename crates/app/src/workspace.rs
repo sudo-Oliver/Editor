@@ -837,6 +837,7 @@ impl Workspace {
                 this.refresh_in_background(cx);
                 this.refresh_diff_bases(cx);
             }
+            GitPanelEvent::Status(repository, status) => this.take_panel_status(repository, status, cx),
             GitPanelEvent::SignIn { host } => this.open_sign_in(host.clone(), window, cx),
             GitPanelEvent::Conflicts(files) => this.show_conflicts(files, window, cx),
             GitPanelEvent::ShowCommit { title, patch } => this.show_commit(title, patch, window, cx),
@@ -1291,13 +1292,19 @@ impl Workspace {
     }
 
     fn start_watching(&mut self, root: &Path, cx: &mut Context<Self>) {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
+        // The files a save of ours wrote, or none for a change by another program.
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Option<Vec<PathBuf>>>();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let Ok(event) = event else {
+                return;
+            };
             // Build output would otherwise wake the tree on every compile.
-            let relevant = event.is_ok_and(|event| event.paths.iter().any(|path| git_panel::is_watched_path(path)));
-            if relevant {
-                sender.send(()).ok();
+            let paths: Vec<PathBuf> = event.paths.into_iter().filter(|path| git_panel::is_watched_path(path)).collect();
+            if paths.is_empty() {
+                return;
             }
+            let ours = paths.iter().all(|path| crate::atomic::written_by_us(path));
+            sender.send(ours.then_some(paths)).ok();
         });
         let Ok(mut watcher) = watcher else {
             self.status = Some("File watching is unavailable.".into());
@@ -1311,14 +1318,47 @@ impl Workspace {
         self._watch_task = Some(cx.spawn(async move |this, cx| {
             // Sleeps until something changes, then takes what follows in the
             // same burst, such as a checkout, in one refresh.
-            while receiver.recv().await.is_some() {
+            while let Some(first) = receiver.recv().await {
                 cx.background_executor().timer(WATCH_SETTLE).await;
-                while receiver.try_recv().is_ok() {}
-                if this.update(cx, |this, cx| this.refresh_in_background(cx)).is_err() {
+                let mut ours = first;
+                while let Ok(more) = receiver.try_recv() {
+                    match (&mut ours, more) {
+                        (Some(paths), Some(more)) => paths.extend(more),
+                        _ => ours = None,
+                    }
+                }
+                let refreshed = this.update(cx, |this, cx| match ours {
+                    // A save of ours to a file the tree knows leaves the tree
+                    // and the open files as they are: no walk, no reading back.
+                    Some(paths) if paths.iter().all(|path| this.in_tree(path)) => {
+                        this.main_cache.get_mut().clear();
+                        this.refresh_git_status(cx);
+                        this.schedule_citations(cx);
+                    }
+                    _ => this.refresh_in_background(cx),
+                });
+                if refreshed.is_err() {
                     return;
                 }
             }
         }));
+    }
+
+    /// Whether the last scan of the project has this file.
+    /// Ignore files count as not in it, since they change what the tree shows.
+    fn in_tree(&self, path: &Path) -> bool {
+        let ignore_file = path.file_name().is_some_and(|name| name == ".gitignore" || name == ".ignore");
+        !ignore_file && self.all_entries.iter().any(|entry| !entry.is_dir && entry.path == path)
+    }
+
+    /// Reads the status once: through the git panel while it shows, which hands
+    /// it on to the tree, or else for the tree alone.
+    fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
+        if self.git_panel.read(cx).is_visible() {
+            self.git_panel.update(cx, |panel, cx| panel.refresh(cx));
+        } else {
+            self.refresh_git(cx);
+        }
     }
 
     /// For a change from outside. A big project takes a while to walk, which must
@@ -1371,8 +1411,7 @@ impl Workspace {
                 if let Some(entries) = entries {
                     this.set_tree(entries);
                 }
-                this.git_panel.update(cx, |panel, cx| panel.refresh(cx));
-                this.refresh_git(cx);
+                this.refresh_git_status(cx);
                 this.schedule_citations(cx);
                 cx.notify();
                 if std::mem::take(&mut this.refresh_again) {

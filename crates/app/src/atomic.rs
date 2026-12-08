@@ -2,10 +2,12 @@
 //! leaves the old file whole and never a cut-off one.
 
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Write},
-    path::Path,
-    time::{Duration, SystemTime},
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant, SystemTime},
 };
 
 use tempfile::NamedTempFile;
@@ -16,10 +18,27 @@ pub const TEMP_PREFIX: &str = ".export-";
 const TEMP_RANDOM_LENGTH: usize = 6;
 /// A temp file this old belongs to no write that is still running.
 const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
+/// How long a write of ours still explains a change the file watcher reports.
+const OWN_WRITE_WINDOW: Duration = Duration::from_secs(2);
+
+/// Files this process wrote lately, so that the watcher can tell our saves from
+/// changes by other programs.
+static RECENT: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Mutex::default);
+
+/// Whether `path` is a file this process wrote a moment ago.
+pub fn written_by_us(path: &Path) -> bool {
+    let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+    recent.retain(|_, written| written.elapsed() < OWN_WRITE_WINDOW);
+    if recent.is_empty() {
+        return false;
+    }
+    recent.contains_key(path) || fs::canonicalize(path).is_ok_and(|path| recent.contains_key(&path))
+}
 
 pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
     // A link stays a link, and the file behind it changes.
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    RECENT.lock().unwrap_or_else(PoisonError::into_inner).insert(target.clone(), Instant::now());
     // Renaming would replace a read-only file without asking.
     if fs::metadata(&target).is_ok_and(|metadata| metadata.permissions().readonly()) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the file is read-only"));
@@ -108,6 +127,17 @@ pub fn sweep(folder: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_of_ours_is_known_for_a_moment() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("main.tex");
+        let other = folder.path().join("other.tex");
+        fs::write(&other, "x").unwrap();
+        write(&path, b"text").unwrap();
+        assert!(written_by_us(&path));
+        assert!(!written_by_us(&other));
+    }
 
     fn names(folder: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
