@@ -49,7 +49,7 @@ use crate::{
     markdown_preview::{MarkdownPreview, MarkdownPreviewEvent},
     pdf_view::{PdfView, PdfViewEvent, ZOOM_STEP},
     presenter::{self, Talk, TalkEvent, TalkWindow},
-    nvim_themes, package_commands,
+    nvim_themes, package_commands, platform,
     picker::{self, FontSlot, Picker, PickerItem, PickerKind},
     package_check::{self, PackageHint},
     problem_report,
@@ -213,6 +213,7 @@ struct PresentState {
     /// The exit button shows while the mouse moves, and not over the slides otherwise.
     controls_shown: bool,
     hide_controls_task: Option<Task<()>>,
+    _awake: platform::KeepAwake,
 }
 
 /// How long the exit button of a talk stays after the mouse stops.
@@ -224,6 +225,7 @@ struct TalkState {
     windows: Vec<gpui::WindowHandle<TalkWindow>>,
     /// The deck the talk shows, to remember its last slide.
     document: Option<PathBuf>,
+    _awake: platform::KeepAwake,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -311,6 +313,61 @@ fn menu_heading(label: &str) -> MenuEntry {
 fn menu_separator() -> MenuEntry {
     MenuEntry { kind: MenuEntryKind::Separator, ..entry("", "", |_, _, _| {}) }
 }
+
+/// `Settings::slides_screen` for the editor's screen alone.
+const THIS_SCREEN: &str = "this";
+
+/// A key for a screen that stays the same when it is plugged in again.
+fn display_key(display: &dyn gpui::PlatformDisplay) -> String {
+    display.uuid().map_or_else(|_| format!("display-{}", u64::from(display.id())), |uuid| uuid.to_string())
+}
+
+/// What people call each screen: the name the device gives itself, how it is
+/// plugged in where known, and where it stands when two share a name.
+fn screen_labels(screens: &[(platform::Screen, (f32, f32))]) -> Vec<String> {
+    let names: Vec<String> = screens
+        .iter()
+        .map(|(screen, _)| {
+            let name = match (&screen.name, screen.builtin) {
+                (_, Some(true)) if cfg!(target_os = "macos") => "This Mac's screen".to_string(),
+                (Some(name), _) => name.clone(),
+                (None, Some(true)) => "Built-in screen".to_string(),
+                (None, _) => "External screen".to_string(),
+            };
+            match screen.connection {
+                Some(connection) => format!("{name} ({connection})"),
+                None => name,
+            }
+        })
+        .collect();
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let mut twins: Vec<usize> = (0..names.len()).filter(|other| names[*other] == *name).collect();
+            if twins.len() < 2 {
+                return name.clone();
+            }
+            let origin = |index: usize| screens[index].1;
+            let side_by_side = twins.iter().any(|other| origin(*other).0 != origin(twins[0]).0);
+            twins.sort_by(|a, b| {
+                let (a, b) = (origin(*a), origin(*b));
+                if side_by_side { a.0.total_cmp(&b.0) } else { a.1.total_cmp(&b.1) }
+            });
+            let place = twins.iter().position(|other| *other == index).unwrap_or(0);
+            let where_ = match (twins.len(), place, side_by_side) {
+                (2, 0, true) => "left".to_string(),
+                (2, _, true) => "right".to_string(),
+                (2, 0, false) => "top".to_string(),
+                (2, _, false) => "bottom".to_string(),
+                (_, place, true) => format!("{} from the left", place + 1),
+                (_, place, false) => format!("{} from the top", place + 1),
+            };
+            format!("{name}, {where_}")
+        })
+        .collect()
+}
+
 
 struct PdfSnapshot {
     root: PathBuf,
@@ -3805,7 +3862,8 @@ impl Workspace {
         let resume = self.pdf_main.as_deref().and_then(presenter::remembered_slide).filter(|page| *page > 0 && *page < count);
         let page = resume.unwrap_or_else(|| self.pdf.read(cx).current_page().min(count.saturating_sub(1)));
         if let Some(page) = resume {
-            self.set_status(format!("Resumed at slide {}. Home goes to the first slide.", page + 1), cx);
+            let (slide, ..) = presenter::slide_of(&self.slide_notes(cx).frames, page, count);
+            self.set_status(format!("Resumed at slide {slide}. Home goes to the first slide."), cx);
         }
         if self.open_talk(page, rehearse, window, cx) {
             return;
@@ -3814,8 +3872,10 @@ impl Workspace {
         if entered_fullscreen {
             window.toggle_fullscreen();
         }
-        self.presenting = Some(PresentState { entered_fullscreen, controls_shown: false, hide_controls_task: None });
+        self.presenting = Some(PresentState { entered_fullscreen, controls_shown: false, hide_controls_task: None, _awake: platform::KeepAwake::new() });
+        let frames = self.slide_notes(cx).frames;
         self.pdf.update(cx, |pdf, cx| {
+            pdf.set_frames(frames);
             pdf.set_presenting(true, cx);
             pdf.go_to_page(page, cx);
         });
@@ -3835,30 +3895,69 @@ impl Workspace {
         let Some(pdf) = self.last_pdf.clone() else {
             return false;
         };
+        let choice = self.settings.slides_screen.clone();
+        if !rehearse && choice.as_deref() == Some(THIS_SCREEN) {
+            return false;
+        }
         let here = window.display(cx).map(|display| display.id());
-        let presenter_display = displays.iter().find(|display| Some(display.id()) == here).unwrap_or(&displays[0]).clone();
-        let audience_display = displays.iter().find(|display| display.id() != presenter_display.id()).cloned();
+        let mut presenter_display = displays.iter().find(|display| Some(display.id()) == here).unwrap_or(&displays[0]).clone();
+        let screens = platform::screens();
+        let builtin = |display: &Rc<dyn gpui::PlatformDisplay>| screens.iter().find(|(id, _)| *id == u64::from(display.id())).and_then(|(_, screen)| screen.builtin);
+        let mut chosen = choice.as_deref().and_then(|key| displays.iter().find(|display| display_key(display.as_ref()) == key).cloned());
+        if choice.is_some() && chosen.is_none() && !rehearse {
+            self.set_status("The screen chosen for the slides is not connected. They show on another screen.", cx);
+        }
+        // Automatic: the slides go to a plugged-in screen, also when the
+        // editor sits on it, the one beside the editor first.
+        if chosen.is_none() {
+            let external = |display: &&Rc<dyn gpui::PlatformDisplay>| builtin(display) == Some(false);
+            chosen = displays.iter().filter(external).find(|display| display.id() != presenter_display.id()).or_else(|| displays.iter().find(external)).cloned();
+        }
+        // The slides on the editor's own screen send the speaker to another one.
+        let audience_display = match chosen {
+            Some(audience) if audience.id() == presenter_display.id() => {
+                // The computer's own screen for the speaker, if it has one.
+                let others = || displays.iter().filter(|display| display.id() != audience.id());
+                let Some(other) = others().find(|display| builtin(display) == Some(true)).or_else(|| others().next()).cloned() else {
+                    return false;
+                };
+                presenter_display = other;
+                Some(audience)
+            }
+            Some(audience) => Some(audience),
+            None => displays.iter().find(|display| display.id() != presenter_display.id()).cloned(),
+        };
         let screens: Vec<_> = match (rehearse, audience_display) {
             (true, _) => vec![(presenter_display, true)],
             (false, Some(audience)) => vec![(audience, false), (presenter_display, true)],
             (false, None) => return false,
         };
-        let notes = self.slide_notes(cx);
+        let slides = self.slide_notes(cx);
         let document = self.pdf_main.clone();
-        let talk = cx.new(|cx| Talk::new(pdf, page, notes, document, cx));
+        let talk = cx.new(|cx| Talk::new(pdf, page, slides, document, cx));
         let workspace = cx.entity().downgrade();
         let mut windows = Vec::new();
         // The audience first, so that the speaker's window ends up in front with the keys.
         for (display, presenter) in screens {
+            // The Mac's own full screen fails for a window without a title
+            // bar and leaves the menu bar over the slide. A borderless window
+            // over the whole screen, menu bar and notch included, does not.
+            let bounds = if cfg!(target_os = "macos") { gpui::WindowBounds::Windowed(display.bounds()) } else { gpui::WindowBounds::Fullscreen(display.bounds()) };
             let options = gpui::WindowOptions {
                 display_id: Some(display.id()),
-                window_bounds: Some(gpui::WindowBounds::Fullscreen(display.bounds())),
+                window_bounds: Some(bounds),
                 titlebar: None,
                 focus: presenter,
                 ..Default::default()
             };
             let (talk, workspace) = (talk.clone(), workspace.clone());
-            match cx.open_window(options, move |window, cx| cx.new(|cx| TalkWindow::new(talk, presenter, workspace, window, cx))) {
+            let opened = cx.open_window(options, move |window, cx| {
+                if cfg!(target_os = "macos") {
+                    window.toggle_simple_fullscreen();
+                }
+                cx.new(|cx| TalkWindow::new(talk, presenter, workspace, window, cx))
+            });
+            match opened {
                 Ok(handle) => windows.push(handle),
                 Err(error) => {
                     for handle in windows {
@@ -3887,7 +3986,7 @@ impl Workspace {
                 });
             }
         });
-        self.talk = Some(TalkState { talk, windows, document: self.pdf_main.clone(), _subscriptions: vec![turned, closed] });
+        self.talk = Some(TalkState { talk, windows, document: self.pdf_main.clone(), _awake: platform::KeepAwake::new(), _subscriptions: vec![turned, closed] });
         cx.notify();
         true
     }
@@ -3929,8 +4028,8 @@ impl Workspace {
             return;
         };
         let talk = state.talk.clone();
-        let notes = self.slide_notes(cx);
-        talk.update(cx, |talk, cx| talk.reload(pdf, notes, cx));
+        let slides = self.slide_notes(cx);
+        talk.update(cx, |talk, cx| talk.reload(pdf, slides, cx));
     }
 
     /// The text of a file, from its open document when it has one.
@@ -4008,28 +4107,38 @@ impl Workspace {
         self.follow_cursor(cx);
     }
 
-    /// The speaker's notes of each slide: `\note` from the frames SyncTeX
-    /// puts on the page, or the notes of the Typst slides.
-    fn slide_notes(&self, cx: &App) -> Vec<String> {
+    /// The speaker's notes of each page and the slide each page belongs to:
+    /// `\note` and the frame SyncTeX puts on the page, so that the overlays
+    /// of one frame count as one slide, as Beamer counts them; the notes of
+    /// Typst slides; Slidev's slides.
+    fn slide_notes(&self, cx: &App) -> presenter::Slides {
         let Some(main) = &self.pdf_main else {
-            return Vec::new();
+            return presenter::Slides::default();
         };
         let text_of = |file: &Path| {
             let open = self.documents.iter().map(|document| document.view.read(cx)).find(|view| view.path.as_deref() == Some(file));
             open.map(|view| view.state.buffer().to_string()).or_else(|| std::fs::read_to_string(file).ok())
         };
         if main.extension().is_some_and(|extension| extension == "typ") {
-            return text_of(main).map(|text| build::notes::typst_notes(&text)).unwrap_or_default();
+            let notes = text_of(main).map(|text| build::notes::typst_notes(&text)).unwrap_or_default();
+            return presenter::Slides { notes, frames: Vec::new() };
         }
         if self.engine == Some(Engine::Slidev) {
-            return self.slidev.as_ref().map(|map| map.pages.iter().map(|&slide| map.slides[slide].note.clone()).collect()).unwrap_or_default();
+            return self
+                .slidev
+                .as_ref()
+                .map(|map| presenter::Slides {
+                    notes: map.pages.iter().map(|&slide| map.slides[slide].note.clone()).collect(),
+                    frames: map.pages.clone(),
+                })
+                .unwrap_or_default();
         }
         let Some(synctex) = &self.synctex else {
-            return Vec::new();
+            return presenter::Slides::default();
         };
         let count = self.pdf.read(cx).page_count();
         let mut texts: HashMap<PathBuf, Option<String>> = HashMap::new();
-        (0..count)
+        let pages: Vec<(Option<(PathBuf, usize)>, String)> = (0..count)
             .map(|page| {
                 for location in synctex.lines_on(page) {
                     let text = texts.entry(location.file.clone()).or_insert_with(|| text_of(&location.file));
@@ -4037,12 +4146,13 @@ impl Workspace {
                         continue;
                     };
                     if let Some(frame) = build::frame_in(text, location.line.saturating_sub(1)) {
-                        return build::notes::latex_notes(text, frame);
+                        return (Some((location.file.clone(), frame.first)), build::notes::latex_notes(text, frame));
                     }
                 }
-                String::new()
+                (None, String::new())
             })
-            .collect()
+            .collect();
+        presenter::Slides::from_pages(pages)
     }
 
     /// B or W while presenting on one screen.
@@ -6698,6 +6808,11 @@ impl Workspace {
                 if self.pdf_is_deck {
                     entries.push(entry("  Rehearse presentation", self.shortcut("rehearse_presentation"), |this, window, cx| this.rehearse_presentation(window, cx)));
                 }
+                // With a second screen, where the slides go.
+                if cx.displays().len() > 1 {
+                    entries.push(menu_separator());
+                    entries.extend(self.screen_entries(cx));
+                }
                 if let Some((main, deck)) = self.doc_facts(cx).typed {
                     let set = self.file_mode(&main);
                     let guess = if deck { "slides" } else { "text" };
@@ -6790,6 +6905,53 @@ impl Workspace {
                 ]
             }
         }
+    }
+
+    /// The choice of the screen for the slides, as menu entries.
+    /// The choice of the screen for the slides, as menu entries. Screens are
+    /// named by how people know them: the computer's own and the one plugged
+    /// in, whatever it is (monitor, projector, TV).
+    fn screen_entries(&self, cx: &App) -> Vec<MenuEntry> {
+        let check = |on: bool, label: &str| format!("{} {label}", if on { "✓" } else { "  " });
+        let choice = self.settings.slides_screen.clone();
+        let screens = platform::screens();
+        let displays: Vec<_> = cx
+            .displays()
+            .into_iter()
+            .map(|display| {
+                let screen = screens.iter().find(|(id, _)| *id == u64::from(display.id())).map(|(_, screen)| screen.clone()).unwrap_or_default();
+                let origin = display.bounds().origin;
+                (display_key(display.as_ref()), screen, (f32::from(origin.x), f32::from(origin.y)))
+            })
+            .collect();
+        let labels = screen_labels(&displays.iter().map(|(_, screen, origin)| (screen.clone(), *origin)).collect::<Vec<_>>());
+        let external: Vec<_> = displays.iter().zip(&labels).filter(|((_, screen, _), _)| screen.builtin != Some(true)).collect();
+        let automatic = match external.as_slice() {
+            [(_, label)] => format!("Automatic: {label}"),
+            _ if displays.iter().any(|(_, screen, _)| screen.builtin.is_some()) => "Automatic: a plugged-in screen".to_string(),
+            _ => "Automatic: another screen".to_string(),
+        };
+        let own = if cfg!(target_os = "macos") { "Only this Mac's screen" } else { "Only the editor's screen" };
+        let mut entries = vec![
+            menu_heading("Show the slides on"),
+            entry(check(choice.is_none(), &automatic), "", |this, window, cx| this.set_slides_screen(None, window, cx)),
+            entry(check(choice.as_deref() == Some(THIS_SCREEN), own), "", |this, window, cx| {
+                this.set_slides_screen(Some(THIS_SCREEN.to_string()), window, cx)
+            }),
+        ];
+        // Two or more plugged in, such as a monitor and a projector: each by name.
+        if external.len() > 1 {
+            for ((key, _, _), label) in external {
+                let key = key.clone();
+                let chosen = choice.as_deref() == Some(key.as_str());
+                entries.push(entry(check(chosen, label), "", move |this, window, cx| this.set_slides_screen(Some(key.clone()), window, cx)));
+            }
+        }
+        entries
+    }
+
+    fn set_slides_screen(&mut self, screen: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_settings(|settings| settings.slides_screen = screen, window, cx);
     }
 
     // Rendering helpers
@@ -11189,4 +11351,38 @@ mod tests {
 struct SlidevMap {
     slides: Vec<build::slidev::Slide>,
     pages: Vec<usize>,
+}
+
+#[cfg(test)]
+mod screen_label_tests {
+    use super::screen_labels;
+    use crate::platform::Screen;
+
+    fn screen(name: &str, builtin: bool, connection: Option<&'static str>) -> Screen {
+        Screen { builtin: Some(builtin), name: Some(name.to_string()), connection }
+    }
+
+    #[test]
+    fn screens_go_by_their_own_names() {
+        let labels = screen_labels(&[
+            (screen("Color LCD", true, None), (0., 0.)),
+            (screen("DELL U2720Q", false, Some("HDMI")), (1800., 0.)),
+            (screen("EPSON PJ", false, None), (-1920., 0.)),
+            (Screen::default(), (0., -1080.)),
+        ]);
+        let own = if cfg!(target_os = "macos") { "This Mac's screen" } else { "Color LCD" };
+        assert_eq!(labels, [own, "DELL U2720Q (HDMI)", "EPSON PJ", "External screen"]);
+    }
+
+    #[test]
+    fn twins_are_told_apart_by_place() {
+        let labels = screen_labels(&[
+            (screen("LG", false, None), (1920., 0.)),
+            (screen("LG", false, None), (0., 0.)),
+            (screen("LG", false, None), (3840., 0.)),
+            (screen("BenQ", false, None), (0., 1080.)),
+            (screen("BenQ", false, None), (0., -1080.)),
+        ]);
+        assert_eq!(labels, ["LG, 2 from the left", "LG, 1 from the left", "LG, 3 from the left", "BenQ, bottom", "BenQ, top"]);
+    }
 }

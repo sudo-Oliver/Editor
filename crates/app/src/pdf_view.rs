@@ -219,6 +219,9 @@ pub struct PdfView {
     overview_reveal: bool,
     /// The digits of a slide number to go to.
     typed: String,
+    /// The slide of each page in a talk, where a frame's overlays are one
+    /// slide; empty when every page is one.
+    frames: Vec<usize>,
 }
 
 impl EventEmitter<PdfViewEvent> for PdfView {}
@@ -277,6 +280,7 @@ impl PdfView {
             overview: None,
             overview_reveal: false,
             typed: String::new(),
+            frames: Vec::new(),
         };
         match PdfWorker::spawn(&library_directory()) {
             Ok((worker, mut events)) => {
@@ -488,6 +492,24 @@ impl PdfView {
         }
     }
 
+    /// Which slide each page is, so that a typed number goes to a slide as
+    /// the deck numbers it, not to a page.
+    pub fn set_frames(&mut self, frames: Vec<usize>) {
+        self.frames = frames;
+    }
+
+    /// The first page of the slide numbered `number` from 1, or that page
+    /// when the slides are not known.
+    fn first_page_of_slide(&self, number: usize) -> usize {
+        let last = self.pages.len().saturating_sub(1);
+        if self.frames.len() == self.pages.len() && !self.frames.is_empty() {
+            let wanted = number.max(1) - 1;
+            let wanted = wanted.min(*self.frames.last().unwrap_or(&0));
+            return self.frames.iter().position(|&frame| frame >= wanted).unwrap_or(last);
+        }
+        number.clamp(1, self.pages.len().max(1)) - 1
+    }
+
     /// Beamer's notes on a second screen give pages twice as wide as a slide.
     pub fn notes_beside(&self) -> bool {
         self.pages.first().is_some_and(|(width, height)| notes_page(*width, *height))
@@ -601,7 +623,8 @@ impl PdfView {
                 self.close_overview(true, cx);
             } else if let Ok(number) = self.typed.parse::<usize>() {
                 self.typed.clear();
-                self.show_slide(number.clamp(1, self.pages.len().max(1)) - 1, cx);
+                let page = self.first_page_of_slide(number);
+                self.show_slide(page, cx);
                 cx.notify();
             }
             cx.stop_propagation();

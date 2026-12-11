@@ -28,6 +28,50 @@ pub const WHITE: u32 = 0xffffffff;
 /// How many documents remember the slide their last talk ended on.
 const REMEMBERED_TALKS: usize = 200;
 
+/// What a talk knows of each page of the deck.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Slides {
+    /// The speaker's notes of each page.
+    pub notes: Vec<String>,
+    /// The slide each page belongs to, counted from 0: the overlays of a
+    /// Beamer frame are one slide. Empty when every page is a slide.
+    pub frames: Vec<usize>,
+}
+
+impl Slides {
+    /// Pages of the same frame in a row are one slide; a page whose frame is
+    /// unknown is a slide of its own.
+    pub fn from_pages<K: PartialEq>(pages: Vec<(Option<K>, String)>) -> Self {
+        let mut frames = Vec::with_capacity(pages.len());
+        let mut notes = Vec::with_capacity(pages.len());
+        let mut previous: Option<K> = None;
+        for (frame, note) in pages {
+            let same = frame.is_some() && frame == previous;
+            let slide = match frames.last() {
+                Some(&last) if same => last,
+                Some(&last) => last + 1,
+                None => 0,
+            };
+            frames.push(slide);
+            notes.push(note);
+            previous = frame;
+        }
+        Self { notes, frames }
+    }
+}
+
+/// Which slide a page is and which of its steps, both counted from 1, with
+/// how many slides there are and how many steps this slide has.
+pub fn slide_of(frames: &[usize], page: usize, pages: usize) -> (usize, usize, usize, usize) {
+    if frames.len() != pages || page >= pages {
+        return (page + 1, pages, 1, 1);
+    }
+    let slide = frames[page];
+    let first = frames.iter().position(|&frame| frame == slide).unwrap_or(page);
+    let steps = frames.iter().filter(|&&frame| frame == slide).count();
+    (slide + 1, frames.last().map_or(pages, |last| last + 1), page - first + 1, steps)
+}
+
 pub enum TalkEvent {
     /// The talk went to this slide.
     Turned(usize),
@@ -42,7 +86,7 @@ pub struct Talk {
     /// The slide as the audience sees it.
     screen: Entity<PdfView>,
     page: usize,
-    notes: Vec<String>,
+    slides: Slides,
     started: Instant,
     /// How long the talk may take, kept per document; `None` for no countdown.
     target: Option<u32>,
@@ -54,10 +98,11 @@ pub struct Talk {
 impl EventEmitter<TalkEvent> for Talk {}
 
 impl Talk {
-    pub fn new(pdf: PathBuf, page: usize, notes: Vec<String>, document: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+    pub fn new(pdf: PathBuf, page: usize, slides: Slides, document: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let view = |passive: bool, half: Half, page: usize, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut view = PdfView::new(cx);
+                view.set_frames(slides.frames.clone());
                 view.set_passive(passive);
                 view.set_presenting(true, cx);
                 view.set_half(half, cx);
@@ -79,7 +124,7 @@ impl Talk {
         };
         let subscriptions = vec![follow(&current, screen.clone(), cx), follow(&screen, current.clone(), cx)];
         let target = document.as_deref().and_then(remembered_minutes);
-        Self { current, next, notes_page, screen, page, notes, started: Instant::now(), target, document, blank: None, _subscriptions: subscriptions }
+        Self { current, next, notes_page, screen, page, slides, started: Instant::now(), target, document, blank: None, _subscriptions: subscriptions }
     }
 
     pub fn page(&self) -> usize {
@@ -98,11 +143,14 @@ impl Talk {
     }
 
     /// A new build of the deck while the talk goes on.
-    pub fn reload(&mut self, pdf: PathBuf, notes: Vec<String>, cx: &mut Context<Self>) {
+    pub fn reload(&mut self, pdf: PathBuf, slides: Slides, cx: &mut Context<Self>) {
         for view in [&self.current, &self.next, &self.notes_page, &self.screen] {
-            view.update(cx, |view, cx| view.load_file(pdf.clone(), cx));
+            view.update(cx, |view, cx| {
+                view.set_frames(slides.frames.clone());
+                view.load_file(pdf.clone(), cx);
+            });
         }
-        self.notes = notes;
+        self.slides = slides;
         cx.notify();
     }
 
@@ -136,12 +184,24 @@ pub struct TalkWindow {
     presenter: bool,
     workspace: WeakEntity<Workspace>,
     _tick: Task<()>,
-    _observe: Subscription,
+    _observe: Vec<Subscription>,
 }
 
 impl TalkWindow {
     pub fn new(talk: Entity<Talk>, presenter: bool, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(&talk, |_, _, cx| cx.notify());
+        // The speaker's slide toggles the laser on its own: its chip shows at once.
+        let current = talk.read(cx).current.clone();
+        let mut laser = current.read(cx).laser_mode();
+        let observe = vec![
+            cx.observe(&talk, |_, _, cx| cx.notify()),
+            cx.observe(&current, move |_, current, cx| {
+                let now = current.read(cx).laser_mode();
+                if now != laser {
+                    laser = now;
+                    cx.notify();
+                }
+            }),
+        ];
         // The clock and the time spoken: one redraw a second, and only while the talk lasts.
         let tick = cx.spawn(async move |this, cx| {
             loop {
@@ -218,7 +278,8 @@ impl TalkWindow {
             .child(text)
         });
         let (hour, minute) = platform::clock();
-        let notes = talk.notes.get(page).cloned().unwrap_or_default();
+        let notes = talk.slides.notes.get(page).cloned().unwrap_or_default();
+        let (slide, slides, step, steps) = slide_of(&talk.slides.frames, page, count);
         let last = page + 1 >= count;
         let blank = talk.blank;
         let label = |text: &'static str| div().text_size(px(13.)).text_color(rgba(MUTED)).child(text);
@@ -275,7 +336,8 @@ impl TalkWindow {
                         elapsed % 60
                     )))
                     .children(countdown)
-                    .child(format!("Slide {} of {count}", page + 1))
+                    .child(format!("Slide {slide} of {slides}"))
+                    .when(steps > 1, |element| element.child(div().text_color(rgba(MUTED)).child(format!("Step {step} of {steps}"))))
                     .when(blank == Some(BLACK), |element| element.child(chip("Black screen")))
                     .when(blank == Some(WHITE), |element| element.child(chip("White screen")))
                     .when(laser, |element| element.child(chip("Laser pointer")))
@@ -436,6 +498,17 @@ fn remember(document: &Path, page: usize, minutes: Option<u32>) {
 #[cfg(test)]
 mod countdown_tests {
     use super::*;
+
+    #[test]
+    fn overlays_of_a_frame_are_one_slide() {
+        let pages = vec![(Some(1), String::new()), (Some(5), "a".into()), (Some(5), "a".into()), (None, String::new()), (None, String::new()), (Some(9), String::new())];
+        let slides = Slides::from_pages(pages);
+        assert_eq!(slides.frames, vec![0, 1, 1, 2, 3, 4]);
+        assert_eq!(slide_of(&slides.frames, 2, 6), (2, 5, 2, 2));
+        assert_eq!(slide_of(&slides.frames, 0, 6), (1, 5, 1, 1));
+        // Without frames every page is a slide.
+        assert_eq!(slide_of(&[], 3, 6), (4, 6, 1, 1));
+    }
 
     #[test]
     fn countdown_turns_amber_then_red() {

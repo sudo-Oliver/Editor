@@ -59,6 +59,9 @@ pub struct Settings {
     pub editor_font_size: Option<u32>,
     /// The outline of a deck lists its slides by title, without pictures.
     pub slide_list: bool,
+    /// Where a talk shows the slides: none for a plugged-in screen when there
+    /// is one, `this` for the editor's screen alone.
+    pub slides_screen: Option<String>,
 }
 
 impl Default for Settings {
@@ -89,6 +92,7 @@ impl Default for Settings {
             editor_font: None,
             ui_font: None,
             editor_font_size: None,
+            slides_screen: None,
         }
     }
 }
@@ -162,7 +166,7 @@ mod tests {
     fn settings_survive_a_restart() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("nested").join("settings.toml");
-        let settings = Settings { vim_mode: true, smooth_cursor: false, auto_scroll_pdf: true, auto_suggestions: false, package_hints: false, theme: Some("vesper".to_string()), show_breadcrumbs: false, show_tabs: false, collab_name: "Ada".to_string(), git_background_sync: false, trusted_git_roots: vec![PathBuf::from("/a")], compile_while_typing: true, first_run_done: true, tour_done: true, tour_seen: vec!["files".to_string()], move_declined: true, hub_cards: false, use_homebrew: false, paper_mode: true, ruled_lines: true, paper_dark: true, editor_font: Some("Fira Code".to_string()), ui_font: None, editor_font_size: Some(14), slide_list: true };
+        let settings = Settings { vim_mode: true, smooth_cursor: false, auto_scroll_pdf: true, auto_suggestions: false, package_hints: false, theme: Some("vesper".to_string()), show_breadcrumbs: false, show_tabs: false, collab_name: "Ada".to_string(), git_background_sync: false, trusted_git_roots: vec![PathBuf::from("/a")], compile_while_typing: true, first_run_done: true, tour_done: true, tour_seen: vec!["files".to_string()], move_declined: true, hub_cards: false, use_homebrew: false, paper_mode: true, ruled_lines: true, paper_dark: true, editor_font: Some("Fira Code".to_string()), ui_font: None, editor_font_size: Some(14), slide_list: true, slides_screen: Some("this".to_string()) };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), settings);
     }
@@ -172,6 +176,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.toml");
         std::fs::write(&path, "vim_mode = true").unwrap();
-        assert_eq!(Settings::load(&path), Settings { vim_mode: true, smooth_cursor: true, auto_scroll_pdf: false, auto_suggestions: true, package_hints: true, theme: None, show_breadcrumbs: true, show_tabs: true, collab_name: String::new(), git_background_sync: true, trusted_git_roots: Vec::new(), compile_while_typing: false, first_run_done: false, tour_done: false, tour_seen: Vec::new(), move_declined: false, hub_cards: true, use_homebrew: true, paper_mode: false, ruled_lines: false, paper_dark: false, editor_font: None, ui_font: None, editor_font_size: None, slide_list: false });
+        assert_eq!(Settings::load(&path), Settings { vim_mode: true, smooth_cursor: true, auto_scroll_pdf: false, auto_suggestions: true, package_hints: true, theme: None, show_breadcrumbs: true, show_tabs: true, collab_name: String::new(), git_background_sync: true, trusted_git_roots: Vec::new(), compile_while_typing: false, first_run_done: false, tour_done: false, tour_seen: Vec::new(), move_declined: false, hub_cards: true, use_homebrew: true, paper_mode: false, ruled_lines: false, paper_dark: false, editor_font: None, ui_font: None, editor_font_size: None, slide_list: false, slides_screen: None });
     }
 }
