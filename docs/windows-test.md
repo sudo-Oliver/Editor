@@ -91,7 +91,7 @@ When it is done, download `Editor-windows-setup` from the run and unpack it.
 
 ## 9. Add-ons and Zotero (new after v0.1.0)
 
-Build with `cargo run --release -p app --features addons`. For a version not in the catalog yet, `scripts/dev-install.sh` in `editor-zotero` (Git Bash) installs it into `%APPDATA%\Editor\addons`.
+Build with `cargo run --release -p app`. For a version not in the catalog yet, `scripts/dev-install.sh` in `editor-zotero` (Git Bash) installs it into `%APPDATA%\Editor\addons`.
 
 - [ ] The Add-ons view lists the catalog; Install downloads the Windows package, asks for consent, and the add-on runs without a console window.
 - [ ] Install a newer version while the add-on runs: the old one stops and is replaced, no "access denied".

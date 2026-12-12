@@ -10,10 +10,9 @@ No new features. The one goal before the first release (v0.1.0) is a
 Windows version that works perfectly and matches the Mac app. Work happens
 on the Windows PC from now on; test with [../windows-test.md](../windows-test.md).
 
-The first release ships without add-ons: they are not ready for users yet.
-The `addons` cargo feature of `crates/app` is off by default, which hides the
-Add-ons panel, the "Cite from a DOI" command and starts no installed add-on.
-`cargo run -p app --features addons` brings it all back for development.
+v0.1.0 shipped without add-ons. Since 2026-12-13 the `addons` cargo feature
+of `crates/app` is on by default, so the next release has the Add-ons panel,
+the catalog and the Zotero add-on.
 
 Windows work (branch `fix/windows-parity`, 2026-11-25): saving, the VC++
 runtime, git setup, Typst, title bar clicks, Ctrl shortcuts in vim and the

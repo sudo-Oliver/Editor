@@ -147,7 +147,7 @@ Help, Report a problem opens a prefilled GitHub issue with the app version, the 
 
 ## Add-ons
 
-Add-ons are in development and not part of the releases. A build with `cargo run -p app --features addons` shows the Add-ons panel; the protocol is in the crate `addon_api`, and add-ons live in their own repositories.
+The Add-ons panel lists the catalog of reviewed add-ons, such as Zotero. An add-on asks before it is turned on and can be turned off or uninstalled at any time. The protocol is in the crate `addon_api`, and add-ons live in their own repositories.
 
 ## Settings
 

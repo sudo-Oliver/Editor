@@ -47,7 +47,7 @@ On Windows, install [rustup](https://rustup.rs), the Visual Studio Build Tools w
 
 Building on Linux also needs the system libraries that GPUI requires (X11, Wayland, Vulkan, fontconfig). The Linux build has not been run yet.
 
-Add-ons are in development and not part of the releases. `cargo run -p app --features addons` shows the Add-ons panel. The protocol is in the crate `addon_api`, and add-ons live in their own repositories.
+Add-ons are part of the app (cargo feature `addons`, on by default). The protocol is in the crate `addon_api`, and add-ons live in their own repositories.
 
 Working notes, the rules of the project and the plans behind it are in [docs/notes](docs/notes/README.md).
 
