@@ -66,8 +66,11 @@ When it is done, download `Editor-windows-setup` from the run and unpack it.
 - [ ] Play with one screen: full screen, space and arrows turn, Esc ends.
 - [ ] Play with a second screen: slides full screen on it, presenter view with notes, clock and timer here; Swap screens and End presentation work; closing either window ends the talk.
 - [ ] B, W, L, G and a number plus Enter work on both screens.
+- [ ] View > Show the slides on: lists each plugged-in screen by its own name (with HDMI or DisplayPort); "Only this computer's screen" and a chosen screen are kept after a restart; an unplugged choice falls back with a note.
+- [ ] The screen stays on and no screen saver starts during a long talk.
+- [ ] The slide counter and a typed number count frames, not overlays; the presenter view shows the step within a frame.
 - [ ] File > Download > Handout (PDF) saves one page per frame; main.tex is unchanged.
-- [ ] New project > Markdown slides with Node.js: Install Slidev, then the PDF shows one page per click and follows the cursor; with Edge only, no Playwright download.
+- [ ] New project > Markdown slides with Node.js: Install Slidev, then the PDF shows one page per click and follows the cursor; with Edge or Chrome installed, the PDF uses it (`--executable-path`).
 - [ ] A README.md beside a Slidev deck shows the Markdown preview, not slides.
 - [ ] F5 presents a deck and a paper; Shift+F5 rehearses on one screen with notes and timer.
 - [ ] On two screens, + sets a countdown in the presenter window; the audience screen never shows it; it turns amber at 5:00 and red at 0, and returns at the next talk of the same deck.
@@ -86,11 +89,14 @@ When it is done, download `Editor-windows-setup` from the run and unpack it.
 - [ ] With a newer release published, the update bar appears; Install replaces Editor and starts it again.
 - [ ] Settings > Apps > Editor > Uninstall removes it, the Start menu entry and the `editor` command.
 
-## 9. Zotero add-on (branch `exp/addons` only, not in v0.1.0)
+## 9. Add-ons and Zotero (new after v0.1.0)
 
-Build with `cargo run -p app --features addons`, install the add-on from `editor-zotero`.
+Build with `cargo run --release -p app --features addons`. For a version not in the catalog yet, `scripts/dev-install.sh` in `editor-zotero` (Git Bash) installs it into `%APPDATA%\Editor\addons`.
 
-- [ ] With Zotero closed, the `\cite` menu lists the library from `%APPDATA%\Zotero\Zotero\zotero.sqlite` (or the data folder set in Zotero); with Zotero open and its local API on, too.
+- [ ] The Add-ons view lists the catalog; Install downloads the Windows package, asks for consent, and the add-on runs without a console window.
+- [ ] Install a newer version while the add-on runs: the old one stops and is replaced, no "access denied".
+- [ ] Uninstall removes `%APPDATA%\Editor\addons\editor-zotero` and its `addon-data` folder.
+- [ ] With Zotero closed, the `\cite` menu lists the library from `%USERPROFILE%\Zotero\zotero.sqlite` (or the data folder set in Zotero, `prefs.js` in `%APPDATA%\Zotero\Zotero\Profiles`); with Zotero open and its local API on, too.
 - [ ] Full-text hits from PDFs show in the picker; Open PDF opens a `file:///C:/...` attachment read-only in a tab.
 - [ ] Show in Zotero (picker, hover card, banner) brings Zotero to the item or collection (`zotero://` registered by Zotero's installer).
 - [ ] New file > From Zotero links a collection with its subcollections; a change in Zotero reaches the `.bib` within a few seconds; an entry edited in the file stays.
