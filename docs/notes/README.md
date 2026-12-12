@@ -36,6 +36,37 @@ Open for the next session on the Mac:
   or TinyTeX is there. Done names the TeX that compiled the test. Test by
   hand: Mac with `brew install --cask basictex`, Windows with MiKTeX.
 
+## Windows check of the work since v0.1.0 (branch `fix/windows-v0.2`, 2026-12-13)
+
+Everything on `main` since v0.1.0, plus `feat/presenter-screens` and
+`fix/zotero-host`, checked on a Windows 11 PC (i5-8350U, one 1366x768
+screen). Next release: Zotero add-on and marketplace on, all presenter
+features. The release is the user's own step: never tag or publish.
+
+- Fixed: PDF tests looked in `vendor/pdfium/lib` (CI on Windows was red),
+  add-on icons did not draw (asset loader took only `/` paths), a Typst deck
+  after a LaTeX project kept the old SyncTeX (no slide pictures, no
+  following; on the Mac too), the Slidev test needed developer mode.
+- Checked live through `automation` on a test instance (`EDITOR_HOME` in a
+  scratch folder): fresh setup, Beamer/Typst/Slidev slide view and
+  following (needs Auto-scroll on, off by default on both systems), outline
+  pictures, new slide and Ctrl+Z, document type `[modes]`, aspect ratio,
+  README beside Slidev, catalog install with consent, update and uninstall
+  while the add-on runs, the `\cite` picker. Slidev export uses Chrome or
+  Edge through `--executable-path`.
+- Zotero add-on: real-library tests against Zotero 10 with the local API;
+  data folder `%USERPROFILE%\Zotero` from `prefs.js`; `zotero://` is
+  registered by Zotero. 10k items: read 105 ms, duplicates 44 ms (Mac 70 ms,
+  slower CPU). Catalog still lists 0.3.0; 0.3.1 is not published.
+- Idle CPU: about 0.5 % of one core, the same in v0.1.0. gpui's
+  `VSyncProvider` invalidates every window 60 times a second; the Mac's
+  display link ticks too while a window shows, but stops when it is covered.
+  Fixing it needs a gpui patch upstream.
+- Left for a person: two screens (presenter, screen choice, countdown),
+  full screen talk keys, Handout and Script downloads (save dialog), MiKTeX
+  beside TeX Live, Zotero with real items (From Zotero link, full text,
+  Show in Zotero, Open PDF).
+
 ## What's new after an update (2026-12-07)
 
 The tour (`tour.rs`) doubles as the news: each step has a stable `id`, and
