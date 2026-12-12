@@ -1442,8 +1442,9 @@ mod direct_latex {
         let directory = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&modules, directory.path().join("node_modules")).unwrap();
+        // A junction, as a symbolic link needs developer mode or an administrator.
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&modules, directory.path().join("node_modules")).unwrap();
+        assert!(std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(directory.path().join("node_modules")).arg(&modules).status().unwrap().success());
         std::fs::write(directory.path().join("package.json"), "{\"dependencies\": {\"@slidev/cli\": \"*\"}}").unwrap();
         let main = directory.path().join("slides.md");
         let source = "---\ntheme: default\ntitle: Talk\n---\n\n# One\n\n<!-- Not on the slide. -->\n\n---\n\n# Two\n\n<v-clicks>\n\n- a\n- b\n\n</v-clicks>\n\n---\nhide: true\n---\n\n# Hidden\n\n---\n\nNo title\n";
