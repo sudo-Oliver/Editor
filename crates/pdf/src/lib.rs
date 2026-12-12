@@ -400,6 +400,14 @@ fn render_page(
 mod tests {
     use super::*;
 
+    /// The folder `scripts/fetch-pdfium.sh` fills, as the app looks for it.
+    /// None skips the test: PDFium now loads on its own thread, so a missing
+    /// library no longer fails `PdfWorker::spawn`.
+    fn library() -> Option<std::path::PathBuf> {
+        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join(if cfg!(windows) { "../../vendor/pdfium/bin" } else { "../../vendor/pdfium/lib" });
+        Pdfium::pdfium_platform_library_name_at_path(&library).is_file().then_some(library)
+    }
+
     const ROTATED_AND_CROPPED: &[u8] = b"%PDF-1.4
 1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
 2 0 obj<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>endobj
@@ -421,7 +429,9 @@ trailer<</Root 1 0 R>>";
 
     #[test]
     fn the_outline_keeps_the_first_bookmark_of_each_level() {
-        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/pdfium/lib");
+        let Some(library) = library() else {
+            return;
+        };
         let Ok((worker, mut events)) = PdfWorker::spawn(&library) else {
             return;
         };
@@ -442,7 +452,9 @@ trailer<</Root 1 0 R>>";
     #[test]
     fn sizes_match_the_opened_pages() {
         // Through the shared thread, as PDFium allows one instance per process.
-        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/pdfium/lib");
+        let Some(library) = library() else {
+            return;
+        };
         let Ok((worker, mut events)) = PdfWorker::spawn(&library) else {
             return;
         };
