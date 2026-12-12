@@ -3098,6 +3098,12 @@ impl Workspace {
         }
         self.pdf.update(cx, |pdf, _| pdf.set_wants_bookmarks(slidev));
         self.pdf.update(cx, |pdf, _| pdf.freeze_thumbnails(frame.is_some()));
+        // A new PDF without SyncTeX, such as Typst's after a LaTeX project,
+        // must not be read with the SyncTeX of the PDF before it. The last
+        // good PDF of this document keeps its own.
+        if outcome.synctex.is_none() && (outcome.pdf.is_some() || !same_document) {
+            self.synctex = None;
+        }
         self.preview_state = match (outcome.pdf, outcome.last_good_pdf) {
             (Some(pdf), _) if frame.is_some() => {
                 self.pdf_main = self.last_main.clone();
