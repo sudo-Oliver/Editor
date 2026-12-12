@@ -58,8 +58,9 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        // The icon of an add-on, which is the only absolute path asked for.
-        if path.starts_with('/') {
+        // The icon of an add-on, which is the only absolute path asked for:
+        // `/Users/...` on the Mac, `C:\Users\...` on Windows.
+        if std::path::Path::new(path).is_absolute() {
             return Ok(std::fs::read(path).ok().map(Cow::Owned));
         }
         if path == LOGO {
