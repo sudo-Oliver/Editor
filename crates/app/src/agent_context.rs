@@ -105,7 +105,28 @@ pub(crate) fn plain(text: &str) -> String {
             match ch {
                 '\\' => {
                     if chars.peek().is_some_and(|next| next.is_alphabetic()) {
-                        while chars.next_if(|next| next.is_alphabetic() || *next == '*').is_some() {}
+                        let mut name = String::new();
+                        while let Some(next) = chars.next_if(|next| next.is_alphabetic() || *next == '*') {
+                            name.push(next);
+                        }
+                        // What these point to is no prose: keys, labels, ids.
+                        let lower = name.to_lowercase();
+                        if ["cite", "ref", "label", "toc", "bibliography", "addbibresource", "input", "include", "usepackage", "url", "hypertarget"].iter().any(|part| lower.contains(part)) {
+                            while chars.peek().is_some_and(|next| *next == '[' || *next == '{') {
+                                let (open, close) = if chars.next() == Some('[') { ('[', ']') } else { ('{', '}') };
+                                let mut depth = 1;
+                                for inner in chars.by_ref() {
+                                    if inner == open {
+                                        depth += 1;
+                                    } else if inner == close {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         // `\&`, `\,` and the like: the sign, or a thin space.
                         if let Some(next) = chars.next() {
@@ -162,10 +183,14 @@ pub(crate) fn snippet(unit: &Unit, query: &str, limit: usize) -> String {
     let best = unit
         .text
         .lines()
-        .map(|line| (terms(line).iter().filter(|word| wanted.contains(word)).count(), line))
+        .map(|line| (terms(line).iter().filter(|word| wanted.contains(word)).count(), plain(line)))
+        .filter(|(_, line)| !line.is_empty())
         .max_by_key(|(hits, _)| *hits)
-        .map_or("", |(_, line)| line);
-    cut(&plain(best), limit)
+        .map(|(_, line)| line);
+    match best {
+        Some(line) => cut(&line, limit),
+        None => first_sentence(&unit.text, limit),
+    }
 }
 
 /// Fits the context of a question into `budget` characters: the sections
@@ -175,15 +200,33 @@ pub(crate) fn snippet(unit: &Unit, query: &str, limit: usize) -> String {
 pub(crate) fn pack(units: &[Unit], query: &str, budget: usize) -> String {
     let ranked = rank(units, query);
     // The overview gets at most a third, so that the matches have room.
-    let overview_budget = budget / 3;
+    // Without matches the overview is all there is to say.
+    let overview_budget = if ranked.is_empty() { budget } else { budget / 3 };
+    // One line per section with its first sentence; when those do not all fit,
+    // the addresses alone, which is what finds a section.
+    let lines = |sentences: bool| -> Vec<String> {
+        units
+            .iter()
+            .map(|unit| {
+                let place = format!("{} L{}-{}", unit.address, unit.first_line, unit.last_line);
+                match sentences {
+                    true => format!("{place}: {}\n", first_sentence(&unit.text, 100)),
+                    false => format!("{place}\n"),
+                }
+            })
+            .collect()
+    };
+    let mut candidates = lines(true);
+    if candidates.iter().map(|line| line.chars().count()).sum::<usize>() > overview_budget {
+        candidates = lines(false);
+    }
     let mut overview = String::new();
     let mut listed = 0;
-    for unit in units {
-        let line = format!("{} L{}-{}: {}\n", unit.address, unit.first_line, unit.last_line, first_sentence(&unit.text, 120));
+    for line in &candidates {
         if overview.chars().count() + line.chars().count() > overview_budget {
             break;
         }
-        overview.push_str(&line);
+        overview.push_str(line);
         listed += 1;
     }
     if listed < units.len() {
@@ -195,25 +238,28 @@ pub(crate) fn pack(units: &[Unit], query: &str, budget: usize) -> String {
     for (position, _) in &ranked {
         let unit = &units[*position];
         let header = format!("--- {} L{}-{}\n", unit.address, unit.first_line, unit.last_line);
-        let need = header.chars().count() + unit.text.chars().count() + 1;
+        // No one match takes more than half of what is left, so that the next
+        // best has room too.
+        let room = (left / 2).max(600).min(left);
+        let text_room = room.saturating_sub(header.chars().count() + 60);
         if left < header.chars().count() + 200 {
             skipped += 1;
             continue;
         }
-        if need <= left {
+        let need = header.chars().count() + unit.text.chars().count() + 1;
+        if need <= room {
             full.push_str(&header);
             full.push_str(&unit.text);
             full.push('\n');
             left -= need;
             whole += 1;
         } else {
-            let room = left - header.chars().count() - 60;
-            let kept: String = unit.text.chars().take(room).collect();
+            let kept: String = unit.text.chars().take(text_room).collect();
             let kept = kept.rfind('\n').map_or(kept.as_str(), |at| &kept[..at]);
             full.push_str(&header);
             full.push_str(kept);
             full.push_str("\n[cut: read this section for the rest]\n");
-            left = 0;
+            left -= (header.chars().count() + kept.chars().count() + 40).min(left);
             cut_short += 1;
         }
     }
@@ -248,6 +294,7 @@ mod tests {
 
     #[test]
     fn terms_skip_commands_and_join_compounds_by_their_first_letters() {
+        assert_eq!(plain("Siehe \\cite[S.~3]{Pan2024} und \\autoref{sec:x} im \\ac{PoC}."), "Siehe und im PoC.");
         assert_eq!(terms("\\textbf{Graphen} und \\ac{RAG}: Wissensgraphen"), ["graphe", "und", "rag", "wissen"]);
     }
 
