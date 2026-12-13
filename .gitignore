@@ -1,7 +1,7 @@
 /target
 .build/
-/vendor/pdfium/
-/vendor/pdfium-*/
+/vendor/pdfium
+/vendor/pdfium-*
 .DS_Store
 
 # Private to-do notes

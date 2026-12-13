@@ -31,12 +31,22 @@ cite only keys `cite_search` returns, and reply tersely.
 - `editor_launch` starts the editor with its own `EDITOR_HOME` (isolated, the
   default), so tests never touch the user's settings.
 
+- `patch_unit` with `suggest`: the change goes into the review
+  (`review.rs`) instead of the text; the file stays unchanged until accepted.
+- Grounding: `find_text` (ranked over sections), `context_pack` (budgeted
+  context: matching sections in full, the rest as one line each) and `verify`
+  (quotes, keys, labels checked against the project).
+- `build_and_diagnose`, `pdf_inspect` (`agent_pdf.rs`: text, layout boxes, small picture),
+  `ui_navigate` and `project_action` (`agent_nav.rs`: save_all,
+  git_checkpoint without push, refresh_citations).
+- The bridge is confined to the project's text files.
+- A What's new tour step, id `ai-tools`, anchored to the Settings button of
+  the left bar (`TourAnchor::Settings`).
+- User documentation: `tools/editor-mcp/README.md`.
+
 ## Next
 
-2. `patch_unit` as a suggestion (tracked change) via `review.rs`, not only as
-   a direct edit.
-3. Grounding: context tiers per section (off, summary, full) with a budget
-   packer; BM25 over sections, rebuilt on save; summary cache keyed by hash;
-   quotes verified as substrings of the cited section.
-4. `build_and_diagnose`, `pdf_inspect`, `ui_navigate`, `project_action`.
-5. A "What's new" tour step for the setting (`tour.rs`, new id).
+- Summary cache keyed by hash and context tiers per section (off, summary,
+  full), if the packer proves too coarse.
+- Quotes verified as substrings of one cited section is done by `verify` with
+  `target`; nothing else open.

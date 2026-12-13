@@ -98,11 +98,17 @@ mod agent_audit;
 #[path = "agent_nav.rs"]
 mod agent_nav;
 #[cfg(feature = "agent")]
+#[path = "agent_log.rs"]
+mod agent_log;
+#[cfg(feature = "agent")]
 #[path = "agent_context.rs"]
 mod agent_context;
 #[cfg(feature = "agent")]
 #[path = "agent_pdf.rs"]
 mod agent_pdf;
+#[cfg(feature = "agent")]
+#[path = "agent_sources.rs"]
+mod agent_sources;
 #[cfg(feature = "agent")]
 #[path = "automation.rs"]
 pub(crate) mod automation;
@@ -769,6 +775,9 @@ pub struct Workspace {
     /// What add-ons said about sources (notes, highlights, links), by the
     /// key the user looked at, with the add-on that said it.
     citation_info: HashMap<String, CitationInfo>,
+    /// Hits an agent waits for (`agent_sources.rs`).
+    #[cfg(feature = "agent")]
+    agent_hits: Option<agent_sources::Hits>,
     /// Tells add-ons which source the user looks at once the choice rests.
     citation_focus_task: Option<Task<()>>,
     /// The citation picker's rows, kept while the index, what add-ons offer,
@@ -1136,6 +1145,8 @@ impl Workspace {
             reference_pdf: None,
             showing_reference: false,
             citation_info: HashMap::new(),
+            #[cfg(feature = "agent")]
+            agent_hits: None,
             citation_focus_task: None,
             status_tone: None,
             file_banners: HashMap::new(),
@@ -2272,7 +2283,11 @@ impl Workspace {
                     };
                     cx.notify();
                 }
-                AddonPanelEvent::CitationHits { query, hits } => this.citation_hits(query, hits, cx),
+                AddonPanelEvent::CitationHits { query, hits } => {
+                    #[cfg(feature = "agent")]
+                    this.agent_note_hits(query, hits);
+                    this.citation_hits(query, hits, cx)
+                }
                 AddonPanelEvent::CitationInfo { key, sections, actions } => {
                     this.citation_info.insert(key.clone(), (panel.clone(), sections.clone(), actions.clone()));
                     for document in &this.documents {
@@ -7332,12 +7347,17 @@ impl Workspace {
                             .child(Self::icon("help", 18., palette.ui_text)),
                     )
                     .child(
-                        Self::rail_spot("rail-settings", false)
-                            .tooltip(Self::rail_tip("Settings"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_dialog(Dialog::Settings(SettingsPage::Editor), window, cx);
-                            }))
-                            .child(Self::icon("settings", 18., palette.ui_text)),
+                        div()
+                            .relative()
+                            .child(
+                                Self::rail_spot("rail-settings", false)
+                                    .tooltip(Self::rail_tip("Settings"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_dialog(Dialog::Settings(SettingsPage::Editor), window, cx);
+                                    }))
+                                    .child(Self::icon("settings", 18., palette.ui_text)),
+                            )
+                            .children(self.tour_anchor(TourAnchor::Settings)),
                     ),
             )
     }

@@ -1493,7 +1493,7 @@ impl Workspace {
         let mut sources = Vec::new();
         let mut spans = Vec::new();
         for path in self.agent_files(cx) {
-            let Some(text) = self.agent_text(&path, cx) else {
+            let Ok(text) = self.agent_text(&path, cx) else {
                 continue;
             };
             let file = self.relative_to_project(&path);
@@ -1511,7 +1511,7 @@ impl Workspace {
         let mut managed: HashMap<std::path::PathBuf, bool> = HashMap::new();
         let mut bibs = Vec::new();
         for entry in self.citations.entries.iter().filter(|entry| entry.kind != "bibitem") {
-            let is_managed = *managed.entry(entry.path.to_path_buf()).or_insert_with(|| self.agent_text(&entry.path, cx).is_some_and(|text| text.trim_start().starts_with("% editor:managed")));
+            let is_managed = *managed.entry(entry.path.to_path_buf()).or_insert_with(|| self.agent_text(&entry.path, cx).is_ok_and(|text| text.trim_start().starts_with("% editor:managed")));
             bibs.push(BibEntry { key: entry.key.clone(), kind: entry.kind.clone(), file: self.relative_to_project(&entry.path), line: entry.line + 1, managed: is_managed, fields: entry.fields.clone() });
         }
         let scope_name = command.get("scope").and_then(Value::as_str).map(str::trim).unwrap_or("project");
