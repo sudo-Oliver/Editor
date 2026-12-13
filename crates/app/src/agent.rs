@@ -11,6 +11,7 @@
 use std::{
     collections::HashSet,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use build::{Severity, find_main};
@@ -19,7 +20,7 @@ use gpui::App;
 use serde_json::{Value, json};
 
 use super::{
-    Workspace,
+    Workspace, agent_log,
     agent_context::{self, Unit},
 };
 use crate::{file_tree, outline};
@@ -112,6 +113,52 @@ fn balance(language: Language, text: &str) -> Balance {
     out
 }
 
+/// The most of a file the agent bridge reads.
+const FILE_CAP: u64 = 8 * 1024 * 1024;
+
+/// A file read whole, but never more than `FILE_CAP` bytes, and only text.
+fn read_capped(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let file = std::fs::File::open(path).map_err(|_| format!("Cannot read {name}."))?;
+    let meta = file.metadata().map_err(|_| format!("Cannot read {name}."))?;
+    if !meta.is_file() {
+        return Err(format!("{name} is not a regular file."));
+    }
+    let too_big = || format!("{name} is larger than {} MiB; the agent does not read it.", FILE_CAP / 1024 / 1024);
+    if meta.len() > FILE_CAP {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(FILE_CAP + 1).read_to_end(&mut bytes).map_err(|_| format!("Cannot read {name}."))?;
+    if bytes.len() as u64 > FILE_CAP {
+        return Err(too_big());
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{name} is not text (not UTF-8)."))
+}
+
+/// The sections of one file as units that borrow the file's text.
+fn units_of(path: &Path, relative: &str, source: Arc<str>, units: &mut Vec<Unit>) {
+    // Where each line starts, and the end of the text after the last.
+    let mut starts: Vec<usize> = Vec::new();
+    let mut at = 0;
+    for line in source.split_inclusive('\n') {
+        starts.push(at);
+        at += line.len();
+    }
+    let count = starts.len();
+    starts.push(source.len());
+    let found = sections(path, &source);
+    for (position, section) in found.iter().enumerate() {
+        let end = found.get(position + 1).map_or(count, |next| next.start).max(section.start + 1).min(count.max(section.start + 1));
+        let from = starts.get(section.start).copied().unwrap_or(source.len());
+        let to = starts.get(end).copied().unwrap_or(source.len()).max(from);
+        let body = &source[from..to];
+        let to = from + body.trim_end_matches(['\n', '\r']).len();
+        units.push(Unit { address: format!("sec:{relative}#{}", section.title), first_line: section.start + 1, last_line: end, source: source.clone(), span: from..to });
+    }
+}
+
 /// A change may not leave more or less open than what it replaces.
 fn guard(language: Language, old: &str, new: &str) -> Result<(), String> {
     if !matches!(language, Language::Latex | Language::Typst) {
@@ -131,10 +178,12 @@ fn guard(language: Language, old: &str, new: &str) -> Result<(), String> {
 
 impl Workspace {
     /// The text of a file as the editor has it, unsaved changes included.
-    pub(super) fn agent_text(&self, path: &Path, cx: &App) -> Option<String> {
+    /// A file on disk over `FILE_CAP` bytes, or one that is not UTF-8 text,
+    /// is refused with a reason.
+    pub(super) fn agent_text(&self, path: &Path, cx: &App) -> Result<String, String> {
         match self.document_at(path, cx) {
-            Some(index) => Some(self.documents[index].view.read(cx).state.buffer().to_string()),
-            None => std::fs::read_to_string(path).ok(),
+            Some(index) => Ok(self.documents[index].view.read(cx).state.buffer().to_string()),
+            None => read_capped(path),
         }
     }
 
@@ -183,7 +232,7 @@ impl Workspace {
         let mut bibs = Vec::new();
         for path in self.agent_files(cx) {
             let relative = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
-            let Some(source) = self.agent_text(&path, cx) else {
+            let Ok(source) = self.agent_text(&path, cx) else {
                 continue;
             };
             let words = source.split_whitespace().count();
@@ -212,6 +261,9 @@ impl Workspace {
         if !bibs.is_empty() {
             out.push_str(&format!("bib: {}\n", bibs.join(", ")));
         }
+        if !files {
+            out.push_str(&self.agent_source_lines(&root, cx));
+        }
         let errors = self.diagnostics.iter().filter(|diagnostic| diagnostic.severity == Severity::Error).count();
         out.push_str(&format!("build: {errors} errors, {} warnings{}\n", self.diagnostics.len() - errors, if self.building { ", building" } else { "" }));
         text(out)
@@ -225,7 +277,7 @@ impl Workspace {
         if target == "preamble" {
             let root = self.root.clone().ok_or("No project is open.")?;
             let main = self.agent_files(cx).into_iter().next().ok_or("The project has no text file.")?;
-            let source = self.agent_text(&main, cx).ok_or("Cannot read the main file.")?;
+            let source = self.agent_text(&main, cx)?;
             let end = source.find("\\begin{document}").map_or(source.len(), |at| source[..at].matches('\n').count().min(usize::MAX) + 1);
             let body: String = source.lines().take(end).collect::<Vec<_>>().join("\n");
             let relative = main.strip_prefix(&root).unwrap_or(&main).to_string_lossy().into_owned();
@@ -244,7 +296,7 @@ impl Workspace {
             }
             "file" => {
                 let path = self.agent_path(rest)?;
-                let source = self.agent_text(&path, cx).ok_or_else(|| format!("Cannot read {rest}."))?;
+                let source = self.agent_text(&path, cx)?;
                 text(format!("file:{rest} {}L\n{}", source.lines().count(), within(&source, limit, "read lines:<file>:<from>-<to> for the rest")))
             }
             "lines" => {
@@ -255,7 +307,7 @@ impl Workspace {
                     return Err("Lines start at 1 and `to` is not before `from`.".to_string());
                 }
                 let path = self.agent_path(file)?;
-                let source = self.agent_text(&path, cx).ok_or_else(|| format!("Cannot read {file}."))?;
+                let source = self.agent_text(&path, cx)?;
                 let body: String = source.lines().skip(from - 1).take(to - from + 1).collect::<Vec<_>>().join("\n");
                 text(format!("lines:{file}:{from}-{to}\n{}", within(&body, limit, "ask for fewer lines")))
             }
@@ -283,7 +335,7 @@ impl Workspace {
         let wanted = title.to_lowercase();
         let (mut exact, mut partial) = (Vec::new(), Vec::new());
         for path in paths {
-            let Some(source) = self.agent_text(&path, cx) else {
+            let Ok(source) = self.agent_text(&path, cx) else {
                 continue;
             };
             for section in sections(&path, &source) {
@@ -314,6 +366,7 @@ impl Workspace {
         let content = command.get("content").and_then(Value::as_str).ok_or("`content` is missing")?;
         let dry_run = command.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
         let suggest = command.get("suggest").and_then(Value::as_bool).unwrap_or(false);
+        let why = if dry_run { None } else { Some(agent_log::Why::from_command(command)?) };
         let (kind, rest) = target.split_once(':').ok_or("`target` is `sec:<file>#<title>` or `lines:<file>:<from>-<to>`.")?;
         let (path, source, first, end) = match kind {
             "sec" => {
@@ -325,7 +378,7 @@ impl Workspace {
                 let (from, to) = range.split_once('-').unwrap_or((range, range));
                 let (from, to): (usize, usize) = (from.trim().parse().map_err(|_| "from is a line number")?, to.trim().parse().map_err(|_| "to is a line number")?);
                 let path = self.agent_path(file)?;
-                let source = self.agent_text(&path, cx).ok_or_else(|| format!("Cannot read {file}."))?;
+                let source = self.agent_text(&path, cx)?;
                 if from == 0 || to < from || to > source.lines().count() {
                     return Err(format!("{file} has {} lines; {from}-{to} is not among them.", source.lines().count()));
                 }
@@ -388,6 +441,9 @@ impl Workspace {
                 return Err("The bibliography is still being read, so the cite keys cannot be checked yet. Nothing changed. Try again in a moment.".to_string());
             }
         }
+        if let Some(why) = &why {
+            self.check_sources(&why.sources, cx)?;
+        }
         let added = new.lines().count();
         let gone = removed.lines().count();
         let summary = format!("{mode} {target} L{}: -{gone} +{added} lines", first + 1);
@@ -408,13 +464,26 @@ impl Workspace {
         if view.read(cx).state.buffer().to_string() != source {
             return Err("The file changed meanwhile. Read the unit again.".to_string());
         }
+        let why = why.ok_or("internal: no reason")?;
+        let root = self.root.clone().ok_or("No project is open.")?;
+        let entry = agent_log::line(&agent_log::timestamp(std::time::SystemTime::now()), &target, mode, suggest, &why, gone, added, removed, &new);
         if suggest {
             let mut proposed = source.clone();
             proposed.replace_range(range, &new);
             let blocks = self.start_suggestion(path, source, &proposed, cx)?;
+            if let Err(error) = agent_log::append(&root, &entry) {
+                self.proposals.pop();
+                cx.notify();
+                return Err(error);
+            }
+            if let Some(review) = self.proposals.last_mut() {
+                review.title = format!("Agent: {}", why.reason);
+            }
             return text(format!("suggested: {summary}, {blocks} block(s) shown for review; the file is unchanged until the person accepts (y / Accept) or rejects (n / Reject) in the editor. Do not patch this file again until they decide{}", if warnings.is_empty() { String::new() } else { format!("\nnote: {}", warnings.join("; ")) }));
         }
+        agent_log::append(&root, &entry)?;
         view.update(cx, |view, cx| view.edit_from_outside(range, &new, cx));
+        self.set_status(format!("agent: {}", why.reason), cx);
         if self.active.is_none() {
             self.active = Some(index);
         }
@@ -422,26 +491,42 @@ impl Workspace {
         text(format!("done: {summary}, unsaved (Cmd+Z undoes){}", if warnings.is_empty() { String::new() } else { format!("\nnote: {}", warnings.join("; ")) }))
     }
 
+    /// Every source an agent names for a change exists: a cite key in the
+    /// bibliography, a section, a file and lines.
+    fn check_sources(&self, sources: &[String], cx: &App) -> Result<(), String> {
+        let mut missing = Vec::new();
+        for source in sources {
+            let found = match source.split_once(':') {
+                Some(("sec", rest)) => self.agent_section(rest, cx).is_ok(),
+                Some(("lines", rest)) => rest.rsplit_once(':').is_some_and(|(file, _)| self.agent_path(file).is_ok_and(|path| self.agent_text(&path, cx).is_ok())),
+                _ => self.citations_ready && self.citations.entry(source).is_some(),
+            };
+            if !found {
+                missing.push(source.as_str());
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(format!("Sources not found: {}. Cite keys must be in the bibliography (`cite_search`), sections and lines must exist. Nothing changed.", missing.join(", ")))
+    }
+
+    /// The newest entries of the agent log, compact.
+    pub(super) fn agent_log(&self, command: &Value) -> Result<Value, String> {
+        let root = self.root.as_deref().ok_or("No project is open.")?;
+        let limit = command.get("limit").and_then(Value::as_u64).map_or(10, |limit| (limit as usize).clamp(1, 200));
+        text(agent_log::recent(root, limit, command.get("target").and_then(Value::as_str)))
+    }
+
     /// Every section of the project with its own text (up to the next
     /// heading of any rank), in reading order.
     fn agent_units(&self, cx: &App) -> Vec<Unit> {
         let mut units = Vec::new();
         for path in self.agent_files(cx) {
-            let Some(source) = self.agent_text(&path, cx) else {
+            let Ok(source) = self.agent_text(&path, cx) else {
                 continue;
             };
-            let relative = self.relative_to_project(&path);
-            let lines: Vec<&str> = source.lines().collect();
-            let found = sections(&path, &source);
-            for (position, section) in found.iter().enumerate() {
-                let end = found.get(position + 1).map_or(lines.len(), |next| next.start).max(section.start + 1).min(lines.len().max(section.start + 1));
-                units.push(Unit {
-                    address: format!("sec:{relative}#{}", section.title),
-                    first_line: section.start + 1,
-                    last_line: end,
-                    text: lines.get(section.start..end.min(lines.len())).unwrap_or(&[]).join("\n"),
-                });
-            }
+            units_of(&path, &self.relative_to_project(&path), Arc::from(source), &mut units);
         }
         units
     }
@@ -498,7 +583,7 @@ impl Workspace {
             }
             for quote in &quotes {
                 let short = agent_context::cut(quote, 50);
-                match units.iter().find(|unit| agent_context::contains_quote(&unit.text, quote)) {
+                match units.iter().find(|unit| agent_context::contains_quote(unit.text(), quote)) {
                     Some(unit) => out.push(format!("quote `{short}`: FOUND {} L{}-{}", unit.address, unit.first_line, unit.last_line)),
                     None => {
                         let near = agent_context::rank(&units, quote).first().map(|(position, _)| units[*position].address.clone());
@@ -590,5 +675,29 @@ mod tests {
     #[test]
     fn nothing_outside_the_project_is_reachable() {
         assert!(is_source(Path::new("a/b.tex")) && !is_source(Path::new("a/b.pdf")));
+    }
+
+    #[test]
+    fn units_borrow_the_text_of_their_sections() {
+        let source = "\\section{A}\ntext\n\\subsection{B}\nmore\n\\section{C}\nend\n";
+        let mut units = Vec::new();
+        units_of(Path::new("a.tex"), "a.tex", Arc::from(source), &mut units);
+        let seen: Vec<_> = units.iter().map(|unit| (unit.address.as_str(), unit.first_line, unit.last_line, unit.text())).collect();
+        assert_eq!(seen, [("sec:a.tex#A", 1, 2, "\\section{A}\ntext"), ("sec:a.tex#B", 3, 4, "\\subsection{B}\nmore"), ("sec:a.tex#C", 5, 6, "\\section{C}\nend")]);
+    }
+
+    #[test]
+    fn a_big_or_binary_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("agent-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (text, binary, big) = (dir.join("a.tex"), dir.join("b.tex"), dir.join("c.tex"));
+        std::fs::write(&text, "hello").unwrap();
+        std::fs::write(&binary, [0xff, 0xfe, 0, 1]).unwrap();
+        std::fs::write(&big, vec![b'a'; FILE_CAP as usize + 1]).unwrap();
+        assert_eq!(read_capped(&text).unwrap(), "hello");
+        assert!(read_capped(&binary).unwrap_err().contains("not text"));
+        assert!(read_capped(&big).unwrap_err().contains("larger than 8 MiB"));
+        assert!(read_capped(&dir).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

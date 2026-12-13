@@ -110,6 +110,19 @@ Slides are core, plan in [plans/slides.md](plans/slides.md).
   for a deck (`Workspace::slide_dialect`, palette group "Slides"): a paper
   sees none of it. Live tests in the worktree `Editor-slidetest`.
 
+## Agent bridge (branch `feat/agent-mcp`, 2026-12-13)
+
+AI tools such as Claude Code can work on the open project through the MCP
+server `tools/editor-mcp`. Opt-in: setting `agent_bridge`, off by default,
+Settings row "Let AI tools work on this project"; off means no port and no
+token file. Editor side: `crates/app/src/automation.rs`, `agent.rs`,
+`agent_context.rs`, `agent_pdf.rs`, `agent_nav.rs` (cargo feature `agent`, in the default
+features). Tools: map, read by address, cite search, find, context pack,
+verify, patch (one undo step, unsaved, or suggest), build, pdf, navigate,
+project actions. Tour step `ai-tools`. User guide:
+`tools/editor-mcp/README.md`; plan: [plans/agent-mcp.md](plans/agent-mcp.md).
+Not merged into `main` yet; `agent/docs` holds the docs and tour step.
+
 ## Add-ons and Zotero (on `main` since 2026-12-04)
 
 The add-on work of `exp/addons` reached `main` on 2026-12-04, with the
@@ -304,4 +317,5 @@ releases.
 | [performance-audit.md](plans/performance-audit.md) | Performance and bloat audit |
 | [latex-package-suggestions.md](plans/latex-package-suggestions.md) | Suggestions for any LaTeX package |
 | [slides.md](plans/slides.md) | Slides: Beamer, Typst and Markdown decks |
+| [agent-mcp.md](plans/agent-mcp.md) | Agent bridge and editor MCP |
 | [fix-keystroke-panic.md](plans/fix-keystroke-panic.md) | Fix for the `secondary-a` keystroke panic |

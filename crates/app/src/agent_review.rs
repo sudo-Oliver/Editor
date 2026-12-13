@@ -317,7 +317,7 @@ impl Workspace {
         let mut found = 0;
         let mut seen: HashMap<u64, usize> = HashMap::new();
         for path in self.agent_files(cx) {
-            let Some(source) = self.agent_text(&path, cx) else {
+            let Ok(source) = self.agent_text(&path, cx) else {
                 continue;
             };
             files += 1;
@@ -354,7 +354,7 @@ impl Workspace {
                 .entry(path.to_string())
                 .or_insert_with(|| match &snapshot.texts {
                     Some(texts) => texts.get(path).cloned(),
-                    None => self.agent_text(&root.join(path), cx),
+                    None => self.agent_text(&root.join(path), cx).ok(),
                 })
                 .clone()
         };
@@ -448,7 +448,7 @@ impl Workspace {
             out.push_str("answer it with a suggestion: patch_unit with `answers` set to this id; never resolve it yourself\n");
         }
         let path = self.agent_path(&item.file).map_err(|_| format!("{} is not a file the agent may read.", item.file))?;
-        let source = self.agent_text(&path, cx).ok_or_else(|| format!("Cannot read {}.", item.file))?;
+        let source = self.agent_text(&path, cx)?;
         let lines: Vec<&str> = source.lines().collect();
         let (first, last) = (item.first.clamp(1, lines.len().max(1)), item.last.clamp(1, lines.len().max(1)));
         let section = sections(&path, &source).into_iter().filter(|section| section.start < first && first <= section.end).max_by_key(|section| section.start);

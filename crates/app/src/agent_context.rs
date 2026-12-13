@@ -6,7 +6,7 @@
 //! Plain functions over strings. Nothing is kept between calls, so nothing
 //! runs while the agent is away.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 /// A section's own text, up to the next heading of any rank.
 pub(crate) struct Unit {
@@ -15,7 +15,15 @@ pub(crate) struct Unit {
     /// From 1, as the map writes them.
     pub first_line: usize,
     pub last_line: usize,
-    pub text: String,
+    /// The file's text, shared by all of its sections; nothing is copied per section.
+    pub source: Arc<str>,
+    pub span: Range<usize>,
+}
+
+impl Unit {
+    pub fn text(&self) -> &str {
+        self.source.get(self.span.clone()).unwrap_or("")
+    }
 }
 
 /// Words as the search sees them: lowercase, LaTeX commands left out, and
@@ -61,7 +69,7 @@ pub(crate) fn rank(units: &[Unit], query: &str) -> Vec<(usize, f64)> {
     let counted: Vec<(HashMap<String, usize>, usize)> = units
         .iter()
         .map(|unit| {
-            let words = terms(&unit.text);
+            let words = terms(unit.text());
             let length = words.len();
             let mut counts = HashMap::new();
             for word in words {
@@ -181,7 +189,7 @@ pub(crate) fn cut(text: &str, limit: usize) -> String {
 pub(crate) fn snippet(unit: &Unit, query: &str, limit: usize) -> String {
     let wanted = terms(query);
     let best = unit
-        .text
+        .text()
         .lines()
         .map(|line| (terms(line).iter().filter(|word| wanted.contains(word)).count(), plain(line)))
         .filter(|(_, line)| !line.is_empty())
@@ -189,7 +197,7 @@ pub(crate) fn snippet(unit: &Unit, query: &str, limit: usize) -> String {
         .map(|(_, line)| line);
     match best {
         Some(line) => cut(&line, limit),
-        None => first_sentence(&unit.text, limit),
+        None => first_sentence(unit.text(), limit),
     }
 }
 
@@ -210,7 +218,7 @@ pub(crate) fn pack(units: &[Unit], query: &str, budget: usize) -> String {
             .map(|unit| {
                 let place = format!("{} L{}-{}", unit.address, unit.first_line, unit.last_line);
                 match sentences {
-                    true => format!("{place}: {}\n", first_sentence(&unit.text, 100)),
+                    true => format!("{place}: {}\n", first_sentence(unit.text(), 100)),
                     false => format!("{place}\n"),
                 }
             })
@@ -246,15 +254,15 @@ pub(crate) fn pack(units: &[Unit], query: &str, budget: usize) -> String {
             skipped += 1;
             continue;
         }
-        let need = header.chars().count() + unit.text.chars().count() + 1;
+        let need = header.chars().count() + unit.text().chars().count() + 1;
         if need <= room {
             full.push_str(&header);
-            full.push_str(&unit.text);
+            full.push_str(unit.text());
             full.push('\n');
             left -= need;
             whole += 1;
         } else {
-            let kept: String = unit.text.chars().take(text_room).collect();
+            let kept: String = unit.text().chars().take(text_room).collect();
             let kept = kept.rfind('\n').map_or(kept.as_str(), |at| &kept[..at]);
             full.push_str(&header);
             full.push_str(kept);
@@ -289,7 +297,7 @@ mod tests {
     use super::*;
 
     fn unit(address: &str, text: &str) -> Unit {
-        Unit { address: address.to_string(), first_line: 1, last_line: text.lines().count().max(1), text: text.to_string() }
+        Unit { address: address.to_string(), first_line: 1, last_line: text.lines().count().max(1), source: Arc::from(text), span: 0..text.len() }
     }
 
     #[test]
