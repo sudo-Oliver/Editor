@@ -289,6 +289,8 @@ impl Workspace {
             "find" => self.agent_find(command, cx),
             "context" => self.agent_context(command, cx),
             "verify" => self.agent_verify(command, cx),
+            "review" => self.agent_review(command, false, cx),
+            "review_context" => self.agent_review(command, true, cx),
             "navigate" => self.agent_navigate(command, cx),
             "project" => self.agent_project_action(command, cx),
             other => Err(format!("unknown command `{other}`")),

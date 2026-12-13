@@ -40,13 +40,13 @@ fn text(body: String) -> Result<Value, String> {
 /// A section of a file: the heading's line to the line before the next
 /// heading of the same or a higher rank, both from 0, `end` not included.
 pub(super) struct Section {
-    title: String,
-    level: usize,
+    pub(super) title: String,
+    pub(super) level: usize,
     pub(super) start: usize,
-    end: usize,
+    pub(super) end: usize,
 }
 
-fn sections(path: &Path, source: &str) -> Vec<Section> {
+pub(super) fn sections(path: &Path, source: &str) -> Vec<Section> {
     let language = Language::from_path(path);
     let (headings, _) = outline_of(language, source);
     let lines = source.lines().count();
@@ -62,7 +62,7 @@ fn sections(path: &Path, source: &str) -> Vec<Section> {
 }
 
 /// The first `limit` characters, cut at a line, and what was left out.
-fn within(body: &str, limit: usize, hint: &str) -> String {
+pub(super) fn within(body: &str, limit: usize, hint: &str) -> String {
     let total = body.chars().count();
     if total <= limit {
         return body.to_string();
@@ -131,7 +131,7 @@ fn guard(language: Language, old: &str, new: &str) -> Result<(), String> {
 
 impl Workspace {
     /// The text of a file as the editor has it, unsaved changes included.
-    fn agent_text(&self, path: &Path, cx: &App) -> Option<String> {
+    pub(super) fn agent_text(&self, path: &Path, cx: &App) -> Option<String> {
         match self.document_at(path, cx) {
             Some(index) => Some(self.documents[index].view.read(cx).state.buffer().to_string()),
             None => std::fs::read_to_string(path).ok(),
@@ -162,7 +162,7 @@ impl Workspace {
     }
 
     /// The project's text files, the main file first.
-    fn agent_files(&self, cx: &App) -> Vec<PathBuf> {
+    pub(super) fn agent_files(&self, cx: &App) -> Vec<PathBuf> {
         let Some(root) = self.root.clone() else {
             return Vec::new();
         };
