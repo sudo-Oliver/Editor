@@ -14,7 +14,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{
         OnceLock, mpsc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -68,13 +68,25 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
     let (commands, mut incoming) = tokio::sync::mpsc::unbounded_channel::<Command>();
     std::thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
+            let Some(slot) = Slot::take() else {
+                let mut stream = stream;
+                writeln!(stream, "{}", json!({ "error": "too many connections" })).ok();
+                continue;
+            };
             let commands = commands.clone();
-            std::thread::spawn(move || serve(stream, bridge, &commands));
+            std::thread::spawn(move || {
+                let _slot = slot;
+                serve(stream, bridge, &commands)
+            });
         }
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Some((command, reply)) = incoming.recv().await {
-            let wait = command.get("wait_ms").and_then(Value::as_u64).unwrap_or(0).min(10_000);
+            let name = command.get("cmd").and_then(Value::as_str).unwrap_or("");
+            // Reading commands change nothing and need no frame: no waiting
+            // for one either.
+            let reading = is_reading(name);
+            let wait = if reading { 0 } else { command.get("wait_ms").and_then(Value::as_u64).unwrap_or(0).min(10_000) };
             if wait > 0 {
                 cx.background_executor().timer(Duration::from_millis(wait)).await;
             }
@@ -83,7 +95,9 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
             // A window behind others may not draw by itself, and focus and
             // hit areas only change with a frame: draw one before and after.
             let any = gpui::AnyWindowHandle::from(window);
-            any.update(cx, |_, window, cx| window.draw(cx).clear(cx)).ok();
+            if !reading {
+                any.update(cx, |_, window, cx| window.draw(cx).clear(cx)).ok();
+            }
             let answer = match command.get("cmd").and_then(Value::as_str) {
                 Some("build") => super::agent_nav::build(window, &command, cx).await,
                 Some("state" | "open" | "map" | "read" | "cite" | "diag" | "patch" | "find" | "context" | "verify" | "navigate" | "project") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
@@ -95,7 +109,9 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
             }
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-            any.update(cx, |_, window, cx| window.draw(cx).clear(cx)).ok();
+            if !reading {
+                any.update(cx, |_, window, cx| window.draw(cx).clear(cx)).ok();
+            }
             reply.send(match answer {
                 Ok(value) => json!({ "ok": value }),
                 Err(error) => json!({ "error": error }),
@@ -107,6 +123,36 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
     Some(bridge)
 }
 
+/// Commands that only read the project: no frame before or after, no
+/// `wait_ms`. `state` is not one of them, it reads what a frame laid out.
+fn is_reading(cmd: &str) -> bool {
+    matches!(cmd, "map" | "read" | "cite" | "diag" | "find" | "context" | "verify" | "pdf")
+}
+
+/// Open connections at once, and how long one may take to send its token.
+const MAX_CONNECTIONS: usize = 8;
+const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a connection while it lives.
+struct Slot;
+
+impl Slot {
+    fn take() -> Option<Slot> {
+        take_slot(&OPEN, MAX_CONNECTIONS).then_some(Slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn take_slot(open: &AtomicUsize, max: usize) -> bool {
+    open.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| (count < max).then_some(count + 1)).is_ok()
+}
+
 /// A command is a few lines of JSON; more than this is not one.
 const LINE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -115,6 +161,8 @@ fn serve(stream: TcpStream, bridge: &Bridge, commands: &tokio::sync::mpsc::Unbou
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
+    // A connection that sends no token is dropped.
+    stream.set_read_timeout(Some(AUTH_TIMEOUT)).ok();
     let mut reader = BufReader::new(stream);
     let next = |reader: &mut BufReader<TcpStream>| -> Option<String> {
         let mut line = String::new();
@@ -127,6 +175,7 @@ fn serve(stream: TcpStream, bridge: &Bridge, commands: &tokio::sync::mpsc::Unbou
         writeln!(writer, "{}", json!({ "error": "wrong token" })).ok();
         return;
     }
+    reader.get_ref().set_read_timeout(None).ok();
     while let Some(line) = next(&mut reader) {
         if !bridge.enabled.load(Ordering::SeqCst) {
             writeln!(writer, "{}", json!({ "error": "Turned off in the editor's Settings." })).ok();
@@ -361,6 +410,25 @@ mod tests {
         let (one, two) = (token(), token());
         assert_eq!((one.len(), one.chars().all(|ch| ch.is_ascii_hexdigit())), (32, true));
         assert_ne!(one, two);
+    }
+
+    #[test]
+    fn only_reading_commands_skip_frames() {
+        for name in ["map", "read", "cite", "diag", "find", "context", "verify", "pdf"] {
+            assert!(is_reading(name), "{name}");
+        }
+        for name in ["patch", "navigate", "project", "state", "open", "type", "click", "build", ""] {
+            assert!(!is_reading(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn connections_are_limited() {
+        let open = AtomicUsize::new(0);
+        assert!((0..3).all(|_| take_slot(&open, 3)));
+        assert!(!take_slot(&open, 3));
+        open.fetch_sub(1, Ordering::SeqCst);
+        assert!(take_slot(&open, 3));
     }
 
     #[test]
