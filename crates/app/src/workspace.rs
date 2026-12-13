@@ -88,7 +88,10 @@ mod addon_view;
 mod review;
 #[path = "citation_index.rs"]
 mod citation_index;
-#[cfg(feature = "automation")]
+#[cfg(feature = "agent")]
+#[path = "agent.rs"]
+mod agent;
+#[cfg(feature = "agent")]
 #[path = "automation.rs"]
 pub(crate) mod automation;
 

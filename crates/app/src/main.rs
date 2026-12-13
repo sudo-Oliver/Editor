@@ -123,7 +123,7 @@ fn main() {
                 move |window, cx| cx.new(|cx| workspace::Workspace::new(root, window, cx)),
             )
             .expect("window opens");
-            #[cfg(feature = "automation")]
+            #[cfg(feature = "agent")]
             workspace::automation::start(window, cx);
             cx.spawn(async move |cx| {
                 while let Some(path) = opened.recv().await {

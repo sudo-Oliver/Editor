@@ -19,6 +19,13 @@ use serde_json::{Value, json};
 
 const PROTOCOL: &str = "2025-06-18";
 
+/// Sent at the handshake, so that an agent works lean in any project.
+const INSTRUCTIONS: &str = "Editor: a LaTeX/Typst/Markdown writing app, already open on the user's project.\n\
+workspace_map first. It lists files, sections (address sec:<file>#<title>), figures, bib and build state.\n\
+read_unit by address (sec:, lines:<file>:<a>-<b>, bib:<key>, preamble). Never read whole files.\n\
+cite_search before citing: only keys it returns exist. Never invent a key or a quote.\n\
+build_diagnostics for errors, one line each. Reply tersely.";
+
 fn main() {
     let stdin = io::stdin();
     for line in stdin.lock().lines().map_while(Result::ok) {
@@ -35,6 +42,7 @@ fn main() {
                 "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "editor", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": INSTRUCTIONS,
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools() })),
@@ -110,6 +118,25 @@ fn tools() -> Vec<Value> {
             &["x", "y"],
         ),
         tool("editor_screenshot", "A picture of the window as the editor draws it now.", json!({}), &[]),
+        tool(
+            "workspace_map",
+            "The project in a screenful: files with lines and words, sections as `L<line> <level> <title>` (address: `sec:<file>#<title>`), figures, tables, bibliography files and build state. Start here.",
+            json!({ "detail": { "type": "string", "enum": ["outline", "files"], "description": "`files` leaves out the sections." } }),
+            &[],
+        ),
+        tool(
+            "read_unit",
+            "Read one unit of the project by address instead of a whole file: `sec:<file>#<title>` (or `sec:<title>`), `lines:<file>:<from>-<to>` (from 1), `bib:<key>`, `file:<path>` or `preamble`. Unsaved text counts. Long units are cut with a note.",
+            json!({ "target": { "type": "string" }, "max_chars": { "type": "integer", "description": "12000 by default." } }),
+            &["target"],
+        ),
+        tool(
+            "cite_search",
+            "Search the project's bibliography. Returns `key | authors (year) | title`. Only these keys exist: cite nothing else.",
+            json!({ "query": { "type": "string", "description": "Words of author, year, title or venue." }, "limit": { "type": "integer", "description": "8 by default." } }),
+            &["query"],
+        ),
+        tool("build_diagnostics", "Errors and warnings of the last build, one line each: `ERR file:line message`. No log.", json!({}), &[]),
         tool("editor_open", "Open a file or folder in the editor.", json!({ "path": { "type": "string" } }), &["path"]),
     ]
 }
@@ -136,6 +163,10 @@ fn call(name: &str, arguments: Value) -> Value {
             json!({ "cmd": "screenshot", "path": path.to_string_lossy() })
         }
         "editor_open" => json!({ "cmd": "open", "path": arguments.get("path") }),
+        "workspace_map" => json!({ "cmd": "map", "detail": arguments.get("detail") }),
+        "read_unit" => json!({ "cmd": "read", "target": arguments.get("target"), "max_chars": arguments.get("max_chars") }),
+        "cite_search" => json!({ "cmd": "cite", "query": arguments.get("query"), "limit": arguments.get("limit") }),
+        "build_diagnostics" => json!({ "cmd": "diag" }),
         other => return text(format!("unknown tool {other}"), true),
     };
     command["wait_ms"] = wait;
@@ -154,6 +185,10 @@ fn call(name: &str, arguments: Value) -> Value {
                         ] }),
                         Err(error) => text(format!("cannot read the screenshot: {error}"), true),
                     };
+                }
+                // The reading tools answer in plain text already.
+                if let Some(plain) = value.get("text").and_then(Value::as_str) {
+                    return text(plain, false);
                 }
                 text(if value.is_null() { "done".to_string() } else { serde_json::to_string_pretty(&value).unwrap_or_default() }, false)
             }

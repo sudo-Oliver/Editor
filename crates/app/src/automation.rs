@@ -1,7 +1,8 @@
-//! Remote control for development, behind the cargo feature `automation`,
-//! which no release has: an agent such as `tools/editor-mcp` types, presses
-//! keys, runs actions, clicks, reads the state and takes screenshots, as a
-//! person at the window would.
+//! What an agent such as `tools/editor-mcp` asks of the editor, behind the
+//! cargo feature `agent`: the map of the project, a section, a source from
+//! the bibliography, the build's errors (`agent.rs`). The feature
+//! `automation`, which no release has, adds what a person at the window
+//! does: types, presses keys, runs actions, clicks and takes screenshots.
 //!
 //! The editor listens on 127.0.0.1 at a port it picks and writes the port and
 //! a token to `automation.json` in its data folder, readable by this user
@@ -15,9 +16,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use gpui::{
-    App, AsyncApp, Context, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Window, WindowHandle, point, px,
-};
+use gpui::{App, AsyncApp, Context, Window, WindowHandle};
 use serde_json::{Value, json};
 
 use super::Workspace;
@@ -59,7 +58,7 @@ pub(crate) fn start(window: WindowHandle<Workspace>, cx: &mut App) {
             let any = gpui::AnyWindowHandle::from(window);
             any.update(cx, |_, window, cx| window.draw(cx).clear(cx)).ok();
             let answer = match command.get("cmd").and_then(Value::as_str) {
-                Some("state" | "open") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
+                Some("state" | "open" | "map" | "read" | "cite" | "diag") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
                 _ => any.update(cx, |_, window, cx| input(&command, window, cx)),
             }
             .map_err(|error| error.to_string())
@@ -124,65 +123,81 @@ fn field<'a>(command: &'a Value, name: &str) -> Result<&'a str, String> {
     command.get(name).and_then(Value::as_str).ok_or_else(|| format!("`{name}` is missing"))
 }
 
-fn text_keystroke(ch: char) -> Keystroke {
-    let key = match ch {
-        '\n' => return Keystroke::parse("enter").expect("enter parses"),
-        '\t' => return Keystroke::parse("tab").expect("tab parses"),
-        ' ' => "space".to_string(),
-        ch => ch.to_lowercase().to_string(),
-    };
-    Keystroke { modifiers: Modifiers { shift: ch.is_uppercase(), ..Modifiers::default() }, key, key_char: Some(ch.to_string()) }
+#[cfg(feature = "automation")]
+mod keys {
+    use gpui::{App, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Window, point, px};
+    use serde_json::{Value, json};
+
+    use super::field;
+
+    fn text_keystroke(ch: char) -> Keystroke {
+        let key = match ch {
+            '\n' => return Keystroke::parse("enter").expect("enter parses"),
+            '\t' => return Keystroke::parse("tab").expect("tab parses"),
+            ' ' => "space".to_string(),
+            ch => ch.to_lowercase().to_string(),
+        };
+        Keystroke { modifiers: Modifiers { shift: ch.is_uppercase(), ..Modifiers::default() }, key, key_char: Some(ch.to_string()) }
+    }
+
+    pub(super) fn input(command: &Value, window: &mut Window, cx: &mut App) -> Result<Value, String> {
+
+        let number = |name: &str| command.get(name).and_then(Value::as_f64).ok_or_else(|| format!("`{name}` is missing"));
+        match command.get("cmd").and_then(Value::as_str).unwrap_or("") {
+            "type" => {
+                for ch in field(command, "text")?.chars() {
+                    window.dispatch_keystroke(text_keystroke(ch), cx);
+                }
+                Ok(Value::Null)
+            }
+            "keys" => {
+                for keys in field(command, "keys")?.split_whitespace() {
+                    let keystroke = Keystroke::parse_with_os(keys, cx.platform_info().os).map_err(|error| format!("{keys}: {error}"))?;
+                    window.dispatch_keystroke(keystroke, cx);
+                }
+                Ok(Value::Null)
+            }
+            "action" => {
+                let action = cx.build_action(field(command, "name")?, command.get("data").cloned()).map_err(|error| error.to_string())?;
+                window.dispatch_action(action, cx);
+                Ok(Value::Null)
+            }
+            "actions" => Ok(json!(cx.all_action_names())),
+            "click" => {
+                let position = point(px(number("x")? as f32), px(number("y")? as f32));
+                let button = match command.get("button").and_then(Value::as_str) {
+                    Some("right") => MouseButton::Right,
+                    _ => MouseButton::Left,
+                };
+                let click_count = command.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let modifiers = Modifiers { platform: command.get("cmd_key").and_then(Value::as_bool).unwrap_or(false), ..Modifiers::default() };
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false }), cx);
+                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
+                Ok(Value::Null)
+            }
+            "move" => {
+                let position = point(px(number("x")? as f32), px(number("y")? as f32));
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() }), cx);
+                Ok(Value::Null)
+            }
+            "screenshot" => {
+                let path = field(command, "path")?;
+                let image = window.render_to_image().map_err(|error| error.to_string())?;
+                image.save(path).map_err(|error| error.to_string())?;
+                Ok(json!({ "path": path, "width": image.width(), "height": image.height(), "scale": window.scale_factor() }))
+            }
+            other => Err(format!("unknown command `{other}`; known: state, type, keys, action, actions, click, move, screenshot, open")),
+        }
+    }
 }
 
-fn input(command: &Value, window: &mut Window, cx: &mut App) -> Result<Value, String> {
+#[cfg(feature = "automation")]
+use keys::input;
 
-    let number = |name: &str| command.get(name).and_then(Value::as_f64).ok_or_else(|| format!("`{name}` is missing"));
-    match command.get("cmd").and_then(Value::as_str).unwrap_or("") {
-        "type" => {
-            for ch in field(command, "text")?.chars() {
-                window.dispatch_keystroke(text_keystroke(ch), cx);
-            }
-            Ok(Value::Null)
-        }
-        "keys" => {
-            for keys in field(command, "keys")?.split_whitespace() {
-                let keystroke = Keystroke::parse_with_os(keys, cx.platform_info().os).map_err(|error| format!("{keys}: {error}"))?;
-                window.dispatch_keystroke(keystroke, cx);
-            }
-            Ok(Value::Null)
-        }
-        "action" => {
-            let action = cx.build_action(field(command, "name")?, command.get("data").cloned()).map_err(|error| error.to_string())?;
-            window.dispatch_action(action, cx);
-            Ok(Value::Null)
-        }
-        "actions" => Ok(json!(cx.all_action_names())),
-        "click" => {
-            let position = point(px(number("x")? as f32), px(number("y")? as f32));
-            let button = match command.get("button").and_then(Value::as_str) {
-                Some("right") => MouseButton::Right,
-                _ => MouseButton::Left,
-            };
-            let click_count = command.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
-            let modifiers = Modifiers { platform: command.get("cmd_key").and_then(Value::as_bool).unwrap_or(false), ..Modifiers::default() };
-            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
-            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false }), cx);
-            window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
-            Ok(Value::Null)
-        }
-        "move" => {
-            let position = point(px(number("x")? as f32), px(number("y")? as f32));
-            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() }), cx);
-            Ok(Value::Null)
-        }
-        "screenshot" => {
-            let path = field(command, "path")?;
-            let image = window.render_to_image().map_err(|error| error.to_string())?;
-            image.save(path).map_err(|error| error.to_string())?;
-            Ok(json!({ "path": path, "width": image.width(), "height": image.height(), "scale": window.scale_factor() }))
-        }
-        other => Err(format!("unknown command `{other}`; known: state, type, keys, action, actions, click, move, screenshot, open")),
-    }
+#[cfg(not(feature = "automation"))]
+fn input(_: &Value, _: &mut Window, _: &mut App) -> Result<Value, String> {
+    Err("typing, clicking and screenshots need a build with the feature `automation`".to_string())
 }
 
 impl Workspace {
@@ -193,6 +208,10 @@ impl Workspace {
                 self.open_path(field(command, "path")?.into(), window, cx);
                 Ok(Value::Null)
             }
+            "map" => self.agent_map(command, cx),
+            "read" => self.agent_read(command, cx),
+            "cite" => self.agent_cite(command),
+            "diag" => Ok(self.agent_diagnostics()),
             other => Err(format!("unknown command `{other}`")),
         }
     }
