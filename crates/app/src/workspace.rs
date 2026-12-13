@@ -95,6 +95,9 @@ mod agent;
 #[path = "agent_context.rs"]
 mod agent_context;
 #[cfg(feature = "agent")]
+#[path = "agent_pdf.rs"]
+mod agent_pdf;
+#[cfg(feature = "agent")]
 #[path = "automation.rs"]
 pub(crate) mod automation;
 

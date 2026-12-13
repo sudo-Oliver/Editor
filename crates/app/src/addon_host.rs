@@ -1325,7 +1325,7 @@ pub(super) fn pdf_page_width(width: Option<u32>) -> u32 {
     width.unwrap_or(PDF_PAGE_WIDTH).clamp(100, PDF_PAGE_WIDTH_MAX)
 }
 
-fn save_png(width: u32, height: u32, mut bgra: Vec<u8>, page: usize) -> Result<PathBuf, String> {
+pub(super) fn save_png(width: u32, height: u32, mut bgra: Vec<u8>, page: usize) -> Result<PathBuf, String> {
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
