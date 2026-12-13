@@ -154,7 +154,17 @@ fn token() -> String {
     let mut bytes = [0u8; 16];
     #[cfg(unix)]
     let filled = std::fs::File::open("/dev/urandom").and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes)).is_ok();
-    #[cfg(not(unix))]
+    // The system's preferred generator, as `getrandom` uses on Windows.
+    #[cfg(windows)]
+    let filled = unsafe {
+        windows_sys::Win32::Security::Cryptography::BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            windows_sys::Win32::Security::Cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    } == 0;
+    #[cfg(not(any(unix, windows)))]
     let filled = false;
     if !filled {
         // Each `RandomState` starts from keys the system picked at random.
