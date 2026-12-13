@@ -131,6 +131,18 @@ pub(super) fn grams(words: &[String]) -> HashSet<String> {
 }
 
 /// `|S ∩ P| / min(|S|, |P|)`, 0 when either is empty.
+/// The one key behind most close matches, when it is behind so many that the
+/// library more likely holds this text itself than a source it copies: at
+/// least 3 sentences and half of those checked.
+pub(super) fn likely_self(found: &[(Option<String>, String)], checked: usize) -> Option<(String, usize)> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for key in found.iter().filter_map(|(key, _)| key.as_deref()) {
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    let (key, count) = counts.into_iter().max_by_key(|(key, count)| (*count, std::cmp::Reverse(*key)))?;
+    (count >= 3 && count * 2 >= checked).then(|| (key.to_string(), count))
+}
+
 pub(super) fn containment(sentence: &HashSet<String>, passage: &HashSet<String>) -> f64 {
     let smaller = sentence.len().min(passage.len());
     if smaller == 0 {
@@ -700,12 +712,14 @@ async fn similar(window: WindowHandle<Workspace>, command: &Value, cx: &mut Asyn
         },
         _ => return Ok(Err("Give `text` or `target` (an address such as sec:<file>#<title>).".to_string())),
     };
+    // Keys the person says to leave out, such as their own paper in the library.
+    let exclude: HashSet<String> = command.get("exclude").and_then(Value::as_array).map(|keys| keys.iter().filter_map(|key| key.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let quoted = quoted_ranges(&raw);
     let ranges = sentences(&raw);
     let abstracts: Vec<(String, HashSet<String>)> = window.read_with(cx, |workspace, _| {
         workspace.citations.entries.iter().filter(|entry| !entry.abstract_text.trim().is_empty()).map(|entry| (entry.key.clone(), grams(&norm_words(&entry.abstract_text)))).collect()
     })?;
-    let mut out = Vec::new();
+    let mut out: Vec<(Option<String>, String)> = Vec::new();
     let mut notes = Vec::new();
     let (mut checked, mut searches, mut long) = (0, 0, 0);
     // None: not known yet; Some(false): no add-on answered, compare abstracts only.
@@ -752,14 +766,14 @@ async fn similar(window: WindowHandle<Workspace>, command: &Value, cx: &mut Asyn
             }
         }
         checked += 1;
-        let Some((key, share, snippet)) = candidates.into_iter().filter(|(_, share, _)| *share >= CLOSE_SHARE).max_by(|left, right| left.1.total_cmp(&right.1)) else {
+        let Some((key, share, snippet)) = candidates.into_iter().filter(|(key, share, _)| *share >= CLOSE_SHARE && !exclude.contains(key)).max_by(|left, right| left.1.total_cmp(&right.1)) else {
             continue;
         };
         let start = agent_context::cut(&agent_context::plain(sentence), 70);
         if cites.contains(&key) {
             notes.push(format!("note: sentence {} is close to {key} ({share:.2}) and cites it; quote it if these are the source's words", number + 1));
         } else {
-            out.push(format!("CLOSE to {key} ({share:.2}): \"{snippet}\" | sentence {}: \"{start}\"", number + 1));
+            out.push((Some(key.clone()), format!("CLOSE to {key} ({share:.2}): \"{snippet}\" | sentence {}: \"{start}\"", number + 1)));
         }
     }
     // Quotations that cite nobody: a citation must stand in a sentence the quote touches.
@@ -773,14 +787,22 @@ async fn similar(window: WindowHandle<Workspace>, command: &Value, cx: &mut Asyn
         // Also the bracket right after the closing mark: `“…” [@key]`, `''~\cite{k}`.
         let tail_end = raw[to..].char_indices().nth(40).map_or(raw.len(), |(at, _)| to + at);
         if cited_keys(&raw[from..tail_end]).is_empty() {
-            out.push(format!("QUOTE without citation: \"{}\"", agent_context::cut(&text, 80)));
+            out.push((None, format!("QUOTE without citation: \"{}\"", agent_context::cut(&text, 80))));
         }
     }
     let mut report = vec![format!("similarity_check: {} sentences, {long} of {MIN_WORDS}+ words, {checked} checked, {searches} library searches", ranges.len())];
     if out.is_empty() {
         report.push("no close passages, no uncited quotes".to_string());
     }
-    report.extend(out);
+    if let Some((key, count)) = likely_self(&out, checked) {
+        report.push(format!(
+            "note: {key} matches {count} of {checked} checked sentences. That is what a copy of this very text in the library looks like (an earlier PDF of the paper). If {key} is your own work, run again with exclude: [\"{key}\"]; the matches are listed below all the same"
+        ));
+    }
+    if !exclude.is_empty() {
+        report.push(format!("left out on request: {}", exclude.iter().cloned().collect::<Vec<_>>().join(", ")));
+    }
+    report.extend(out.into_iter().map(|(_, line)| line));
     report.extend(notes);
     if let Some(at) = capped_at {
         report.push(format!("cut short: the cap of {MAX_SEARCHES} searches was reached at sentence {at}; check the rest in another call"));
@@ -853,6 +875,14 @@ mod tests {
         let german = [Passage { place: "Notes".into(), page: String::new(), text: "Wissensgraphen verknüpfen Entitäten über typisierte Relationen.".into() }];
         assert!(matches!(judge("Ein Wissensgraph verknüpft Entitäten durch Relationen", None, "Wissensgraphen", &german), Verdict::Supported(_)));
         assert_eq!(judge("Wissensgraphen senken die Kosten im Bankwesen", None, "Wissensgraphen", &german), Verdict::NotFound);
+    }
+
+    #[test]
+    fn a_source_behind_most_matches_is_likely_the_text_itself() {
+        let line = |key: &str| (Some(key.to_string()), String::new());
+        assert_eq!(likely_self(&[line("Me2025"), line("Me2025"), line("Me2025"), line("Hogan2021")], 6), Some(("Me2025".to_string(), 3)));
+        assert_eq!(likely_self(&[line("Me2025"), line("Me2025"), line("Me2025")], 20), None);
+        assert_eq!(likely_self(&[line("Me2025"), line("Me2025"), (None, String::new())], 2), None);
     }
 
     #[test]

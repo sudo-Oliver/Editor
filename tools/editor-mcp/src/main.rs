@@ -234,7 +234,7 @@ fn tools() -> Vec<Value> {
         tool(
             "similarity_check",
             "Finds sentences that copy a source without quotation marks (CLOSE to <key>: word 5-gram overlap with the library's full text) and quotations without a citation. Give `text`, or `target` (sec:/lines: address). States the scope searched: the user's library, never the internet. At most 40 searches per call.",
-            json!({ "text": { "type": "string" }, "target": { "type": "string" } }),
+            json!({ "text": { "type": "string" }, "target": { "type": "string" }, "exclude": { "type": "array", "items": { "type": "string" }, "description": "Keys to leave out, such as the user's own paper in the library." } }),
             &[],
         ),
         tool("build_diagnostics", "Errors and warnings of the last build, one line each: `ERR file:line message`. No log.", json!({}), &[]),
@@ -291,7 +291,7 @@ fn call(name: &str, arguments: Value) -> Value {
         "source_info" => json!({ "cmd": "source_info", "key": arguments.get("key") }),
         // Each source may take the add-on 3 s: a longer read timeout.
         "check_claims" => json!({ "cmd": "claims", "claims": arguments.get("claims"), "wait_seconds": 150 }),
-        "similarity_check" => json!({ "cmd": "similar", "text": arguments.get("text"), "target": arguments.get("target"), "wait_seconds": 150 }),
+        "similarity_check" => json!({ "cmd": "similar", "text": arguments.get("text"), "target": arguments.get("target"), "exclude": arguments.get("exclude"), "wait_seconds": 150 }),
         "source_search" => json!({ "cmd": "source_search", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "build_diagnostics" => json!({ "cmd": "diag" }),
         "build_and_diagnose" => json!({ "cmd": "build", "wait_seconds": arguments.get("wait_seconds") }),
