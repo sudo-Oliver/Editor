@@ -18,7 +18,10 @@ use editor_core::{HeadingKind, Language, outline_of};
 use gpui::App;
 use serde_json::{Value, json};
 
-use super::Workspace;
+use super::{
+    Workspace,
+    agent_context::{self, Unit},
+};
 use crate::{file_tree, outline};
 
 /// What `read` returns at most, unless the agent asks for more.
@@ -399,6 +402,108 @@ impl Workspace {
         }
         cx.notify();
         text(format!("done: {summary}, unsaved (Cmd+Z undoes){}", if warnings.is_empty() { String::new() } else { format!("\nnote: {}", warnings.join("; ")) }))
+    }
+
+    /// Every section of the project with its own text (up to the next
+    /// heading of any rank), in reading order.
+    fn agent_units(&self, cx: &App) -> Vec<Unit> {
+        let mut units = Vec::new();
+        for path in self.agent_files(cx) {
+            let Some(source) = self.agent_text(&path, cx) else {
+                continue;
+            };
+            let relative = self.relative_to_project(&path);
+            let lines: Vec<&str> = source.lines().collect();
+            let found = sections(&path, &source);
+            for (position, section) in found.iter().enumerate() {
+                let end = found.get(position + 1).map_or(lines.len(), |next| next.start).max(section.start + 1).min(lines.len().max(section.start + 1));
+                units.push(Unit {
+                    address: format!("sec:{relative}#{}", section.title),
+                    first_line: section.start + 1,
+                    last_line: end,
+                    text: lines.get(section.start..end.min(lines.len())).unwrap_or(&[]).join("\n"),
+                });
+            }
+        }
+        units
+    }
+
+    /// The sections that speak of the words, best first, each with the line
+    /// that matches: where to read, not what to read.
+    pub(super) fn agent_find(&self, command: &Value, cx: &App) -> Result<Value, String> {
+        let query = command.get("query").and_then(Value::as_str).ok_or("`query` is missing")?;
+        let limit = command.get("limit").and_then(Value::as_u64).map_or(6, |limit| (limit as usize).clamp(1, 30));
+        let units = self.agent_units(cx);
+        let ranked = agent_context::rank(&units, query);
+        if ranked.is_empty() {
+            return text(format!("nothing in {} sections matches `{query}`", units.len()));
+        }
+        text(
+            ranked
+                .iter()
+                .take(limit)
+                .map(|(position, _)| {
+                    let unit = &units[*position];
+                    format!("{} L{}-{} | {}", unit.address, unit.first_line, unit.last_line, agent_context::snippet(unit, query, 140))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    /// The context for a question in a budget: matching sections in full,
+    /// every section as one line, and what did not fit, said.
+    pub(super) fn agent_context(&self, command: &Value, cx: &App) -> Result<Value, String> {
+        let query = command.get("query").and_then(Value::as_str).unwrap_or("");
+        let budget = command.get("budget_chars").and_then(Value::as_u64).map_or(8_000, |budget| (budget as usize).clamp(1_000, 100_000));
+        let units = self.agent_units(cx);
+        if units.is_empty() {
+            return Err("The project has no sections.".to_string());
+        }
+        text(agent_context::pack(&units, query, budget))
+    }
+
+    /// Whether what an agent is about to write is in the project: a quote in
+    /// the text (or in one section), keys in the bibliography, labels.
+    pub(super) fn agent_verify(&self, command: &Value, cx: &App) -> Result<Value, String> {
+        let strings = |name: &str| -> Vec<String> { command.get(name).and_then(Value::as_array).map(|list| list.iter().filter_map(|item| item.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+        let (quotes, keys, labels) = (strings("quotes"), strings("keys"), strings("labels"));
+        if quotes.is_empty() && keys.is_empty() && labels.is_empty() {
+            return Err("Give `quotes`, `keys` or `labels` to check.".to_string());
+        }
+        let mut out = Vec::new();
+        if !quotes.is_empty() {
+            let mut units = self.agent_units(cx);
+            if let Some(target) = command.get("target").and_then(Value::as_str) {
+                let wanted = target.strip_prefix("sec:").unwrap_or(target).to_lowercase();
+                units.retain(|unit| unit.address.to_lowercase().contains(&wanted));
+            }
+            for quote in &quotes {
+                let short = agent_context::cut(quote, 50);
+                match units.iter().find(|unit| agent_context::contains_quote(&unit.text, quote)) {
+                    Some(unit) => out.push(format!("quote `{short}`: FOUND {} L{}-{}", unit.address, unit.first_line, unit.last_line)),
+                    None => {
+                        let near = agent_context::rank(&units, quote).first().map(|(position, _)| units[*position].address.clone());
+                        out.push(format!("quote `{short}`: NOT IN THE TEXT{}", near.map(|address| format!("; nearest {address}")).unwrap_or_default()));
+                    }
+                }
+            }
+        }
+        if !keys.is_empty() {
+            if !self.citations_ready {
+                return Err("The bibliography is still being read. Try again in a moment.".to_string());
+            }
+            for key in &keys {
+                match self.citations.entry(key) {
+                    Some(entry) => out.push(format!("key {key}: ok, {} ({})", entry.authors, entry.year)),
+                    None => out.push(format!("key {key}: NOT IN THE BIBLIOGRAPHY{}", self.citations.entry_ignoring_case(key).map(|entry| format!("; did you mean {}", entry.key)).unwrap_or_default())),
+                }
+            }
+        }
+        for label in &labels {
+            out.push(format!("label {label}: {}", if self.citations.knows_label(label) { "ok" } else { "NOT DEFINED" }));
+        }
+        text(out.join("\n"))
     }
 
     /// Sources of the bibliography that match, as `key | authors (year) | title`.

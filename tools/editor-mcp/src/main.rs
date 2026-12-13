@@ -24,7 +24,7 @@ const INSTRUCTIONS: &str = "Editor: a LaTeX/Typst/Markdown writing app, already 
 workspace_map first. It lists files, sections (address sec:<file>#<title>), figures, bib and build state.\n\
 read_unit by address (sec:, lines:<file>:<a>-<b>, bib:<key>, preamble). Never read whole files.\n\
 patch_unit to edit by address: one Cmd+Z step, unsaved, refused if braces or cite keys break.\n\
-cite_search before citing: only keys it returns exist. Never invent a key or a quote.\n\
+cite_search before citing: only keys it returns exist. find_text or context_pack to locate what the paper says; verify quotes and keys before you state them. Never invent a key or a quote.\n\
 build_diagnostics for errors, one line each. Reply tersely.";
 
 fn main() {
@@ -149,6 +149,29 @@ fn tools() -> Vec<Value> {
             }),
             &["target", "content"],
         ),
+        tool(
+            "find_text",
+            "Search the TEXT of the project (not the bibliography) by words, ranked by relevance over sections. Returns `sec:<file>#<title> L<a>-<b> | best matching line`. Use it to find where something is written or whether it is, before claiming it.",
+            json!({ "query": { "type": "string" }, "limit": { "type": "integer", "description": "6 by default." } }),
+            &["query"],
+        ),
+        tool(
+            "context_pack",
+            "The context for a question in a budget of characters: sections that match the query in full (best first, cut with a note), every section as one line with its first sentence, and what did not fit. Use it instead of reading chapters. Without a query: the overview only.",
+            json!({ "query": { "type": "string" }, "budget_chars": { "type": "integer", "description": "8000 by default, 1000 to 100000." } }),
+            &[],
+        ),
+        tool(
+            "verify",
+            "Check what you are about to write against the project: `quotes` must stand in the text (spacing, case and LaTeX commands ignored; `target` limits them to a section), `keys` must be in the bibliography, `labels` must be defined. Answers FOUND/ok or NOT IN THE TEXT / NOT IN THE BIBLIOGRAPHY / NOT DEFINED. Never state that the paper says something that this does not confirm.",
+            json!({
+                "quotes": { "type": "array", "items": { "type": "string" } },
+                "target": { "type": "string", "description": "A section address or part of its title." },
+                "keys": { "type": "array", "items": { "type": "string" } },
+                "labels": { "type": "array", "items": { "type": "string" } },
+            }),
+            &[],
+        ),
         tool("build_diagnostics", "Errors and warnings of the last build, one line each: `ERR file:line message`. No log.", json!({}), &[]),
         tool("editor_open", "Open a file or folder in the editor.", json!({ "path": { "type": "string" } }), &["path"]),
     ]
@@ -180,6 +203,9 @@ fn call(name: &str, arguments: Value) -> Value {
         "read_unit" => json!({ "cmd": "read", "target": arguments.get("target"), "max_chars": arguments.get("max_chars") }),
         "cite_search" => json!({ "cmd": "cite", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "build_diagnostics" => json!({ "cmd": "diag" }),
+        "find_text" => json!({ "cmd": "find", "query": arguments.get("query"), "limit": arguments.get("limit") }),
+        "context_pack" => json!({ "cmd": "context", "query": arguments.get("query"), "budget_chars": arguments.get("budget_chars") }),
+        "verify" => json!({ "cmd": "verify", "quotes": arguments.get("quotes"), "keys": arguments.get("keys"), "labels": arguments.get("labels"), "target": arguments.get("target") }),
         "patch_unit" => json!({ "cmd": "patch", "target": arguments.get("target"), "mode": arguments.get("mode"), "content": arguments.get("content"), "dry_run": arguments.get("dry_run") }),
         other => return text(format!("unknown tool {other}"), true),
     };
