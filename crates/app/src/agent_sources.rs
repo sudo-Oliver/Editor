@@ -25,9 +25,9 @@ const NO_ADDON: &str = "no source add-on answered; only the bibliography entry i
 
 /// Hits an add-on sent for the query an agent waits on.
 pub(super) struct Hits {
-    query: String,
-    hits: Vec<CitationHit>,
-    answered: usize,
+    pub(super) query: String,
+    pub(super) hits: Vec<CitationHit>,
+    pub(super) answered: usize,
 }
 
 impl Workspace {
@@ -41,7 +41,7 @@ impl Workspace {
     }
 
     /// Panels that run and asked for `kind`.
-    fn agent_panels_wanting(&self, kind: EventKind, cx: &gpui::App) -> Vec<gpui::Entity<crate::addon_panel::AddonPanel>> {
+    pub(super) fn agent_panels_wanting(&self, kind: EventKind, cx: &gpui::App) -> Vec<gpui::Entity<crate::addon_panel::AddonPanel>> {
         self.addon_panels.iter().filter(|entry| entry.panel.read(cx).wants(kind)).map(|entry| entry.panel.clone()).collect()
     }
 
