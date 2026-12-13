@@ -92,6 +92,9 @@ mod citation_index;
 #[path = "agent.rs"]
 mod agent;
 #[cfg(feature = "agent")]
+#[path = "agent_audit.rs"]
+mod agent_audit;
+#[cfg(feature = "agent")]
 #[path = "agent_nav.rs"]
 mod agent_nav;
 #[cfg(feature = "agent")]

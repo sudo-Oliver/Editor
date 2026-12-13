@@ -25,7 +25,7 @@ workspace_map first. It lists files, sections (address sec:<file>#<title>), figu
 read_unit by address (sec:, lines:<file>:<a>-<b>, bib:<key>, preamble). Never read whole files.\n\
 patch_unit to edit by address: one Cmd+Z step, unsaved, refused if braces or cite keys break.\n\
 cite_search before citing: only keys it returns exist. find_text or context_pack to locate what the paper says; verify quotes and keys before you state them. Never invent a key or a quote.\n\
-build_diagnostics for errors, one line each. build_and_diagnose builds and waits. pdf_inspect to check a built page (text, boxes, image). ui_navigate shows the user a place; project_action saves or checkpoints. Reply tersely.";
+build_diagnostics for errors, one line each. build_and_diagnose builds and waits. pdf_inspect to check a built page (text, boxes, image). ui_navigate shows the user a place; project_action saves or checkpoints. paper_audit before declaring a section finished. Reply tersely.";
 
 fn main() {
     let stdin = io::stdin();
@@ -173,6 +173,17 @@ fn tools() -> Vec<Value> {
             }),
             &[],
         ),
+        tool(
+            "paper_audit",
+            "Mechanical audit, deterministic, no model: claims without a citation, acronyms used before definition or twice, undefined/duplicate/unreferenced labels, bib entries unused or lacking fields or twin, numbers written two ways, style slips (e.g. without comma, contractions, TODO, ??), section word budget. One line per finding: `<check> <file>:<line> <message> :: <exact text>`, most serious first, then a summary that names the checks that ran. Run it before declaring a section finished and fix what it names.",
+            json!({
+                "scope": { "type": "string", "description": "project (default), a file path, or sec:<file>#<title>." },
+                "checks": { "type": "array", "items": { "type": "string", "enum": ["uncited", "acronyms", "refs", "bib", "numbers", "style", "budget"] }, "description": "All by default." },
+                "limit": { "type": "integer", "description": "40 findings by default." },
+                "max_words": { "type": "integer", "description": "Word limit of the whole paper, for the budget check." },
+            }),
+            &[],
+        ),
         tool("build_diagnostics", "Errors and warnings of the last build, one line each: `ERR file:line message`. No log.", json!({}), &[]),
         tool(
             "pdf_inspect",
@@ -229,6 +240,7 @@ fn call(name: &str, arguments: Value) -> Value {
         "find_text" => json!({ "cmd": "find", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "context_pack" => json!({ "cmd": "context", "query": arguments.get("query"), "budget_chars": arguments.get("budget_chars") }),
         "verify" => json!({ "cmd": "verify", "quotes": arguments.get("quotes"), "keys": arguments.get("keys"), "labels": arguments.get("labels"), "target": arguments.get("target") }),
+        "paper_audit" => json!({ "cmd": "audit", "scope": arguments.get("scope"), "checks": arguments.get("checks"), "limit": arguments.get("limit"), "max_words": arguments.get("max_words") }),
         "patch_unit" => json!({ "cmd": "patch", "target": arguments.get("target"), "mode": arguments.get("mode"), "content": arguments.get("content"), "dry_run": arguments.get("dry_run"), "suggest": arguments.get("suggest") }),
         "pdf_inspect" => json!({ "cmd": "pdf", "page": arguments.get("page"), "mode": arguments.get("mode"), "max_chars": arguments.get("max_chars") }),
         other => return text(format!("unknown tool {other}"), true),
