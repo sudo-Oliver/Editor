@@ -25,7 +25,7 @@ workspace_map first. It lists files, sections (address sec:<file>#<title>), figu
 read_unit by address (sec:, lines:<file>:<a>-<b>, bib:<key>, preamble). Never read whole files.\n\
 patch_unit to edit by address: one Cmd+Z step, unsaved, refused if braces or cite keys break.\n\
 cite_search before citing: only keys it returns exist. find_text or context_pack to locate what the paper says; verify quotes and keys before you state them. Never invent a key or a quote.\n\
-build_diagnostics for errors, one line each. pdf_inspect to check a built page (text, boxes, image). Reply tersely.";
+build_diagnostics for errors, one line each. build_and_diagnose builds and waits. pdf_inspect to check a built page (text, boxes, image). ui_navigate shows the user a place; project_action saves or checkpoints. Reply tersely.";
 
 fn main() {
     let stdin = io::stdin();
@@ -180,6 +180,19 @@ fn tools() -> Vec<Value> {
             json!({ "page": { "type": "integer", "description": "From 1." }, "mode": { "type": "string", "enum": ["text", "boxes", "image"] }, "max_chars": { "type": "integer", "description": "Cut text mode here (default 6000)." } }),
             &["page"],
         ),
+        tool("build_and_diagnose", "Build the project, wait for it to end, answer `OK (<ms>, <pages>p)` or `ERR file:line message` lines.", json!({ "wait_seconds": { "type": "integer", "description": "Default 60, max 300." } }), &[]),
+        tool(
+            "ui_navigate",
+            "Show the user a place: opens the file, puts the cursor on the unit's first line, optionally moves the PDF there.",
+            json!({ "target": { "type": "string", "description": "sec:<file>#<title>, lines:<file>:<a>-<b> or file:<path>." }, "show_pdf": { "type": "boolean" } }),
+            &["target"],
+        ),
+        tool(
+            "project_action",
+            "A safe project action: save_all, git_checkpoint (commit of all changes, needs `message`, never pushes) or refresh_citations.",
+            json!({ "cmd": { "type": "string", "enum": ["save_all", "git_checkpoint", "refresh_citations"] }, "message": { "type": "string" } }),
+            &["cmd"],
+        ),
         tool("editor_open", "Open a file or folder in the editor.", json!({ "path": { "type": "string" } }), &["path"]),
     ]
 }
@@ -210,6 +223,9 @@ fn call(name: &str, arguments: Value) -> Value {
         "read_unit" => json!({ "cmd": "read", "target": arguments.get("target"), "max_chars": arguments.get("max_chars") }),
         "cite_search" => json!({ "cmd": "cite", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "build_diagnostics" => json!({ "cmd": "diag" }),
+        "build_and_diagnose" => json!({ "cmd": "build", "wait_seconds": arguments.get("wait_seconds") }),
+        "ui_navigate" => json!({ "cmd": "navigate", "target": arguments.get("target"), "show_pdf": arguments.get("show_pdf") }),
+        "project_action" => json!({ "cmd": "project", "cmd_name": arguments.get("cmd"), "message": arguments.get("message") }),
         "find_text" => json!({ "cmd": "find", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "context_pack" => json!({ "cmd": "context", "query": arguments.get("query"), "budget_chars": arguments.get("budget_chars") }),
         "verify" => json!({ "cmd": "verify", "quotes": arguments.get("quotes"), "keys": arguments.get("keys"), "labels": arguments.get("labels"), "target": arguments.get("target") }),
@@ -283,7 +299,7 @@ fn endpoint() -> Result<(u16, String, u32), String> {
 fn send(command: &Value) -> Result<Value, String> {
     let (port, token, _) = endpoint()?;
     let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|_| "The editor does not answer: it quit or crashed. editor_log shows why; editor_launch starts it again.".to_string())?;
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(command.get("wait_seconds").and_then(Value::as_u64).map_or(30, |wait| wait.min(300) + 30)))).ok();
     let mut writer = stream.try_clone().map_err(|error| error.to_string())?;
     writeln!(writer, "{token}\n{command}").map_err(|error| error.to_string())?;
     let mut line = String::new();

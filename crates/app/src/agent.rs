@@ -39,10 +39,10 @@ fn text(body: String) -> Result<Value, String> {
 
 /// A section of a file: the heading's line to the line before the next
 /// heading of the same or a higher rank, both from 0, `end` not included.
-struct Section {
+pub(super) struct Section {
     title: String,
     level: usize,
-    start: usize,
+    pub(super) start: usize,
     end: usize,
 }
 
@@ -140,7 +140,7 @@ impl Workspace {
 
     /// A path of the project, as the map writes it. Nothing outside the
     /// project is reachable.
-    fn agent_path(&self, name: &str) -> Result<PathBuf, String> {
+    pub(super) fn agent_path(&self, name: &str) -> Result<PathBuf, String> {
         let root = self.root.clone().ok_or("No project is open.")?;
         let name = name.trim();
         let path = if Path::new(name).is_absolute() { PathBuf::from(name) } else { root.join(name) };
@@ -271,7 +271,7 @@ impl Workspace {
 
     /// The section `<file>#<title>` or `<title>` names: an exact title, else
     /// the only one that contains it.
-    fn agent_section(&self, rest: &str, cx: &App) -> Result<(PathBuf, String, Section), String> {
+    pub(super) fn agent_section(&self, rest: &str, cx: &App) -> Result<(PathBuf, String, Section), String> {
         let (file, title) = match rest.split_once('#') {
             Some((file, title)) => (Some(file), title.trim()),
             None => (None, rest.trim()),

@@ -85,7 +85,8 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
             let any = gpui::AnyWindowHandle::from(window);
             any.update(cx, |_, window, cx| window.draw(cx).clear(cx)).ok();
             let answer = match command.get("cmd").and_then(Value::as_str) {
-                Some("state" | "open" | "map" | "read" | "cite" | "diag" | "patch" | "find" | "context" | "verify") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
+                Some("build") => super::agent_nav::build(window, &command, cx).await,
+                Some("state" | "open" | "map" | "read" | "cite" | "diag" | "patch" | "find" | "context" | "verify" | "navigate" | "project") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
                 Some("pdf") => match window.update(cx, |workspace, _, _| workspace.agent_pdf_path()) {
                     Ok(pdf) => Ok(super::agent_pdf::answer(pdf, &command, cx).await),
                     Err(error) => Err(error),
@@ -288,6 +289,8 @@ impl Workspace {
             "find" => self.agent_find(command, cx),
             "context" => self.agent_context(command, cx),
             "verify" => self.agent_verify(command, cx),
+            "navigate" => self.agent_navigate(command, cx),
+            "project" => self.agent_project_action(command, cx),
             other => Err(format!("unknown command `{other}`")),
         }
     }
