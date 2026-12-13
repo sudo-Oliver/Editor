@@ -1,0 +1,32 @@
+schema: spec-driven
+skillsScope: project
+
+context: |
+  A lightweight local-first writing editor for LaTeX, Typst and Markdown
+  (Rust, GPUI), for papers, books and slides. macOS and Windows x86_64 ship
+  together and must look, work and perform alike.
+  Constraints not visible in the code:
+  - Lightweight, no bloat: no new crates without a reason, lazy work, no
+    repaint without a change, zero CPU when idle. Measure before and after.
+  - No emojis in any text inside the app. Use the drawn icons or plain text.
+  - Add-ons live in their own repos; this repo keeps only the host, the
+    protocol (crates/addon_api) and the marketplace. No AI code or AI
+    backends in this repo.
+  - Citations: the core covers every LaTeX and Typst citation feature;
+    Zotero, DOI lookup and clipboard import are add-ons. The user's citation
+    format is never rewritten; keys never change once given.
+  - No account, nothing leaves the computer, no telemetry. Problem reports
+    become prefilled GitHub issues, never email.
+  - A fresh machine must end the setup with a working LaTeX or Typst, first
+    time, fast, with a manual path that says where each file goes.
+  - Slide features show only for decks; a paper sees none of it.
+  - Never tag, release or publish without the owner's explicit yes.
+  - Write specs in plain English, requirements as SHALL statements with
+    WHEN/THEN scenarios, and describe behavior, not code.
+
+rules:
+  proposal:
+    - State what is out of scope.
+    - Say what it costs in size, CPU and new dependencies.
+  tasks:
+    - Include a verification task for each requirement (test or live check).
