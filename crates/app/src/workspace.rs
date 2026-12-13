@@ -3738,6 +3738,14 @@ impl Workspace {
 
     // Settings and dialogs
 
+    /// The port for AI tools follows the setting.
+    #[cfg(feature = "agent")]
+    pub(crate) fn apply_agent_bridge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = window.window_handle().downcast::<Workspace>() {
+            automation::apply(handle, self.settings.agent_bridge, cx);
+        }
+    }
+
     fn update_settings(&mut self, update: impl FnOnce(&mut Settings), window: &mut Window, cx: &mut Context<Self>) {
         let look = (self.settings.look(), self.settings.paper_dark);
         update(&mut self.settings);
@@ -3752,6 +3760,8 @@ impl Workspace {
         {
             self.set_status(format!("Cannot save settings: {error}"), cx);
         }
+        #[cfg(feature = "agent")]
+        self.apply_agent_bridge(window, cx);
         let settings = self.settings.clone();
         for document in &self.documents {
             document.view.update(cx, |view, cx| {
@@ -9403,6 +9413,14 @@ impl Workspace {
                 "Fetches every few minutes and brings in new commits when nothing local is in the way. Pushing always waits for you.",
                 self.toggle_switch("git-sync-setting", self.settings.git_background_sync, true, cx, |this, window, cx| {
                     this.update_settings(|settings| settings.git_background_sync = !settings.git_background_sync, window, cx);
+                }),
+            )
+            .into_any_element(),
+            Self::setting_row(
+                "Let AI tools work on this project",
+                "Programs on this computer, such as Claude Code with the editor MCP, may read sections, search the bibliography and see build errors. Only this user can find the port; nothing leaves the computer. Off by default.",
+                self.toggle_switch("agent-bridge-setting", self.settings.agent_bridge, true, cx, |this, window, cx| {
+                    this.update_settings(|settings| settings.agent_bridge = !settings.agent_bridge, window, cx);
                 }),
             )
             .into_any_element(),

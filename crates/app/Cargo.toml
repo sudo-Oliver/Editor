@@ -40,7 +40,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
-default = ["collab", "addons"]
+default = ["collab", "addons", "agent"]
 # Live editing with others, without a server. Nothing of it runs until a
 # session opens.
 collab = ["dep:collab"]
@@ -53,6 +53,7 @@ addons = []
 automation = ["agent", "gpui_platform/test-support"]
 # What an agent asks of the editor over a local socket: the map of the
 # project, a section, a source, the build's errors (`tools/editor-mcp`).
+# Listens only while Settings > "Let AI tools work on this project" is on.
 agent = []
 
 [dev-dependencies]

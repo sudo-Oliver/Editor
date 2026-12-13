@@ -18,15 +18,25 @@ cite only keys `cite_search` returns, and reply tersely.
 - `cite_search`: `key | authors (year) | title` from the live index.
 - `build_diagnostics`: `ERR file:line message`.
 
+- `patch_unit` (phase 2): `sec:` or `lines:` address, modes replace, append,
+  insert_before, insert_after, `dry_run`. One undo step (`commit` with
+  `GroupKind::Other`), unsaved, so the person sees it and presses Cmd+Z.
+  Refused with nothing changed when it leaves `{`, `[` (Typst), `\begin` or
+  `$` open, or cites a key the bibliography lacks (a key already in the
+  replaced text may stay).
+- Opt-in (phase 5): settings `agent_bridge`, off by default; Settings row
+  "Let AI tools work on this project". The cargo feature `agent` is in the
+  default features; the port opens and `automation.json` is written only
+  while the setting is on. `automation` builds are always on.
+- `editor_launch` starts the editor with its own `EDITOR_HOME` (isolated, the
+  default), so tests never touch the user's settings.
+
 ## Next
 
-2. `patch_unit` (replace/append/insert by address, one undo step, `\cite`
-   keys checked against the index, brackets checked before it lands,
-   optional as suggestion via `review.rs`). Check that
-   `edit_keeping_selections` makes its own undo step.
+2. `patch_unit` as a suggestion (tracked change) via `review.rs`, not only as
+   a direct edit.
 3. Grounding: context tiers per section (off, summary, full) with a budget
    packer; BM25 over sections, rebuilt on save; summary cache keyed by hash;
    quotes verified as substrings of the cited section.
 4. `build_and_diagnose`, `pdf_inspect`, `ui_navigate`, `project_action`.
-5. Opt-in: the socket starts only when the user turns it on in Settings, so
-   a release can carry feature `agent`. Until then `agent` is for development.
+5. A "What's new" tour step for the setting (`tour.rs`, new id).

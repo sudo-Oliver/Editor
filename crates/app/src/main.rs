@@ -124,7 +124,7 @@ fn main() {
             )
             .expect("window opens");
             #[cfg(feature = "agent")]
-            workspace::automation::start(window, cx);
+            window.update(cx, |workspace, window, cx| workspace.apply_agent_bridge(window, cx)).ok();
             cx.spawn(async move |cx| {
                 while let Some(path) = opened.recv().await {
                     let shown = window.update(cx, |workspace, window, cx| {

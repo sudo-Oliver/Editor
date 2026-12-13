@@ -23,6 +23,7 @@ const PROTOCOL: &str = "2025-06-18";
 const INSTRUCTIONS: &str = "Editor: a LaTeX/Typst/Markdown writing app, already open on the user's project.\n\
 workspace_map first. It lists files, sections (address sec:<file>#<title>), figures, bib and build state.\n\
 read_unit by address (sec:, lines:<file>:<a>-<b>, bib:<key>, preamble). Never read whole files.\n\
+patch_unit to edit by address: one Cmd+Z step, unsaved, refused if braces or cite keys break.\n\
 cite_search before citing: only keys it returns exist. Never invent a key or a quote.\n\
 build_diagnostics for errors, one line each. Reply tersely.";
 
@@ -73,6 +74,7 @@ fn tools() -> Vec<Value> {
             json!({
                 "project": { "type": "string", "description": "Folder or file to open." },
                 "build": { "type": "boolean", "description": "Build it first with `cargo build -p app --features addons,automation`." },
+                "isolated": { "type": "boolean", "description": "Own settings and data in a temporary folder (default), so the user's Editor and its data stay untouched. false uses the user's." },
                 "binary": { "type": "string", "description": "The editor program. Default: target/debug/editor of the repo this tool lives in." },
             }),
             &[],
@@ -136,6 +138,17 @@ fn tools() -> Vec<Value> {
             json!({ "query": { "type": "string", "description": "Words of author, year, title or venue." }, "limit": { "type": "integer", "description": "8 by default." } }),
             &["query"],
         ),
+        tool(
+            "patch_unit",
+            "Change one unit by its address (`sec:<file>#<title>` or `lines:<file>:<from>-<to>`). The change is one Cmd+Z step and stays unsaved, so the person sees it in the editor. Refused, with nothing changed, when it leaves a { or $ or \\begin open or cites a key that is not in the bibliography. `replace` swaps the unit (a section with its heading and subsections); `append`/`insert_after` add after it, `insert_before` before. Read the unit first; use dry_run to check without changing.",
+            json!({
+                "target": { "type": "string" },
+                "mode": { "type": "string", "enum": ["replace", "append", "insert_before", "insert_after"], "description": "replace by default." },
+                "content": { "type": "string", "description": "The new text, as it should stand in the file." },
+                "dry_run": { "type": "boolean" },
+            }),
+            &["target", "content"],
+        ),
         tool("build_diagnostics", "Errors and warnings of the last build, one line each: `ERR file:line message`. No log.", json!({}), &[]),
         tool("editor_open", "Open a file or folder in the editor.", json!({ "path": { "type": "string" } }), &["path"]),
     ]
@@ -167,6 +180,7 @@ fn call(name: &str, arguments: Value) -> Value {
         "read_unit" => json!({ "cmd": "read", "target": arguments.get("target"), "max_chars": arguments.get("max_chars") }),
         "cite_search" => json!({ "cmd": "cite", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "build_diagnostics" => json!({ "cmd": "diag" }),
+        "patch_unit" => json!({ "cmd": "patch", "target": arguments.get("target"), "mode": arguments.get("mode"), "content": arguments.get("content"), "dry_run": arguments.get("dry_run") }),
         other => return text(format!("unknown tool {other}"), true),
     };
     command["wait_ms"] = wait;
@@ -196,10 +210,21 @@ fn call(name: &str, arguments: Value) -> Value {
     }
 }
 
+/// The folder of an editor that `editor_launch` started with `isolated`,
+/// remembered in a file until `editor_quit`.
+fn isolated_home() -> Option<PathBuf> {
+    std::fs::read_to_string(home_marker()).ok().map(|text| PathBuf::from(text.trim())).filter(|home| home.is_dir())
+}
+
+fn home_marker() -> PathBuf {
+    std::env::temp_dir().join("editor-automation.home")
+}
+
 /// Where the editor writes `automation.json`, as `crates/app/src/storage.rs` decides.
 fn data_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("EDITOR_DATA_DIR") {
-        return Some(PathBuf::from(dir));
+    // `EDITOR_HOME` puts all of the editor's folders in one, as in `storage.rs`.
+    if let Some(home) = std::env::var_os("EDITOR_HOME").map(PathBuf::from).or_else(isolated_home) {
+        return Some(home.join("data"));
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     if cfg!(target_os = "macos") {
@@ -267,6 +292,16 @@ fn launch(arguments: &Value) -> Value {
         Err(error) => return text(format!("cannot write the log {}: {error}", log_path().display()), true),
     };
     let mut command = Command::new(&binary);
+    // Its own settings and data, so that a test never touches the user's, and
+    // the installed Editor can keep running.
+    if arguments.get("isolated").and_then(Value::as_bool).unwrap_or(true) {
+        let home = std::env::temp_dir().join(format!("editor-automation-home-{}", std::process::id()));
+        std::fs::create_dir_all(&home).ok();
+        std::fs::write(home_marker(), home.to_string_lossy().as_bytes()).ok();
+        command.env("EDITOR_HOME", &home);
+    } else {
+        std::fs::remove_file(home_marker()).ok();
+    }
     if let Some(project) = arguments.get("project").and_then(Value::as_str) {
         command.arg(project);
     }
@@ -347,6 +382,7 @@ fn quit() -> Value {
     for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(100));
         if TcpStream::connect(("127.0.0.1", endpoint().map(|(port, ..)| port).unwrap_or(0))).is_err() {
+            std::fs::remove_file(home_marker()).ok();
             return text(format!("The editor (process {pid}) quit."), false);
         }
     }

@@ -12,7 +12,10 @@
 use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{
+        OnceLock, mpsc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -23,26 +26,50 @@ use super::Workspace;
 
 type Command = (Value, mpsc::Sender<Value>);
 
-/// Starts listening, unless the port cannot be had.
-pub(crate) fn start(window: WindowHandle<Workspace>, cx: &mut App) {
-    let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
-        return;
-    };
-    let Ok(port) = listener.local_addr().map(|address| address.port()) else {
-        return;
-    };
-    let token = token();
+/// What listens, once, for as long as the editor runs.
+struct Bridge {
+    port: u16,
+    token: String,
+    /// Settings > "Let AI tools work on this project". While off, the port
+    /// answers nothing and `automation.json` is gone.
+    enabled: AtomicBool,
+}
+
+static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+
+/// Brings the bridge in line with the setting: on writes `automation.json`
+/// (and listens, the first time), off removes it and refuses every command.
+/// A build with the feature `automation` is always on.
+pub(crate) fn apply(window: WindowHandle<Workspace>, on: bool, cx: &mut App) {
+    let on = on || cfg!(feature = "automation");
     let Some(file) = crate::storage::data_dir().map(|dir| dir.join("automation.json")) else {
         return;
     };
-    if write_private(&file, &json!({ "port": port, "token": token, "pid": std::process::id() }).to_string()).is_err() {
+    if !on {
+        if let Some(bridge) = BRIDGE.get() {
+            bridge.enabled.store(false, Ordering::SeqCst);
+        }
+        std::fs::remove_file(&file).ok();
         return;
     }
+    let Some(bridge) = BRIDGE.get().or_else(|| listen(window, cx)) else {
+        return;
+    };
+    bridge.enabled.store(true, Ordering::SeqCst);
+    write_private(&file, &json!({ "port": bridge.port, "token": bridge.token, "pid": std::process::id() }).to_string()).ok();
+}
+
+/// Starts listening, unless the port cannot be had.
+fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Bridge> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    BRIDGE.set(Bridge { port, token: token(), enabled: AtomicBool::new(false) }).ok()?;
+    let bridge = BRIDGE.get()?;
     let (commands, mut incoming) = tokio::sync::mpsc::unbounded_channel::<Command>();
     std::thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
-            let (commands, token) = (commands.clone(), token.clone());
-            std::thread::spawn(move || serve(stream, &token, &commands));
+            let commands = commands.clone();
+            std::thread::spawn(move || serve(stream, bridge, &commands));
         }
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -58,7 +85,7 @@ pub(crate) fn start(window: WindowHandle<Workspace>, cx: &mut App) {
             let any = gpui::AnyWindowHandle::from(window);
             any.update(cx, |_, window, cx| window.draw(cx).clear(cx)).ok();
             let answer = match command.get("cmd").and_then(Value::as_str) {
-                Some("state" | "open" | "map" | "read" | "cite" | "diag") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
+                Some("state" | "open" | "map" | "read" | "cite" | "diag" | "patch") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
                 _ => any.update(cx, |_, window, cx| input(&command, window, cx)),
             }
             .map_err(|error| error.to_string())
@@ -72,18 +99,23 @@ pub(crate) fn start(window: WindowHandle<Workspace>, cx: &mut App) {
         }
     })
     .detach();
+    Some(bridge)
 }
 
-fn serve(stream: TcpStream, token: &str, commands: &tokio::sync::mpsc::UnboundedSender<Command>) {
+fn serve(stream: TcpStream, bridge: &Bridge, commands: &tokio::sync::mpsc::UnboundedSender<Command>) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
     let mut lines = BufReader::new(stream).lines();
-    if lines.next().and_then(Result::ok).as_deref().map(str::trim) != Some(token) {
+    if lines.next().and_then(Result::ok).as_deref().map(str::trim) != Some(bridge.token.as_str()) {
         writeln!(writer, "{}", json!({ "error": "wrong token" })).ok();
         return;
     }
     for line in lines.map_while(Result::ok) {
+        if !bridge.enabled.load(Ordering::SeqCst) {
+            writeln!(writer, "{}", json!({ "error": "Turned off in the editor's Settings." })).ok();
+            return;
+        }
         let answer = match serde_json::from_str::<Value>(&line) {
             Ok(command) => {
                 let (reply, answer) = mpsc::channel();
@@ -212,6 +244,7 @@ impl Workspace {
             "read" => self.agent_read(command, cx),
             "cite" => self.agent_cite(command),
             "diag" => Ok(self.agent_diagnostics()),
+            "patch" => self.agent_patch(command, cx),
             other => Err(format!("unknown command `{other}`")),
         }
     }

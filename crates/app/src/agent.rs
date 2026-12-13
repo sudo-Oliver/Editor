@@ -69,6 +69,63 @@ fn within(body: &str, limit: usize, hint: &str) -> String {
     format!("{cut}\n[cut at {} of {total} chars; {hint}]", cut.chars().count())
 }
 
+/// What braces, environments and `$` of a piece of text leave open.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Balance {
+    braces: i64,
+    brackets: i64,
+    envs: i64,
+    dollars: bool,
+}
+
+fn balance(language: Language, text: &str) -> Balance {
+    let mut out = Balance::default();
+    let latex = language == Language::Latex;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                if latex && text[at..].starts_with("\\begin{") {
+                    out.envs += 1;
+                } else if latex && text[at..].starts_with("\\end{") {
+                    out.envs -= 1;
+                }
+                chars.next();
+            }
+            '%' if latex => {
+                while chars.next_if(|(_, next)| *next != '\n').is_some() {}
+            }
+            '/' if !latex && text[at..].starts_with("//") => {
+                while chars.next_if(|(_, next)| *next != '\n').is_some() {}
+            }
+            '{' => out.braces += 1,
+            '}' => out.braces -= 1,
+            '[' if !latex => out.brackets += 1,
+            ']' if !latex => out.brackets -= 1,
+            '$' => out.dollars = !out.dollars,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A change may not leave more or less open than what it replaces.
+fn guard(language: Language, old: &str, new: &str) -> Result<(), String> {
+    if !matches!(language, Language::Latex | Language::Typst) {
+        return Ok(());
+    }
+    let (before, after) = (balance(language, old), balance(language, new));
+    for (name, was, now) in [("{ and }", before.braces, after.braces), ("[ and ]", before.brackets, after.brackets), ("\\begin and \\end", before.envs, after.envs)] {
+        if was != now {
+            return Err(format!("{name} do not match in the new text (open {now}, the replaced text had {was}). Nothing changed."));
+        }
+    }
+    if before.dollars != after.dollars {
+        return Err("A $ is left open in the new text. Nothing changed.".to_string());
+    }
+    Ok(())
+}
+
 impl Workspace {
     /// The text of a file as the editor has it, unsaved changes included.
     fn agent_text(&self, path: &Path, cx: &App) -> Option<String> {
@@ -189,42 +246,159 @@ impl Workspace {
                 text(format!("lines:{file}:{from}-{to}\n{}", within(&body, limit, "ask for fewer lines")))
             }
             "sec" => {
-                let (file, title) = match rest.split_once('#') {
-                    Some((file, title)) => (Some(file), title.trim()),
-                    None => (None, rest.trim()),
-                };
-                let paths = match file {
-                    Some(file) => vec![self.agent_path(file)?],
-                    None => self.agent_files(cx),
-                };
-                let wanted = title.to_lowercase();
-                let mut found: Vec<(PathBuf, String, Section)> = Vec::new();
-                for path in paths {
-                    let Some(source) = self.agent_text(&path, cx) else {
-                        continue;
-                    };
-                    for section in sections(&path, &source) {
-                        if section.title.to_lowercase() == wanted {
-                            found.insert(0, (path.clone(), source.clone(), section));
-                        } else if section.title.to_lowercase().contains(&wanted) {
-                            found.push((path.clone(), source.clone(), section));
-                        }
-                    }
-                }
-                let exact = found.first().is_some_and(|(_, _, section)| section.title.to_lowercase() == wanted);
-                let Some((path, source, section)) = found.first() else {
-                    return Err(format!("No section {title}. `map` lists them."));
-                };
-                if !exact && found.len() > 1 {
-                    let names: Vec<String> = found.iter().take(8).map(|(path, _, section)| format!("sec:{}#{}", self.relative_to_project(path), section.title)).collect();
-                    return Err(format!("{title} is ambiguous: {}", names.join(" | ")));
-                }
+                let (path, source, section) = self.agent_section(rest, cx)?;
                 let body: String = source.lines().skip(section.start).take(section.end - section.start).collect::<Vec<_>>().join("\n");
-                let relative = self.relative_to_project(path);
+                let relative = self.relative_to_project(&path);
                 text(format!("sec:{relative}#{} L{}-{} level {}\n{}", section.title, section.start + 1, section.end, section.level, within(&body, limit, "read lines: for the rest")))
             }
             other => Err(format!("Unknown address kind `{other}`; known: sec, lines, bib, file, preamble.")),
         }
+    }
+
+    /// The section `<file>#<title>` or `<title>` names: an exact title, else
+    /// the only one that contains it.
+    fn agent_section(&self, rest: &str, cx: &App) -> Result<(PathBuf, String, Section), String> {
+        let (file, title) = match rest.split_once('#') {
+            Some((file, title)) => (Some(file), title.trim()),
+            None => (None, rest.trim()),
+        };
+        let paths = match file {
+            Some(file) => vec![self.agent_path(file)?],
+            None => self.agent_files(cx),
+        };
+        let wanted = title.to_lowercase();
+        let (mut exact, mut partial) = (Vec::new(), Vec::new());
+        for path in paths {
+            let Some(source) = self.agent_text(&path, cx) else {
+                continue;
+            };
+            for section in sections(&path, &source) {
+                let name = section.title.to_lowercase();
+                if name == wanted {
+                    exact.push((path.clone(), source.clone(), section));
+                } else if name.contains(&wanted) {
+                    partial.push((path.clone(), source.clone(), section));
+                }
+            }
+        }
+        let mut found = if exact.is_empty() { partial } else { exact };
+        if found.len() > 1 {
+            let names: Vec<String> = found.iter().take(8).map(|(path, _, section)| format!("sec:{}#{}", self.relative_to_project(path), section.title)).collect();
+            return Err(format!("{title} is ambiguous: {}", names.join(" | ")));
+        }
+        found.pop().ok_or_else(|| format!("No section {title}. `map` lists them."))
+    }
+
+    /// Replaces, or adds before or after, one unit by its address
+    /// (`sec:` or `lines:`). It is one step of undo and stays unsaved, so
+    /// the person sees it and takes it back with Cmd+Z. Nothing lands that
+    /// unbalances braces, environments or `$`, or cites a key the
+    /// bibliography lacks.
+    pub(super) fn agent_patch(&mut self, command: &Value, cx: &mut gpui::Context<Self>) -> Result<Value, String> {
+        let target = command.get("target").and_then(Value::as_str).ok_or("`target` is missing")?.trim().to_string();
+        let mode = command.get("mode").and_then(Value::as_str).unwrap_or("replace");
+        let content = command.get("content").and_then(Value::as_str).ok_or("`content` is missing")?;
+        let dry_run = command.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        let (kind, rest) = target.split_once(':').ok_or("`target` is `sec:<file>#<title>` or `lines:<file>:<from>-<to>`.")?;
+        let (path, source, first, end) = match kind {
+            "sec" => {
+                let (path, source, section) = self.agent_section(rest, cx)?;
+                (path, source, section.start, section.end)
+            }
+            "lines" => {
+                let (file, range) = rest.rsplit_once(':').ok_or("`lines:<file>:<from>-<to>`")?;
+                let (from, to) = range.split_once('-').unwrap_or((range, range));
+                let (from, to): (usize, usize) = (from.trim().parse().map_err(|_| "from is a line number")?, to.trim().parse().map_err(|_| "to is a line number")?);
+                let path = self.agent_path(file)?;
+                let source = self.agent_text(&path, cx).ok_or_else(|| format!("Cannot read {file}."))?;
+                if from == 0 || to < from || to > source.lines().count() {
+                    return Err(format!("{file} has {} lines; {from}-{to} is not among them.", source.lines().count()));
+                }
+                (path, source, from - 1, to)
+            }
+            other => return Err(format!("Cannot patch `{other}:`; use sec: or lines:.")),
+        };
+        let starts: Vec<usize> = std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect();
+        let offset = |line: usize| starts.get(line).copied().unwrap_or(source.len());
+        let (start, stop) = (offset(first), offset(end));
+        let mut new = content.to_string();
+        let (range, removed) = match mode {
+            "replace" => {
+                if !new.is_empty() && !new.ends_with('\n') && source[start..stop].ends_with('\n') {
+                    new.push('\n');
+                }
+                (start..stop, &source[start..stop])
+            }
+            "append" | "insert_after" => {
+                if !source[..stop].is_empty() && !source[..stop].ends_with('\n') {
+                    new.insert(0, '\n');
+                }
+                if stop < source.len() && !new.ends_with('\n') {
+                    new.push('\n');
+                }
+                (stop..stop, "")
+            }
+            "insert_before" => {
+                if !new.ends_with('\n') {
+                    new.push('\n');
+                }
+                (start..start, "")
+            }
+            other => return Err(format!("Unknown mode `{other}`; known: replace, append, insert_before, insert_after.")),
+        };
+        let language = Language::from_path(&path);
+        guard(language, removed, &new)?;
+        let mut warnings = Vec::new();
+        let scan = match language {
+            Language::Latex => Some(citations::tex::scan(&new)),
+            Language::Typst => Some(citations::typst::scan(&new)),
+            _ => None,
+        };
+        if let Some(scan) = scan.filter(|scan| !scan.cites.is_empty()) {
+            if self.citations_ready {
+                let before: Vec<String> = match language {
+                    Language::Latex => citations::tex::scan(removed).cites,
+                    _ => citations::typst::scan(removed).cites,
+                }
+                .into_iter()
+                .map(|key| key.name)
+                .collect();
+                let mut unknown: Vec<&str> = scan.cites.iter().map(|key| key.name.as_str()).filter(|name| *name != "*" && self.citations.entry(name).is_none() && !before.iter().any(|old| old == name)).collect();
+                unknown.sort_unstable();
+                unknown.dedup();
+                if !unknown.is_empty() {
+                    return Err(format!("Not in the bibliography: {}. Nothing changed. `cite_search` finds real keys; never invent one.", unknown.join(", ")));
+                }
+            } else {
+                warnings.push("citations were not checked: the bibliography is still being read");
+            }
+        }
+        let added = new.lines().count();
+        let gone = removed.lines().count();
+        let summary = format!("{mode} {target} L{}: -{gone} +{added} lines", first + 1);
+        if dry_run {
+            return text(format!("dry run, ok: {summary}{}", if warnings.is_empty() { String::new() } else { format!("\nnote: {}", warnings.join("; ")) }));
+        }
+        let index = match self.document_at(&path, cx) {
+            Some(index) => index,
+            None => {
+                self.add_document(path.clone(), &source, cx);
+                self.documents.len() - 1
+            }
+        };
+        let view = self.documents[index].view.clone();
+        if view.read(cx).state.is_read_only() {
+            return Err("The file is read-only.".to_string());
+        }
+        if view.read(cx).state.buffer().to_string() != source {
+            return Err("The file changed meanwhile. Read the unit again.".to_string());
+        }
+        view.update(cx, |view, cx| view.edit_from_outside(range, &new, cx));
+        if self.active.is_none() {
+            self.active = Some(index);
+        }
+        cx.notify();
+        text(format!("done: {summary}, unsaved (Cmd+Z undoes){}", if warnings.is_empty() { String::new() } else { format!("\nnote: {}", warnings.join("; ")) }))
     }
 
     /// Sources of the bibliography that match, as `key | authors (year) | title`.
@@ -277,6 +451,17 @@ mod tests {
         let body = "one\ntwo\nthree\n";
         assert_eq!(within(body, 100, "x"), body);
         assert_eq!(within(body, 9, "ask"), "one\ntwo\n[cut at 7 of 14 chars; ask]");
+    }
+
+    #[test]
+    fn a_change_may_not_leave_braces_or_environments_open() {
+        let tex = Language::Latex;
+        assert!(guard(tex, "\\textbf{a}", "\\emph{b} and $x$").is_ok());
+        assert!(guard(tex, "", "\\emph{b").unwrap_err().contains("{ and }"));
+        assert!(guard(tex, "", "\\begin{itemize}\n\\item a").unwrap_err().contains("begin"));
+        assert!(guard(tex, "", "costs $5").is_err());
+        assert!(guard(tex, "", "costs \\$5 % { comment").is_ok());
+        assert!(guard(tex, "\\begin{a}", "\\begin{b}").is_ok());
     }
 
     #[test]
