@@ -101,6 +101,9 @@ mod agent_context;
 #[path = "agent_pdf.rs"]
 mod agent_pdf;
 #[cfg(feature = "agent")]
+#[path = "agent_sources.rs"]
+mod agent_sources;
+#[cfg(feature = "agent")]
 #[path = "automation.rs"]
 pub(crate) mod automation;
 
@@ -766,6 +769,9 @@ pub struct Workspace {
     /// What add-ons said about sources (notes, highlights, links), by the
     /// key the user looked at, with the add-on that said it.
     citation_info: HashMap<String, CitationInfo>,
+    /// Hits an agent waits for (`agent_sources.rs`).
+    #[cfg(feature = "agent")]
+    agent_hits: Option<agent_sources::Hits>,
     /// Tells add-ons which source the user looks at once the choice rests.
     citation_focus_task: Option<Task<()>>,
     /// The citation picker's rows, kept while the index, what add-ons offer,
@@ -1133,6 +1139,8 @@ impl Workspace {
             reference_pdf: None,
             showing_reference: false,
             citation_info: HashMap::new(),
+            #[cfg(feature = "agent")]
+            agent_hits: None,
             citation_focus_task: None,
             status_tone: None,
             file_banners: HashMap::new(),
@@ -2269,7 +2277,11 @@ impl Workspace {
                     };
                     cx.notify();
                 }
-                AddonPanelEvent::CitationHits { query, hits } => this.citation_hits(query, hits, cx),
+                AddonPanelEvent::CitationHits { query, hits } => {
+                    #[cfg(feature = "agent")]
+                    this.agent_note_hits(query, hits);
+                    this.citation_hits(query, hits, cx)
+                }
                 AddonPanelEvent::CitationInfo { key, sections, actions } => {
                     this.citation_info.insert(key.clone(), (panel.clone(), sections.clone(), actions.clone()));
                     for document in &this.documents {

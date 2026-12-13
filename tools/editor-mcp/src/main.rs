@@ -25,6 +25,7 @@ workspace_map first. It lists files, sections (address sec:<file>#<title>), figu
 read_unit by address (sec:, lines:<file>:<a>-<b>, bib:<key>, preamble). Never read whole files.\n\
 patch_unit to edit by address: one Cmd+Z step, unsaved, refused if braces or cite keys break.\n\
 cite_search before citing: only keys it returns exist. find_text or context_pack to locate what the paper says; verify quotes and keys before you state them. Never invent a key or a quote.\n\
+Facts about sources (what a work says, its notes, highlights, pages) come only from source_info <key>, source_search <query>, cite_search and read_unit bib:<key>; never from memory or a web search. workspace_map says which add-on serves the library and which cited keys are missing. If the library does not have it, say so; do not guess.\n\
 build_diagnostics for errors, one line each. build_and_diagnose builds and waits. pdf_inspect to check a built page (text, boxes, image). ui_navigate shows the user a place; project_action saves or checkpoints. Reply tersely.";
 
 fn main() {
@@ -139,6 +140,18 @@ fn tools() -> Vec<Value> {
             &["query"],
         ),
         tool(
+            "source_info",
+            "What the user's own library (the source add-on, such as Zotero) holds on one source: authors, year, title, abstract, notes, highlights with page, color and comment, and its actions. Takes a key from cite_search. Without an add-on it says so and gives only the bibliography entry. Never use the web for a source's facts.",
+            json!({ "key": { "type": "string", "description": "A bibliography key." } }),
+            &["key"],
+        ),
+        tool(
+            "source_search",
+            "Search the full text of the user's library (the source add-on) for a passage or topic. Returns `key | snippet with the place in the PDF` and states the scope searched. Without an add-on it searches only the project's bibliography entries and says so.",
+            json!({ "query": { "type": "string", "description": "Three letters or more." }, "limit": { "type": "integer", "description": "10 by default." } }),
+            &["query"],
+        ),
+        tool(
             "patch_unit",
             "Change one unit by its address (`sec:<file>#<title>` or `lines:<file>:<from>-<to>`). The change is one Cmd+Z step and stays unsaved, so the person sees it in the editor. Refused, with nothing changed, when it leaves a { or $ or \\begin open or cites a key that is not in the bibliography. `replace` swaps the unit (a section with its heading and subsections); `append`/`insert_after` add after it, `insert_before` before. Read the unit first; use dry_run to check without changing.",
             json!({
@@ -222,6 +235,8 @@ fn call(name: &str, arguments: Value) -> Value {
         "workspace_map" => json!({ "cmd": "map", "detail": arguments.get("detail") }),
         "read_unit" => json!({ "cmd": "read", "target": arguments.get("target"), "max_chars": arguments.get("max_chars") }),
         "cite_search" => json!({ "cmd": "cite", "query": arguments.get("query"), "limit": arguments.get("limit") }),
+        "source_info" => json!({ "cmd": "source_info", "key": arguments.get("key") }),
+        "source_search" => json!({ "cmd": "source_search", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "build_diagnostics" => json!({ "cmd": "diag" }),
         "build_and_diagnose" => json!({ "cmd": "build", "wait_seconds": arguments.get("wait_seconds") }),
         "ui_navigate" => json!({ "cmd": "navigate", "target": arguments.get("target"), "show_pdf": arguments.get("show_pdf") }),

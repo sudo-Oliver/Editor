@@ -180,7 +180,7 @@ impl Workspace {
     /// The text of a file as the editor has it, unsaved changes included.
     /// A file on disk over `FILE_CAP` bytes, or one that is not UTF-8 text,
     /// is refused with a reason.
-    fn agent_text(&self, path: &Path, cx: &App) -> Result<String, String> {
+    pub(super) fn agent_text(&self, path: &Path, cx: &App) -> Result<String, String> {
         match self.document_at(path, cx) {
             Some(index) => Ok(self.documents[index].view.read(cx).state.buffer().to_string()),
             None => read_capped(path),
@@ -260,6 +260,9 @@ impl Workspace {
         }
         if !bibs.is_empty() {
             out.push_str(&format!("bib: {}\n", bibs.join(", ")));
+        }
+        if !files {
+            out.push_str(&self.agent_source_lines(&root, cx));
         }
         let errors = self.diagnostics.iter().filter(|diagnostic| diagnostic.severity == Severity::Error).count();
         out.push_str(&format!("build: {errors} errors, {} warnings{}\n", self.diagnostics.len() - errors, if self.building { ", building" } else { "" }));
