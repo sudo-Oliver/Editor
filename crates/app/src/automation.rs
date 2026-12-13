@@ -100,7 +100,7 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
             }
             let answer = match command.get("cmd").and_then(Value::as_str) {
                 Some("build") => super::agent_nav::build(window, &command, cx).await,
-                Some("state" | "open" | "map" | "read" | "cite" | "diag" | "patch" | "find" | "context" | "verify" | "navigate" | "project") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
+                Some("state" | "open" | "map" | "read" | "cite" | "diag" | "patch" | "find" | "context" | "verify" | "navigate" | "project" | "log") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
                 Some("pdf") => match window.update(cx, |workspace, _, _| workspace.agent_pdf_path()) {
                     Ok(pdf) => Ok(super::agent_pdf::answer(pdf, &command, cx).await),
                     Err(error) => Err(error),
@@ -346,6 +346,7 @@ impl Workspace {
             "cite" => self.agent_cite(command),
             "diag" => Ok(self.agent_diagnostics()),
             "patch" => self.agent_patch(command, cx),
+            "log" => self.agent_log(command),
             "find" => self.agent_find(command, cx),
             "context" => self.agent_context(command, cx),
             "verify" => self.agent_verify(command, cx),
