@@ -95,6 +95,9 @@ mod agent;
 #[path = "agent_nav.rs"]
 mod agent_nav;
 #[cfg(feature = "agent")]
+#[path = "agent_log.rs"]
+mod agent_log;
+#[cfg(feature = "agent")]
 #[path = "agent_context.rs"]
 mod agent_context;
 #[cfg(feature = "agent")]

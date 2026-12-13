@@ -145,7 +145,7 @@ pub(super) struct Review {
     /// None for a suggestion by an agent: nobody waits for the decisions.
     pub(super) panel: Option<Entity<AddonPanel>>,
     request: u64,
-    title: String,
+    pub(super) title: String,
     proposal: Proposal,
     /// The text the document must have, so that outside changes end the review.
     expected: String,

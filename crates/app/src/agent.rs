@@ -19,7 +19,7 @@ use gpui::App;
 use serde_json::{Value, json};
 
 use super::{
-    Workspace,
+    Workspace, agent_log,
     agent_context::{self, Unit},
 };
 use crate::{file_tree, outline};
@@ -314,6 +314,7 @@ impl Workspace {
         let content = command.get("content").and_then(Value::as_str).ok_or("`content` is missing")?;
         let dry_run = command.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
         let suggest = command.get("suggest").and_then(Value::as_bool).unwrap_or(false);
+        let why = if dry_run { None } else { Some(agent_log::Why::from_command(command)?) };
         let (kind, rest) = target.split_once(':').ok_or("`target` is `sec:<file>#<title>` or `lines:<file>:<from>-<to>`.")?;
         let (path, source, first, end) = match kind {
             "sec" => {
@@ -388,6 +389,9 @@ impl Workspace {
                 return Err("The bibliography is still being read, so the cite keys cannot be checked yet. Nothing changed. Try again in a moment.".to_string());
             }
         }
+        if let Some(why) = &why {
+            self.check_sources(&why.sources, cx)?;
+        }
         let added = new.lines().count();
         let gone = removed.lines().count();
         let summary = format!("{mode} {target} L{}: -{gone} +{added} lines", first + 1);
@@ -408,18 +412,58 @@ impl Workspace {
         if view.read(cx).state.buffer().to_string() != source {
             return Err("The file changed meanwhile. Read the unit again.".to_string());
         }
+        let why = why.ok_or("internal: no reason")?;
+        let root = self.root.clone().ok_or("No project is open.")?;
+        let entry = agent_log::line(&agent_log::timestamp(std::time::SystemTime::now()), &target, mode, suggest, &why, gone, added, removed, &new);
         if suggest {
             let mut proposed = source.clone();
             proposed.replace_range(range, &new);
             let blocks = self.start_suggestion(path, source, &proposed, cx)?;
+            if let Err(error) = agent_log::append(&root, &entry) {
+                self.proposals.pop();
+                cx.notify();
+                return Err(error);
+            }
+            if let Some(review) = self.proposals.last_mut() {
+                review.title = format!("Agent: {}", why.reason);
+            }
             return text(format!("suggested: {summary}, {blocks} block(s) shown for review; the file is unchanged until the person accepts (y / Accept) or rejects (n / Reject) in the editor. Do not patch this file again until they decide{}", if warnings.is_empty() { String::new() } else { format!("\nnote: {}", warnings.join("; ")) }));
         }
+        agent_log::append(&root, &entry)?;
         view.update(cx, |view, cx| view.edit_from_outside(range, &new, cx));
+        self.set_status(format!("agent: {}", why.reason), cx);
         if self.active.is_none() {
             self.active = Some(index);
         }
         cx.notify();
         text(format!("done: {summary}, unsaved (Cmd+Z undoes){}", if warnings.is_empty() { String::new() } else { format!("\nnote: {}", warnings.join("; ")) }))
+    }
+
+    /// Every source an agent names for a change exists: a cite key in the
+    /// bibliography, a section, a file and lines.
+    fn check_sources(&self, sources: &[String], cx: &App) -> Result<(), String> {
+        let mut missing = Vec::new();
+        for source in sources {
+            let found = match source.split_once(':') {
+                Some(("sec", rest)) => self.agent_section(rest, cx).is_ok(),
+                Some(("lines", rest)) => rest.rsplit_once(':').is_some_and(|(file, _)| self.agent_path(file).is_ok_and(|path| self.agent_text(&path, cx).is_some())),
+                _ => self.citations_ready && self.citations.entry(source).is_some(),
+            };
+            if !found {
+                missing.push(source.as_str());
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(format!("Sources not found: {}. Cite keys must be in the bibliography (`cite_search`), sections and lines must exist. Nothing changed.", missing.join(", ")))
+    }
+
+    /// The newest entries of the agent log, compact.
+    pub(super) fn agent_log(&self, command: &Value) -> Result<Value, String> {
+        let root = self.root.as_deref().ok_or("No project is open.")?;
+        let limit = command.get("limit").and_then(Value::as_u64).map_or(10, |limit| (limit as usize).clamp(1, 200));
+        text(agent_log::recent(root, limit, command.get("target").and_then(Value::as_str)))
     }
 
     /// Every section of the project with its own text (up to the next
