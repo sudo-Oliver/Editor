@@ -107,6 +107,9 @@ mod agent_pdf;
 #[path = "agent_sources.rs"]
 mod agent_sources;
 #[cfg(feature = "agent")]
+#[path = "agent_ground.rs"]
+mod agent_ground;
+#[cfg(feature = "agent")]
 #[path = "automation.rs"]
 pub(crate) mod automation;
 

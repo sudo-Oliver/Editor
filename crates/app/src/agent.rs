@@ -416,7 +416,8 @@ impl Workspace {
         };
         let language = Language::from_path(&path);
         guard(language, removed, &new)?;
-        let warnings: Vec<&str> = Vec::new();
+        let hint = super::agent_ground::claims_hint(language, removed, &new);
+        let warnings: Vec<&str> = hint.iter().map(String::as_str).collect();
         let scan = match language {
             Language::Latex => Some(citations::tex::scan(&new)),
             Language::Typst => Some(citations::typst::scan(&new)),

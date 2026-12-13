@@ -26,6 +26,7 @@ read_unit by address (sec:, lines:<file>:<a>-<b>, bib:<key>, preamble). Never re
 patch_unit to edit by address: one Cmd+Z step, unsaved, refused if braces or cite keys break. ALWAYS give `reason` (why) and `sources` (cite keys, sec:/lines: addresses that justify the text; they must exist), and `answers` when it resolves a review comment: every change is logged for the author (agent_log shows the trail).\n\
 cite_search before citing: only keys it returns exist. find_text or context_pack to locate what the paper says; verify quotes and keys before you state them. Never invent a key or a quote.\n\
 Facts about sources (what a work says, its notes, highlights, pages) come only from source_info <key>, source_search <query>, cite_search and read_unit bib:<key>; never from memory or a web search. workspace_map says which add-on serves the library and which cited keys are missing. If the library does not have it, say so; do not guess.\n\
+Integrity: attribute to a source only what check_claims marks SUPPORTED; run similarity_check on every new paragraph; a source's own words go in quotation marks with their citation.\n\
 build_diagnostics for errors, one line each. build_and_diagnose builds and waits. pdf_inspect to check a built page (text, boxes, image). ui_navigate shows the user a place; project_action saves or checkpoints. Reply tersely.";
 
 fn main() {
@@ -195,6 +196,23 @@ fn tools() -> Vec<Value> {
             }),
             &[],
         ),
+        tool(
+            "check_claims",
+            "Before attributing a statement to a source: checks each claim against the user's library (notes, highlights, full text via the source add-on) and the bib entry. Answers per claim SUPPORTED <where, page> with the passage, WEAK <why>, or NOT FOUND in the library (then do not attribute it). Up to 20 claims.",
+            json!({ "claims": { "type": "array", "items": { "type": "object", "properties": {
+                "text": { "type": "string", "description": "The sentence you want to write." },
+                "key": { "type": "string", "description": "The cite key you attribute it to." },
+                "quote": { "type": "string", "description": "The source's exact words you rely on, if any." },
+                "page": { "type": "string" },
+            }, "required": ["text", "key"] } } }),
+            &["claims"],
+        ),
+        tool(
+            "similarity_check",
+            "Finds sentences that copy a source without quotation marks (CLOSE to <key>: word 5-gram overlap with the library's full text) and quotations without a citation. Give `text`, or `target` (sec:/lines: address). States the scope searched: the user's library, never the internet. At most 40 searches per call.",
+            json!({ "text": { "type": "string" }, "target": { "type": "string" } }),
+            &[],
+        ),
         tool("build_diagnostics", "Errors and warnings of the last build, one line each: `ERR file:line message`. No log.", json!({}), &[]),
         tool(
             "pdf_inspect",
@@ -245,6 +263,9 @@ fn call(name: &str, arguments: Value) -> Value {
         "read_unit" => json!({ "cmd": "read", "target": arguments.get("target"), "max_chars": arguments.get("max_chars") }),
         "cite_search" => json!({ "cmd": "cite", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "source_info" => json!({ "cmd": "source_info", "key": arguments.get("key") }),
+        // Each source may take the add-on 3 s: a longer read timeout.
+        "check_claims" => json!({ "cmd": "claims", "claims": arguments.get("claims"), "wait_seconds": 150 }),
+        "similarity_check" => json!({ "cmd": "similar", "text": arguments.get("text"), "target": arguments.get("target"), "wait_seconds": 150 }),
         "source_search" => json!({ "cmd": "source_search", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "build_diagnostics" => json!({ "cmd": "diag" }),
         "build_and_diagnose" => json!({ "cmd": "build", "wait_seconds": arguments.get("wait_seconds") }),
