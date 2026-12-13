@@ -6,11 +6,15 @@ User settings, themes and paper mode, and the tour that doubles as "what's new".
 ## Requirements
 
 ### Requirement: Settings always load
-The system SHALL start with defaults when the settings file is missing, partial or broken, and SHALL save settings atomically.
+The system SHALL start with defaults when the settings file is missing, partial or broken, SHALL keep a copy of a broken file before anything saves over it, and SHALL save settings atomically.
 
 #### Scenario: Missing or broken
 - **WHEN** the file is missing or is not valid TOML
 - **THEN** all settings take their defaults
+
+#### Scenario: Broken file is kept
+- **WHEN** the file exists but cannot be read or parsed
+- **THEN** it is copied to `settings.toml.broken-<unix seconds>` beside it, never over an earlier copy, before the next save, and the status line tells the user once where the copy is
 
 #### Scenario: Partial file
 - **WHEN** the file sets only some keys, such as one from an older version

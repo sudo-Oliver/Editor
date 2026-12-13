@@ -43,9 +43,13 @@ The system SHALL, when a project opens, offer to recover copies that a program t
 - **WHEN** a copy is for a file outside the opened project
 - **THEN** it is left in place for later
 
-#### Scenario: Damaged copy or temp file
-- **WHEN** a copy cannot be read or is an unfinished temp file
+#### Scenario: Unfinished temp file
+- **WHEN** a file in the recovery folder is an unfinished temp file
 - **THEN** it is deleted without a prompt
+
+#### Scenario: Unreadable copy
+- **WHEN** a copy cannot be parsed, for example because a newer version wrote it
+- **THEN** it is moved into an `unreadable` folder inside the recovery folder, never over an earlier one, and is never offered for recovery
 
 #### Scenario: Recover
 - **WHEN** the user chooses Recover

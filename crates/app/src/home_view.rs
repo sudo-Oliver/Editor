@@ -1230,7 +1230,7 @@ impl HomeView {
                 div()
                     .flex()
                     .gap(px(12.))
-                    .child(self.action_card("hub-start-latex", "file-tex", "Blank LaTeX", "An empty article, like a new Overleaf project.", cx, move |this, window, cx| {
+                    .child(self.action_card("hub-start-latex", "file-tex", "Blank LaTeX", "An empty article, ready to write.", cx, move |this, window, cx| {
                         this.open_new_project(latex, window, cx)
                     }))
                     .child(self.action_card("hub-start-typst", "file-typ", "Blank Typst", "A short document in the newer Typst language.", cx, move |this, window, cx| {
@@ -1988,7 +1988,7 @@ impl HomeView {
             self.render_header("Writing tools", vec![setup]).into_any_element(),
             div()
                 .text_color(theme::color(palette.ui_muted))
-                .child(if cfg!(windows) { "A compiler turns what you write into a PDF. You need the one for the language you write in. Overleaf has these on its servers, here they live on your PC." } else { "A compiler turns what you write into a PDF. You need the one for the language you write in. Overleaf has these on its servers, here they live on your Mac." })
+                .child(if cfg!(windows) { "A compiler turns what you write into a PDF. You need the one for the language you write in. They run here on your PC." } else { "A compiler turns what you write into a PDF. You need the one for the language you write in. They run here on your Mac." })
                 .into_any_element(),
             div().children(toolchain::installer_choice(&self.toolchain, cx)).into_any_element(),
             div()

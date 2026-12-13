@@ -55,13 +55,20 @@ pub fn pending(directory: &Path, root: &Path) -> Vec<Snapshot> {
     };
     let mut snapshots = Vec::new();
     for file in files.filter_map(Result::ok).map(|file| file.path()) {
+        if file.is_dir() {
+            continue;
+        }
         if file.extension().is_none_or(|extension| extension != "json") {
             // A temp file of a write that a crash stopped.
             fs::remove_file(&file).ok();
             continue;
         }
-        let Some(snapshot) = fs::read(&file).ok().and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok()) else {
-            fs::remove_file(&file).ok();
+        let Ok(bytes) = fs::read(&file) else {
+            continue;
+        };
+        let Ok(snapshot) = serde_json::from_slice::<Snapshot>(&bytes) else {
+            // Perhaps a newer version wrote it: kept aside, never offered.
+            move_aside(directory, &file).ok();
             continue;
         };
         if !snapshot.path.starts_with(root) || process_runs(snapshot.pid) {
@@ -76,6 +83,24 @@ pub fn pending(directory: &Path, root: &Path) -> Vec<Snapshot> {
     snapshots.sort_by(|left, right| left.path.cmp(&right.path));
     snapshots
 }
+
+/// Moves a copy this version cannot read into `unreadable/`, beside the
+/// others, so that nothing is lost and it is not read again.
+fn move_aside(directory: &Path, file: &Path) -> io::Result<()> {
+    let aside = directory.join(UNREADABLE);
+    create_private(&aside)?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut target = aside.join(&name);
+    let mut extra = 1;
+    while target.exists() {
+        target = aside.join(format!("{extra}-{name}"));
+        extra += 1;
+    }
+    fs::rename(file, target)
+}
+
+/// The folder in the recovery folder for copies that cannot be read.
+const UNREADABLE: &str = "unreadable";
 
 fn process_runs(pid: u32) -> bool {
     pid == std::process::id() || build::process_running(pid)
@@ -118,7 +143,26 @@ mod tests {
         assert!(!file_for(directory.path(), &same).exists());
         assert!(!directory.path().join(".tmpABC").exists());
         assert!(!directory.path().join("broken.json").exists());
+        assert_eq!(fs::read_to_string(directory.path().join(UNREADABLE).join("broken.json")).unwrap(), "{");
         assert!(file_for(directory.path(), Path::new("/other/project/a.tex")).exists());
+    }
+
+    #[test]
+    fn unreadable_copies_are_kept_aside_and_never_offered() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let newer = r#"{"format":2,"path":"x"}"#;
+        fs::write(directory.path().join("a.json"), newer).unwrap();
+        assert!(pending(directory.path(), project.path()).is_empty());
+        // The same name again does not replace the first copy.
+        fs::write(directory.path().join("a.json"), "{").unwrap();
+        assert!(pending(directory.path(), project.path()).is_empty());
+        let aside = directory.path().join(UNREADABLE);
+        assert_eq!(fs::read_to_string(aside.join("a.json")).unwrap(), newer);
+        assert_eq!(fs::read_to_string(aside.join("1-a.json")).unwrap(), "{");
+        assert!(!directory.path().join("a.json").exists());
+        assert!(pending(directory.path(), project.path()).is_empty());
+        assert!(aside.join("a.json").exists());
     }
 
     #[test]

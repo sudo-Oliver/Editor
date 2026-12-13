@@ -103,11 +103,32 @@ impl Default for Settings {
 
 impl Settings {
     /// A missing or broken file means the defaults, so that the app always starts.
+    #[cfg(test)]
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default()
+        Self::load_reporting(path).0
+    }
+
+    /// Like `load`, but a file that exists and cannot be read is first copied
+    /// aside, since the next save replaces it with the defaults. The message
+    /// tells the user where the copy is.
+    pub fn load_reporting(path: &Path) -> (Self, Option<String>) {
+        let error = match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str(&text) {
+                Ok(settings) => return (settings, None),
+                Err(error) => error.message().to_string(),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(error) => error.to_string(),
+        };
+        let message = match keep_broken(path) {
+            Ok(copy) => format!(
+                "settings.toml could not be read ({}), so the defaults are in use. The old file is kept as {}.",
+                error.trim(),
+                copy.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            Err(copy_error) => format!("settings.toml could not be read ({}), and keeping a copy failed: {copy_error}", error.trim()),
+        };
+        (Self::default(), Some(message))
     }
 
     /// The colors and the type these settings ask for.
@@ -122,6 +143,21 @@ impl Settings {
         let text = toml::to_string(self).map_err(std::io::Error::other)?;
         crate::atomic::write(path, text.as_bytes())
     }
+}
+
+/// Copies a broken settings file to `settings.toml.broken-<unix seconds>`
+/// beside it, never over an earlier copy.
+fn keep_broken(path: &Path) -> std::io::Result<PathBuf> {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_secs()).unwrap_or(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut copy = path.with_file_name(format!("{name}.broken-{seconds}"));
+    let mut extra = 1;
+    while copy.exists() {
+        copy = path.with_file_name(format!("{name}.broken-{seconds}-{extra}"));
+        extra += 1;
+    }
+    std::fs::copy(path, &copy)?;
+    Ok(copy)
 }
 
 /// Where the editor keeps what belongs to the user and not to a project.
@@ -164,6 +200,35 @@ mod tests {
         let path = directory.path().join("settings.toml");
         std::fs::write(&path, "vim_mode = maybe").unwrap();
         assert!(!Settings::load(&path).vim_mode);
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_before_the_defaults_replace_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        std::fs::write(&path, "vim_mode = maybe").unwrap();
+        let (settings, message) = Settings::load_reporting(&path);
+        assert_eq!(settings, Settings::default());
+        assert!(message.unwrap().contains("settings.toml.broken-"));
+        let copies = || std::fs::read_dir(directory.path()).unwrap().filter_map(|entry| entry.ok()).filter(|entry| entry.file_name().to_string_lossy().starts_with("settings.toml.broken-")).collect::<Vec<_>>();
+        assert_eq!(copies().len(), 1);
+        assert_eq!(std::fs::read_to_string(copies()[0].path()).unwrap(), "vim_mode = maybe");
+        // A second start in the same second keeps the first copy and adds one.
+        Settings::load_reporting(&path);
+        assert_eq!(copies().len(), 2);
+        for copy in copies() {
+            assert_eq!(std::fs::read_to_string(copy.path()).unwrap(), "vim_mode = maybe");
+        }
+    }
+
+    #[test]
+    fn a_good_or_missing_file_reports_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        assert!(Settings::load_reporting(&path).1.is_none());
+        std::fs::write(&path, "vim_mode = true").unwrap();
+        assert!(Settings::load_reporting(&path).1.is_none());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
