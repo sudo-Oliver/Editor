@@ -146,6 +146,7 @@ fn tools() -> Vec<Value> {
                 "mode": { "type": "string", "enum": ["replace", "append", "insert_before", "insert_after"], "description": "replace by default." },
                 "content": { "type": "string", "description": "The new text, as it should stand in the file." },
                 "dry_run": { "type": "boolean" },
+                "suggest": { "type": "boolean", "description": "Propose instead of apply: the person sees the change in the editor and accepts or rejects each block; the file stays unchanged until then." },
             }),
             &["target", "content"],
         ),
@@ -206,7 +207,7 @@ fn call(name: &str, arguments: Value) -> Value {
         "find_text" => json!({ "cmd": "find", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "context_pack" => json!({ "cmd": "context", "query": arguments.get("query"), "budget_chars": arguments.get("budget_chars") }),
         "verify" => json!({ "cmd": "verify", "quotes": arguments.get("quotes"), "keys": arguments.get("keys"), "labels": arguments.get("labels"), "target": arguments.get("target") }),
-        "patch_unit" => json!({ "cmd": "patch", "target": arguments.get("target"), "mode": arguments.get("mode"), "content": arguments.get("content"), "dry_run": arguments.get("dry_run") }),
+        "patch_unit" => json!({ "cmd": "patch", "target": arguments.get("target"), "mode": arguments.get("mode"), "content": arguments.get("content"), "dry_run": arguments.get("dry_run"), "suggest": arguments.get("suggest") }),
         other => return text(format!("unknown tool {other}"), true),
     };
     command["wait_ms"] = wait;

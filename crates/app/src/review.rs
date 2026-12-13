@@ -142,7 +142,8 @@ pub(crate) fn smallest_change<'a>(old: &str, new: &'a str) -> (Range<usize>, &'a
 
 pub(super) struct Review {
     pub(super) path: PathBuf,
-    pub(super) panel: Entity<AddonPanel>,
+    /// None for a suggestion by an agent: nobody waits for the decisions.
+    pub(super) panel: Option<Entity<AddonPanel>>,
     request: u64,
     title: String,
     proposal: Proposal,
@@ -199,7 +200,7 @@ impl Workspace {
             view
         });
         let title = if title.trim().is_empty() { format!("Changes from {}", panel.read(cx).add_on.manifest.name) } else { title };
-        self.proposals.push(Review { path: path.clone(), panel, request, title, proposal, expected: original, view, current: 0 });
+        self.proposals.push(Review { path: path.clone(), panel: Some(panel), request, title, proposal, expected: original, view, current: 0 });
         self.refresh_proposal(&path, cx);
         // The review shows where the user looks.
         self.active = self.document_at(&path, cx);
@@ -207,6 +208,31 @@ impl Workspace {
         self.focus_requested = true;
         cx.notify();
         None
+    }
+
+    /// Shows a change an agent suggests, in the same review. The document
+    /// stays as it is until the person accepts blocks.
+    pub(super) fn start_suggestion(&mut self, path: PathBuf, original: String, proposed: &str, cx: &mut Context<Self>) -> Result<usize, String> {
+        if self.proposals.iter().any(|review| review.path == path) {
+            return Err("A suggestion or review of this file is open already. Wait for the person to decide.".to_string());
+        }
+        let proposal = Proposal::new(&original, proposed)?;
+        let blocks = proposal.hunks.len();
+        if blocks == 0 {
+            return Err("The suggestion changes nothing.".to_string());
+        }
+        let view = cx.new(|cx| {
+            let mut view = EditorView::new("", Some(path.clone()), cx);
+            view.state.set_read_only(true);
+            view
+        });
+        self.proposals.push(Review { path: path.clone(), panel: None, request: 0, title: "Suggested by an agent".to_string(), proposal, expected: original, view, current: 0 });
+        self.refresh_proposal(&path, cx);
+        self.active = self.document_at(&path, cx);
+        self.show_hub = false;
+        self.focus_requested = true;
+        cx.notify();
+        Ok(blocks)
     }
 
     fn proposal_index(&self, path: &PathBuf) -> Option<usize> {
@@ -286,7 +312,9 @@ impl Workspace {
 
     pub(super) fn end_proposal(&mut self, index: usize, result: Result<Reply, String>, cx: &mut Context<Self>) {
         let review = self.proposals.remove(index);
-        review.panel.update(cx, |panel, _| panel.reply(review.request, result));
+        if let Some(panel) = &review.panel {
+            panel.update(cx, |panel, _| panel.reply(review.request, result));
+        }
         self.focus_requested = true;
         cx.notify();
     }
@@ -301,7 +329,7 @@ impl Workspace {
 
     /// Ends the reviews of an add-on that stops or turns off.
     pub(super) fn end_proposals_of(&mut self, panel: &Entity<AddonPanel>, cx: &mut Context<Self>) {
-        while let Some(index) = self.proposals.iter().position(|review| &review.panel == panel) {
+        while let Some(index) = self.proposals.iter().position(|review| review.panel.as_ref() == Some(panel)) {
             self.end_proposal(index, Err("The add-on stopped.".to_string()), cx);
         }
     }
