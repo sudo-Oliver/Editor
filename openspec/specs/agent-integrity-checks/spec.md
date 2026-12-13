@@ -25,11 +25,11 @@ A claim whose key is not in the bibliography SHALL be refused. Every answer SHAL
 - **THEN** that claim is refused
 
 ### Requirement: How support is matched
-An exact quote SHALL be found as written, spacing, case and LaTeX commands aside. Without a quote, a passage SHALL support a claim when it holds at least 60 percent and at least three of the claim's distinctive content words, and weakly at 30 percent and two; words of the source's title SHALL NOT count.
+An exact quote SHALL be found as written, spacing, case and LaTeX commands aside. Without a quote, a passage SHALL support a claim when it holds at least 60 percent and at least three of the claim's distinctive content words, and weakly at 30 percent and two; words of the source's title SHALL NOT count, and a claim that shares words only with the title SHALL be NOT FOUND.
 
 #### Scenario: Title words only
 - **WHEN** a claim shares only words of the source's title with it
-- **THEN** the verdict is not SUPPORTED
+- **THEN** the verdict is NOT FOUND in the library
 
 ### Requirement: Text close to a source is pointed out
 `similarity_check` SHALL take text or an address and, for each sentence of eight or more words outside quotation marks, compare it with the best full-text hits of the library. It SHALL report a sentence that shares at least half of its word 5-grams with a passage as CLOSE to that source unless the sentence cites it, and SHALL report quotations of five or more words that cite nothing.

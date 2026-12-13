@@ -474,9 +474,10 @@ pub(super) fn judge(text: &str, quote: Option<&str>, title: &str, passages: &[Pa
                 if shared >= SUPPORT_MIN && share >= SUPPORT_SHARE && passage.place != "title" {
                     return Verdict::Supported(format!("{}{} ({shared} of {} content words): \"{}\"", passage.place, page(passage), wanted.len(), short(&passage.text)));
                 }
-                if weak.is_none() && shared >= WEAK_MIN && share >= WEAK_SHARE {
-                    let why = if passage.place == "title" { "only the title shares words".to_string() } else { format!("only {shared} of {} content words (beyond the title's) in {}", wanted.len(), passage.place) };
-                    weak = Some(format!("{why}: \"{}\"", short(&passage.text)));
+                // A title says what a work is about, never what it found: words
+                // shared with it alone back no claim, not even weakly.
+                if weak.is_none() && passage.place != "title" && shared >= WEAK_MIN && share >= WEAK_SHARE {
+                    weak = Some(format!("only {shared} of {} content words (beyond the title's) in {}: \"{}\"", wanted.len(), passage.place, short(&passage.text)));
                 }
             }
         }
@@ -867,7 +868,7 @@ mod tests {
         let verdict = judge("x", Some("graph-based data model"), "Knowledge Graphs", &places);
         assert!(matches!(&verdict, Verdict::Supported(text) if text.starts_with("highlight in Annotations, p.3")), "{verdict:?}");
         assert!(matches!(judge("Knowledge graphs capture knowledge with a graph-based model", None, "Knowledge Graphs", &places), Verdict::Supported(_)));
-        assert!(matches!(judge("Knowledge graphs cure cancer in mice", None, "Knowledge Graphs", &places[1..]), Verdict::Weak(text) if text.starts_with("only the title")));
+        assert_eq!(judge("Knowledge graphs cure cancer in mice", None, "Knowledge Graphs", &places[1..]), Verdict::NotFound);
         assert_eq!(judge("Quantum computers break every cipher", None, "Knowledge Graphs", &places), Verdict::NotFound);
         assert_eq!(judge("x", Some("Quantencomputer brechen jede Verschlüsselung"), "Knowledge Graphs", &places), Verdict::NotFound);
         // The words of the title alone back nothing.
@@ -875,6 +876,13 @@ mod tests {
         let german = [Passage { place: "Notes".into(), page: String::new(), text: "Wissensgraphen verknüpfen Entitäten über typisierte Relationen.".into() }];
         assert!(matches!(judge("Ein Wissensgraph verknüpft Entitäten durch Relationen", None, "Wissensgraphen", &german), Verdict::Supported(_)));
         assert_eq!(judge("Wissensgraphen senken die Kosten im Bankwesen", None, "Wissensgraphen", &german), Verdict::NotFound);
+    }
+
+    #[test]
+    fn a_claim_that_only_shares_the_title_is_not_found() {
+        let title = Passage { place: "title".to_string(), page: String::new(), text: "Knowledge Graphs".to_string() };
+        let verdict = judge("Knowledge graphs reduce hallucinations by 40 percent in banking", None, "Knowledge Graphs", &[title]);
+        assert!(matches!(verdict, Verdict::NotFound), "{verdict:?}");
     }
 
     #[test]
