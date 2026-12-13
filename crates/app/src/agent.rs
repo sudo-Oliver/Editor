@@ -11,6 +11,7 @@
 use std::{
     collections::HashSet,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use build::{Severity, find_main};
@@ -112,6 +113,52 @@ fn balance(language: Language, text: &str) -> Balance {
     out
 }
 
+/// The most of a file the agent bridge reads.
+const FILE_CAP: u64 = 8 * 1024 * 1024;
+
+/// A file read whole, but never more than `FILE_CAP` bytes, and only text.
+fn read_capped(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let file = std::fs::File::open(path).map_err(|_| format!("Cannot read {name}."))?;
+    let meta = file.metadata().map_err(|_| format!("Cannot read {name}."))?;
+    if !meta.is_file() {
+        return Err(format!("{name} is not a regular file."));
+    }
+    let too_big = || format!("{name} is larger than {} MiB; the agent does not read it.", FILE_CAP / 1024 / 1024);
+    if meta.len() > FILE_CAP {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(FILE_CAP + 1).read_to_end(&mut bytes).map_err(|_| format!("Cannot read {name}."))?;
+    if bytes.len() as u64 > FILE_CAP {
+        return Err(too_big());
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{name} is not text (not UTF-8)."))
+}
+
+/// The sections of one file as units that borrow the file's text.
+fn units_of(path: &Path, relative: &str, source: Arc<str>, units: &mut Vec<Unit>) {
+    // Where each line starts, and the end of the text after the last.
+    let mut starts: Vec<usize> = Vec::new();
+    let mut at = 0;
+    for line in source.split_inclusive('\n') {
+        starts.push(at);
+        at += line.len();
+    }
+    let count = starts.len();
+    starts.push(source.len());
+    let found = sections(path, &source);
+    for (position, section) in found.iter().enumerate() {
+        let end = found.get(position + 1).map_or(count, |next| next.start).max(section.start + 1).min(count.max(section.start + 1));
+        let from = starts.get(section.start).copied().unwrap_or(source.len());
+        let to = starts.get(end).copied().unwrap_or(source.len()).max(from);
+        let body = &source[from..to];
+        let to = from + body.trim_end_matches(['\n', '\r']).len();
+        units.push(Unit { address: format!("sec:{relative}#{}", section.title), first_line: section.start + 1, last_line: end, source: source.clone(), span: from..to });
+    }
+}
+
 /// A change may not leave more or less open than what it replaces.
 fn guard(language: Language, old: &str, new: &str) -> Result<(), String> {
     if !matches!(language, Language::Latex | Language::Typst) {
@@ -131,10 +178,12 @@ fn guard(language: Language, old: &str, new: &str) -> Result<(), String> {
 
 impl Workspace {
     /// The text of a file as the editor has it, unsaved changes included.
-    fn agent_text(&self, path: &Path, cx: &App) -> Option<String> {
+    /// A file on disk over `FILE_CAP` bytes, or one that is not UTF-8 text,
+    /// is refused with a reason.
+    fn agent_text(&self, path: &Path, cx: &App) -> Result<String, String> {
         match self.document_at(path, cx) {
-            Some(index) => Some(self.documents[index].view.read(cx).state.buffer().to_string()),
-            None => std::fs::read_to_string(path).ok(),
+            Some(index) => Ok(self.documents[index].view.read(cx).state.buffer().to_string()),
+            None => read_capped(path),
         }
     }
 
@@ -183,7 +232,7 @@ impl Workspace {
         let mut bibs = Vec::new();
         for path in self.agent_files(cx) {
             let relative = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
-            let Some(source) = self.agent_text(&path, cx) else {
+            let Ok(source) = self.agent_text(&path, cx) else {
                 continue;
             };
             let words = source.split_whitespace().count();
@@ -225,7 +274,7 @@ impl Workspace {
         if target == "preamble" {
             let root = self.root.clone().ok_or("No project is open.")?;
             let main = self.agent_files(cx).into_iter().next().ok_or("The project has no text file.")?;
-            let source = self.agent_text(&main, cx).ok_or("Cannot read the main file.")?;
+            let source = self.agent_text(&main, cx)?;
             let end = source.find("\\begin{document}").map_or(source.len(), |at| source[..at].matches('\n').count().min(usize::MAX) + 1);
             let body: String = source.lines().take(end).collect::<Vec<_>>().join("\n");
             let relative = main.strip_prefix(&root).unwrap_or(&main).to_string_lossy().into_owned();
@@ -244,7 +293,7 @@ impl Workspace {
             }
             "file" => {
                 let path = self.agent_path(rest)?;
-                let source = self.agent_text(&path, cx).ok_or_else(|| format!("Cannot read {rest}."))?;
+                let source = self.agent_text(&path, cx)?;
                 text(format!("file:{rest} {}L\n{}", source.lines().count(), within(&source, limit, "read lines:<file>:<from>-<to> for the rest")))
             }
             "lines" => {
@@ -255,7 +304,7 @@ impl Workspace {
                     return Err("Lines start at 1 and `to` is not before `from`.".to_string());
                 }
                 let path = self.agent_path(file)?;
-                let source = self.agent_text(&path, cx).ok_or_else(|| format!("Cannot read {file}."))?;
+                let source = self.agent_text(&path, cx)?;
                 let body: String = source.lines().skip(from - 1).take(to - from + 1).collect::<Vec<_>>().join("\n");
                 text(format!("lines:{file}:{from}-{to}\n{}", within(&body, limit, "ask for fewer lines")))
             }
@@ -283,7 +332,7 @@ impl Workspace {
         let wanted = title.to_lowercase();
         let (mut exact, mut partial) = (Vec::new(), Vec::new());
         for path in paths {
-            let Some(source) = self.agent_text(&path, cx) else {
+            let Ok(source) = self.agent_text(&path, cx) else {
                 continue;
             };
             for section in sections(&path, &source) {
@@ -325,7 +374,7 @@ impl Workspace {
                 let (from, to) = range.split_once('-').unwrap_or((range, range));
                 let (from, to): (usize, usize) = (from.trim().parse().map_err(|_| "from is a line number")?, to.trim().parse().map_err(|_| "to is a line number")?);
                 let path = self.agent_path(file)?;
-                let source = self.agent_text(&path, cx).ok_or_else(|| format!("Cannot read {file}."))?;
+                let source = self.agent_text(&path, cx)?;
                 if from == 0 || to < from || to > source.lines().count() {
                     return Err(format!("{file} has {} lines; {from}-{to} is not among them.", source.lines().count()));
                 }
@@ -427,21 +476,10 @@ impl Workspace {
     fn agent_units(&self, cx: &App) -> Vec<Unit> {
         let mut units = Vec::new();
         for path in self.agent_files(cx) {
-            let Some(source) = self.agent_text(&path, cx) else {
+            let Ok(source) = self.agent_text(&path, cx) else {
                 continue;
             };
-            let relative = self.relative_to_project(&path);
-            let lines: Vec<&str> = source.lines().collect();
-            let found = sections(&path, &source);
-            for (position, section) in found.iter().enumerate() {
-                let end = found.get(position + 1).map_or(lines.len(), |next| next.start).max(section.start + 1).min(lines.len().max(section.start + 1));
-                units.push(Unit {
-                    address: format!("sec:{relative}#{}", section.title),
-                    first_line: section.start + 1,
-                    last_line: end,
-                    text: lines.get(section.start..end.min(lines.len())).unwrap_or(&[]).join("\n"),
-                });
-            }
+            units_of(&path, &self.relative_to_project(&path), Arc::from(source), &mut units);
         }
         units
     }
@@ -498,7 +536,7 @@ impl Workspace {
             }
             for quote in &quotes {
                 let short = agent_context::cut(quote, 50);
-                match units.iter().find(|unit| agent_context::contains_quote(&unit.text, quote)) {
+                match units.iter().find(|unit| agent_context::contains_quote(unit.text(), quote)) {
                     Some(unit) => out.push(format!("quote `{short}`: FOUND {} L{}-{}", unit.address, unit.first_line, unit.last_line)),
                     None => {
                         let near = agent_context::rank(&units, quote).first().map(|(position, _)| units[*position].address.clone());
@@ -590,5 +628,29 @@ mod tests {
     #[test]
     fn nothing_outside_the_project_is_reachable() {
         assert!(is_source(Path::new("a/b.tex")) && !is_source(Path::new("a/b.pdf")));
+    }
+
+    #[test]
+    fn units_borrow_the_text_of_their_sections() {
+        let source = "\\section{A}\ntext\n\\subsection{B}\nmore\n\\section{C}\nend\n";
+        let mut units = Vec::new();
+        units_of(Path::new("a.tex"), "a.tex", Arc::from(source), &mut units);
+        let seen: Vec<_> = units.iter().map(|unit| (unit.address.as_str(), unit.first_line, unit.last_line, unit.text())).collect();
+        assert_eq!(seen, [("sec:a.tex#A", 1, 2, "\\section{A}\ntext"), ("sec:a.tex#B", 3, 4, "\\subsection{B}\nmore"), ("sec:a.tex#C", 5, 6, "\\section{C}\nend")]);
+    }
+
+    #[test]
+    fn a_big_or_binary_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("agent-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (text, binary, big) = (dir.join("a.tex"), dir.join("b.tex"), dir.join("c.tex"));
+        std::fs::write(&text, "hello").unwrap();
+        std::fs::write(&binary, [0xff, 0xfe, 0, 1]).unwrap();
+        std::fs::write(&big, vec![b'a'; FILE_CAP as usize + 1]).unwrap();
+        assert_eq!(read_capped(&text).unwrap(), "hello");
+        assert!(read_capped(&binary).unwrap_err().contains("not text"));
+        assert!(read_capped(&big).unwrap_err().contains("larger than 8 MiB"));
+        assert!(read_capped(&dir).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
