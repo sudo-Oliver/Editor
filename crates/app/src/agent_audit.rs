@@ -168,6 +168,8 @@ const BLANK_ENVS: &[&str] = &[
 const DROP: &[&str] = &[
     "section", "subsection", "subsubsection", "chapter", "part", "paragraph", "subparagraph", "caption", "captionof", "label", "title", "author", "date", "thanks", "usepackage", "documentclass", "input", "include", "includegraphics", "vspace", "hspace", "newcommand", "renewcommand",
     "providecommand", "DeclareMathOperator", "setlength", "bibliographystyle", "bibliography", "addbibresource", "pagestyle", "thispagestyle", "geometry", "hypersetup", "newacronym", "acro", "DeclareAcronym", "newabbreviation", "newglossaryentry", "sisetup", "numberwithin", "newtheorem",
+    // Code, paths and the like: identifiers there are not acronyms of the prose.
+    "texttt", "lstinline", "mintinline", "code", "path", "inlinecode", "keyword", "cmd",
     "theoremstyle", "newenvironment", "renewenvironment", "setcounter", "addtocounter", "graphicspath", "pagenumbering", "url", "keywords", "def", "let", "usetikzlibrary", "setacronymstyle", "lstdefinelanguage", "lstset", "lstdefinestyle", "definecolor", "colorlet", "tcbset", "newtcolorbox", "newcounter", "newlength", "lstinputlisting", "tikzset", "pgfplotsset", "captionsetup", "setlist", "titleformat", "titlespacing", "fancyhead", "fancyfoot", "makeatletter",
 ];
 
@@ -274,6 +276,13 @@ fn mask_latex(c: &[char], out: &mut [char]) {
                         i = stop;
                         continue;
                     }
+                } else if (base == "verb" || base == "lstinline") && j < n && !matches!(c[j], '{' | '[' | ' ') {
+                    // `\verb|code|`: up to the same sign again.
+                    let delimiter = c[j];
+                    let end = c[j + 1..].iter().position(|ch| *ch == delimiter || *ch == '\n').map_or(n, |at| j + 1 + at + 1).min(n);
+                    blank(out, i, end);
+                    i = end;
+                    continue;
                 } else if DROP.contains(&base) {
                     let mut k = j;
                     while k < n && (c[k] == '[' || c[k] == '{') {
@@ -1550,6 +1559,13 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_is_no_prose() {
+        let masked = mask("Die \\texttt{WHERE}-Klausel und \\verb|SELECT| sowie \\lstinline{ALLOW} gelten.", Kind::Latex);
+        assert!(!masked.contains("WHERE") && !masked.contains("SELECT") && !masked.contains("ALLOW"), "{masked}");
+        assert!(masked.contains("Klausel") && masked.contains("gelten"));
+    }
 
     fn latex(text: &str) -> Source {
         Source { file: "main.tex".to_string(), text: text.to_string(), kind: Kind::Latex }
