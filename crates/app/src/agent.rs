@@ -498,7 +498,7 @@ impl Workspace {
         for source in sources {
             let found = match source.split_once(':') {
                 Some(("sec", rest)) => self.agent_section(rest, cx).is_ok(),
-                Some(("lines", rest)) => rest.rsplit_once(':').is_some_and(|(file, _)| self.agent_path(file).is_ok_and(|path| self.agent_text(&path, cx).is_some())),
+                Some(("lines", rest)) => rest.rsplit_once(':').is_some_and(|(file, _)| self.agent_path(file).is_ok_and(|path| self.agent_text(&path, cx).is_ok())),
                 _ => self.citations_ready && self.citations.entry(source).is_some(),
             };
             if !found {
