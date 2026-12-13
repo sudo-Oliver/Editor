@@ -471,6 +471,22 @@ impl GitPanel {
         cx.notify();
     }
 
+    /// An agent's checkpoint: saves, stages every change and commits it. Never pushes.
+    #[cfg(feature = "agent")]
+    pub fn checkpoint(&mut self, message: String, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.busy || self.repository().is_none() {
+            return Err("There is no git repository, or git is busy.".to_string());
+        }
+        if !self.save_documents(cx) {
+            return Err("A file could not be saved.".to_string());
+        }
+        self.run(cx, move |repository| {
+            repository.stage_all()?;
+            repository.commit(&message)
+        });
+        Ok(())
+    }
+
     fn commit(&mut self, cx: &mut Context<Self>) {
         self.commit_and_maybe_push(false, cx);
     }
