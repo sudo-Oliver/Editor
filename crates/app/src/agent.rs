@@ -302,6 +302,7 @@ impl Workspace {
         let mode = command.get("mode").and_then(Value::as_str).unwrap_or("replace");
         let content = command.get("content").and_then(Value::as_str).ok_or("`content` is missing")?;
         let dry_run = command.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        let suggest = command.get("suggest").and_then(Value::as_bool).unwrap_or(false);
         let (kind, rest) = target.split_once(':').ok_or("`target` is `sec:<file>#<title>` or `lines:<file>:<from>-<to>`.")?;
         let (path, source, first, end) = match kind {
             "sec" => {
@@ -395,6 +396,12 @@ impl Workspace {
         }
         if view.read(cx).state.buffer().to_string() != source {
             return Err("The file changed meanwhile. Read the unit again.".to_string());
+        }
+        if suggest {
+            let mut proposed = source.clone();
+            proposed.replace_range(range, &new);
+            let blocks = self.start_suggestion(path, source, &proposed, cx)?;
+            return text(format!("suggested: {summary}, {blocks} block(s) shown for review; the file is unchanged until the person accepts (y / Accept) or rejects (n / Reject) in the editor. Do not patch this file again until they decide{}", if warnings.is_empty() { String::new() } else { format!("\nnote: {}", warnings.join("; ")) }));
         }
         view.update(cx, |view, cx| view.edit_from_outside(range, &new, cx));
         if self.active.is_none() {
