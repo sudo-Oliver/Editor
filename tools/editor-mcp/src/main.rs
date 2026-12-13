@@ -25,7 +25,7 @@ workspace_map first. It lists files, sections (address sec:<file>#<title>), figu
 read_unit by address (sec:, lines:<file>:<a>-<b>, bib:<key>, preamble). Never read whole files.\n\
 patch_unit to edit by address: one Cmd+Z step, unsaved, refused if braces or cite keys break.\n\
 cite_search before citing: only keys it returns exist. find_text or context_pack to locate what the paper says; verify quotes and keys before you state them. Never invent a key or a quote.\n\
-build_diagnostics for errors, one line each. Reply tersely.";
+build_diagnostics for errors, one line each. pdf_inspect to check a built page (text, boxes, image). Reply tersely.";
 
 fn main() {
     let stdin = io::stdin();
@@ -174,6 +174,12 @@ fn tools() -> Vec<Value> {
             &[],
         ),
         tool("build_diagnostics", "Errors and warnings of the last build, one line each: `ERR file:line message`. No log.", json!({}), &[]),
+        tool(
+            "pdf_inspect",
+            "The built PDF, one page. mode text (default): its text, with page count. boxes: only layout problems (text outside the page, overlapping text), or ok. image: a small picture.",
+            json!({ "page": { "type": "integer", "description": "From 1." }, "mode": { "type": "string", "enum": ["text", "boxes", "image"] }, "max_chars": { "type": "integer", "description": "Cut text mode here (default 6000)." } }),
+            &["page"],
+        ),
         tool("editor_open", "Open a file or folder in the editor.", json!({ "path": { "type": "string" } }), &["path"]),
     ]
 }
@@ -208,6 +214,7 @@ fn call(name: &str, arguments: Value) -> Value {
         "context_pack" => json!({ "cmd": "context", "query": arguments.get("query"), "budget_chars": arguments.get("budget_chars") }),
         "verify" => json!({ "cmd": "verify", "quotes": arguments.get("quotes"), "keys": arguments.get("keys"), "labels": arguments.get("labels"), "target": arguments.get("target") }),
         "patch_unit" => json!({ "cmd": "patch", "target": arguments.get("target"), "mode": arguments.get("mode"), "content": arguments.get("content"), "dry_run": arguments.get("dry_run"), "suggest": arguments.get("suggest") }),
+        "pdf_inspect" => json!({ "cmd": "pdf", "page": arguments.get("page"), "mode": arguments.get("mode"), "max_chars": arguments.get("max_chars") }),
         other => return text(format!("unknown tool {other}"), true),
     };
     command["wait_ms"] = wait;
@@ -217,7 +224,7 @@ fn call(name: &str, arguments: Value) -> Value {
             Some(error) => text(error.as_str().unwrap_or("failed").to_string(), true),
             None => {
                 let value = answer.get("ok").cloned().unwrap_or(Value::Null);
-                if name == "editor_screenshot" {
+                if name == "editor_screenshot" || (name == "pdf_inspect" && value.get("path").is_some()) {
                     let path = value.get("path").and_then(Value::as_str).unwrap_or("");
                     return match std::fs::read(path) {
                         Ok(bytes) => json!({ "content": [

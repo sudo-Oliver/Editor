@@ -86,6 +86,10 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
             any.update(cx, |_, window, cx| window.draw(cx).clear(cx)).ok();
             let answer = match command.get("cmd").and_then(Value::as_str) {
                 Some("state" | "open" | "map" | "read" | "cite" | "diag" | "patch" | "find" | "context" | "verify") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
+                Some("pdf") => match window.update(cx, |workspace, _, _| workspace.agent_pdf_path()) {
+                    Ok(pdf) => Ok(super::agent_pdf::answer(pdf, &command, cx).await),
+                    Err(error) => Err(error),
+                },
                 _ => any.update(cx, |_, window, cx| input(&command, window, cx)),
             }
             .map_err(|error| error.to_string())
