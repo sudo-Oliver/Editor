@@ -21,6 +21,7 @@ pub enum TourAnchor {
     HelpMenu,
     ViewMenu,
     AddonsRail,
+    Settings,
 }
 
 pub struct Step {
@@ -96,6 +97,13 @@ pub const STEPS: &[Step] = &[
         anchor: TourAnchor::AddonsRail,
         title: "Add-ons",
         body: "Extras such as Zotero come as add-ons. Find them here, install them, and turn each one on or off.",
+    },
+    Step {
+        id: "ai-tools",
+        needs_addons: false,
+        anchor: TourAnchor::Settings,
+        title: "AI tools, only if you say so",
+        body: "Programs such as Claude Code can work on your project through Editor. This stays off until you turn on \"Let AI tools work on this project\" in Settings. Their edits arrive unsaved, and Undo takes them back.",
     },
     Step {
         id: "home",
@@ -348,6 +356,13 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), count);
         assert!(FIRST_RELEASE.iter().all(|id| ids.contains(id)));
+    }
+
+    #[test]
+    fn the_ai_tools_step_is_news_after_the_first_release() {
+        assert!(!FIRST_RELEASE.contains(&"ai-tools"));
+        assert!(unseen(&[]).iter().any(|step| step.id == "ai-tools"));
+        assert!(since_first_release().iter().any(|step| step.id == "ai-tools"));
     }
 
     #[test]

@@ -7329,12 +7329,17 @@ impl Workspace {
                             .child(Self::icon("help", 18., palette.ui_text)),
                     )
                     .child(
-                        Self::rail_spot("rail-settings", false)
-                            .tooltip(Self::rail_tip("Settings"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_dialog(Dialog::Settings(SettingsPage::Editor), window, cx);
-                            }))
-                            .child(Self::icon("settings", 18., palette.ui_text)),
+                        div()
+                            .relative()
+                            .child(
+                                Self::rail_spot("rail-settings", false)
+                                    .tooltip(Self::rail_tip("Settings"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_dialog(Dialog::Settings(SettingsPage::Editor), window, cx);
+                                    }))
+                                    .child(Self::icon("settings", 18., palette.ui_text)),
+                            )
+                            .children(self.tour_anchor(TourAnchor::Settings)),
                     ),
             )
     }
