@@ -91,6 +91,7 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
                     Ok(pdf) => Ok(super::agent_pdf::answer(pdf, &command, cx).await),
                     Err(error) => Err(error),
                 },
+                Some("source_info" | "source_search") => super::agent_sources::answer(window, &command, cx).await,
                 _ => any.update(cx, |_, window, cx| input(&command, window, cx)),
             }
             .map_err(|error| error.to_string())

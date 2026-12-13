@@ -131,7 +131,7 @@ fn guard(language: Language, old: &str, new: &str) -> Result<(), String> {
 
 impl Workspace {
     /// The text of a file as the editor has it, unsaved changes included.
-    fn agent_text(&self, path: &Path, cx: &App) -> Option<String> {
+    pub(super) fn agent_text(&self, path: &Path, cx: &App) -> Option<String> {
         match self.document_at(path, cx) {
             Some(index) => Some(self.documents[index].view.read(cx).state.buffer().to_string()),
             None => std::fs::read_to_string(path).ok(),
@@ -211,6 +211,9 @@ impl Workspace {
         }
         if !bibs.is_empty() {
             out.push_str(&format!("bib: {}\n", bibs.join(", ")));
+        }
+        if !files {
+            out.push_str(&self.agent_source_lines(&root, cx));
         }
         let errors = self.diagnostics.iter().filter(|diagnostic| diagnostic.severity == Severity::Error).count();
         out.push_str(&format!("build: {errors} errors, {} warnings{}\n", self.diagnostics.len() - errors, if self.building { ", building" } else { "" }));
