@@ -100,7 +100,7 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
             }
             let answer = match command.get("cmd").and_then(Value::as_str) {
                 Some("build") => super::agent_nav::build(window, &command, cx).await,
-                Some("state" | "open" | "map" | "read" | "cite" | "diag" | "patch" | "find" | "context" | "verify" | "audit" | "navigate" | "project" | "log") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
+                Some("state" | "open" | "map" | "read" | "cite" | "diag" | "patch" | "find" | "context" | "verify" | "navigate" | "project" | "log" | "review" | "review_context" | "audit") => window.update(cx, |workspace, window, cx| workspace.automate(&command, window, cx)),
                 Some("pdf") => match window.update(cx, |workspace, _, _| workspace.agent_pdf_path()) {
                     Ok(pdf) => Ok(super::agent_pdf::answer(pdf, &command, cx).await),
                     Err(error) => Err(error),
@@ -127,7 +127,7 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
 /// Commands that only read the project: no frame before or after, no
 /// `wait_ms`. `state` is not one of them, it reads what a frame laid out.
 fn is_reading(cmd: &str) -> bool {
-    matches!(cmd, "map" | "read" | "cite" | "diag" | "find" | "context" | "verify" | "pdf")
+    matches!(cmd, "map" | "read" | "cite" | "diag" | "find" | "context" | "verify" | "pdf" | "audit" | "log" | "review" | "review_context")
 }
 
 /// Open connections at once, and how long one may take to send its token.
@@ -351,6 +351,8 @@ impl Workspace {
             "context" => self.agent_context(command, cx),
             "verify" => self.agent_verify(command, cx),
             "audit" => self.agent_audit(command, cx),
+            "review" => self.agent_review(command, false, cx),
+            "review_context" => self.agent_review(command, true, cx),
             "navigate" => self.agent_navigate(command, cx),
             "project" => self.agent_project_action(command, cx),
             other => Err(format!("unknown command `{other}`")),
@@ -417,7 +419,7 @@ mod tests {
 
     #[test]
     fn only_reading_commands_skip_frames() {
-        for name in ["map", "read", "cite", "diag", "find", "context", "verify", "pdf"] {
+        for name in ["map", "read", "cite", "diag", "find", "context", "verify", "pdf", "review", "review_context"] {
             assert!(is_reading(name), "{name}");
         }
         for name in ["patch", "navigate", "project", "state", "open", "type", "click", "build", ""] {

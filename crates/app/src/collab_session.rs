@@ -2029,3 +2029,39 @@ mod tests {
     }
 }
 
+
+/// The review of the project as an agent reads it, without writing anything.
+#[cfg(feature = "agent")]
+pub(super) struct ReviewSnapshot {
+    pub source: String,
+    pub comments: Vec<Comment>,
+    pub suggestions: Vec<Suggestion>,
+    /// Author name to role, as far as it is known.
+    pub roles: Vec<(String, &'static str)>,
+    /// The text the ranges belong to, per path: only when it is not the text
+    /// of the open documents (a review read from disk).
+    pub texts: Option<HashMap<String, String>>,
+}
+
+#[cfg(feature = "agent")]
+impl Workspace {
+    /// The live review state if there is one, else `.editor/review.ydoc`.
+    pub(super) fn review_snapshot(&self, cx: &Context<Self>) -> Option<ReviewSnapshot> {
+        if let Some(state) = &self.collab.state {
+            let me = self.identity(cx);
+            let mut roles = vec![(me.name, state.role.label())];
+            roles.extend(state.peers.values().map(|presence| (presence.name.clone(), presence.role.label())));
+            let source = match (&state.session, &state.review) {
+                (Some(_), _) => "live session",
+                (None, Some(_)) => "review state in memory",
+                (None, None) => "shared state in memory",
+            };
+            return Some(ReviewSnapshot { source: source.to_string(), comments: state.comments.clone(), suggestions: state.suggestions.clone(), roles, texts: None });
+        }
+        let folder = self.root.as_ref()?.join(REVIEW_FOLDER);
+        let bytes = std::fs::read(folder.join(REVIEW_STATE)).ok()?;
+        let mut project = Project::from_state(random_client_id(), &bytes).ok()?;
+        let texts = project.files().into_iter().collect();
+        Some(ReviewSnapshot { source: format!("{REVIEW_FOLDER}/{REVIEW_STATE} (saved, not loaded)"), comments: project.comments(), suggestions: project.suggestions(), roles: Vec::new(), texts: Some(texts) })
+    }
+}

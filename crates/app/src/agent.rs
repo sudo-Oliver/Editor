@@ -63,7 +63,7 @@ pub(super) fn sections(path: &Path, source: &str) -> Vec<Section> {
 }
 
 /// The first `limit` characters, cut at a line, and what was left out.
-fn within(body: &str, limit: usize, hint: &str) -> String {
+pub(super) fn within(body: &str, limit: usize, hint: &str) -> String {
     let total = body.chars().count();
     if total <= limit {
         return body.to_string();

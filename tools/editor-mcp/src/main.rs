@@ -25,6 +25,7 @@ workspace_map first. It lists files, sections (address sec:<file>#<title>), figu
 read_unit by address (sec:, lines:<file>:<a>-<b>, bib:<key>, preamble). Never read whole files.\n\
 patch_unit to edit by address: one Cmd+Z step, unsaved, refused if braces or cite keys break. ALWAYS give `reason` (why) and `sources` (cite keys, sec:/lines: addresses that justify the text; they must exist), and `answers` when it resolves a review comment: every change is logged for the author (agent_log shows the trail).\n\
 cite_search before citing: only keys it returns exist. find_text or context_pack to locate what the paper says; verify quotes and keys before you state them. Never invent a key or a quote.\n\
+review_list shows feedback from supervisors and reviewers (review comments, suggestions, \\todo and TODO/REVIEWER markers) with ids; review_context id gives one with its text. Work it in by proposing suggestions with `answers` set to the comment id; never mark a comment resolved yourself, the person decides.\n\
 Facts about sources (what a work says, its notes, highlights, pages) come only from source_info <key>, source_search <query>, cite_search and read_unit bib:<key>; never from memory or a web search. workspace_map says which add-on serves the library and which cited keys are missing. If the library does not have it, say so; do not guess.\n\
 build_diagnostics for errors, one line each. build_and_diagnose builds and waits. pdf_inspect to check a built page (text, boxes, image). ui_navigate shows the user a place; project_action saves or checkpoints. paper_audit before declaring a section finished. Reply tersely.";
 
@@ -206,6 +207,18 @@ fn tools() -> Vec<Value> {
             }),
             &[],
         ),
+        tool(
+            "review_list",
+            "Feedback from supervisors, professors and reviewers, one line each: `<id> | <kind> | <author (role, date)> | <address> | <text>`. Sources: comments and suggestions of the review state, and markers in the text (\\todo, % TODO / NOTE / REVIEWER / PROF, Typst //, Markdown comments). The last line says how many are open and what was read. The id is stable. Read only.",
+            json!({ "status": { "type": "string", "enum": ["open", "all"], "description": "open by default; all adds resolved comments." }, "limit": { "type": "integer", "description": "30 by default, max 200." } }),
+            &[],
+        ),
+        tool(
+            "review_context",
+            "One piece of feedback by its id (from review_list): the full comment with its thread and the section it points at, so no further reading is needed. Answer it with patch_unit and `answers`; never resolve it yourself.",
+            json!({ "id": { "type": "string" } }),
+            &["id"],
+        ),
         tool("build_diagnostics", "Errors and warnings of the last build, one line each: `ERR file:line message`. No log.", json!({}), &[]),
         tool(
             "pdf_inspect",
@@ -255,6 +268,8 @@ fn call(name: &str, arguments: Value) -> Value {
         "workspace_map" => json!({ "cmd": "map", "detail": arguments.get("detail") }),
         "read_unit" => json!({ "cmd": "read", "target": arguments.get("target"), "max_chars": arguments.get("max_chars") }),
         "cite_search" => json!({ "cmd": "cite", "query": arguments.get("query"), "limit": arguments.get("limit") }),
+        "review_list" => json!({ "cmd": "review", "status": arguments.get("status"), "limit": arguments.get("limit") }),
+        "review_context" => json!({ "cmd": "review_context", "id": arguments.get("id") }),
         "source_info" => json!({ "cmd": "source_info", "key": arguments.get("key") }),
         "source_search" => json!({ "cmd": "source_search", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "build_diagnostics" => json!({ "cmd": "diag" }),

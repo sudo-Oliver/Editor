@@ -94,6 +94,8 @@ mod agent;
 #[cfg(feature = "agent")]
 #[path = "agent_audit.rs"]
 mod agent_audit;
+#[path = "agent_review.rs"]
+mod agent_review;
 #[cfg(feature = "agent")]
 #[path = "agent_nav.rs"]
 mod agent_nav;
