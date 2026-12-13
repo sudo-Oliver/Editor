@@ -102,16 +102,27 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
     Some(bridge)
 }
 
+/// A command is a few lines of JSON; more than this is not one.
+const LINE_BYTES: u64 = 4 * 1024 * 1024;
+
 fn serve(stream: TcpStream, bridge: &Bridge, commands: &tokio::sync::mpsc::UnboundedSender<Command>) {
+    use std::io::Read;
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
-    let mut lines = BufReader::new(stream).lines();
-    if lines.next().and_then(Result::ok).as_deref().map(str::trim) != Some(bridge.token.as_str()) {
+    let mut reader = BufReader::new(stream);
+    let next = |reader: &mut BufReader<TcpStream>| -> Option<String> {
+        let mut line = String::new();
+        let read = reader.by_ref().take(LINE_BYTES).read_line(&mut line).ok()?;
+        (read > 0 && line.ends_with('\n')).then(|| line.trim_end().to_string())
+    };
+    if !next(&mut reader).is_some_and(|first| same(first.trim(), &bridge.token)) {
+        // Guessing gets no faster than this.
+        std::thread::sleep(Duration::from_millis(500));
         writeln!(writer, "{}", json!({ "error": "wrong token" })).ok();
         return;
     }
-    for line in lines.map_while(Result::ok) {
+    while let Some(line) = next(&mut reader) {
         if !bridge.enabled.load(Ordering::SeqCst) {
             writeln!(writer, "{}", json!({ "error": "Turned off in the editor's Settings." })).ok();
             return;
@@ -132,12 +143,36 @@ fn serve(stream: TcpStream, bridge: &Bridge, commands: &tokio::sync::mpsc::Unbou
     }
 }
 
-/// Hard to guess for other users of the computer, who cannot read the file.
+/// Hard to guess for other users of the computer, who cannot read the file:
+/// 128 bits from the system's random source.
 fn token() -> String {
-    use sha2::{Digest, Sha256};
-    let local = 0u8;
-    let seed = format!("{:?}{}{:p}", SystemTime::now(), std::process::id(), &local);
-    Sha256::digest(seed.as_bytes()).iter().take(16).map(|byte| format!("{byte:02x}")).collect()
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    let filled = std::fs::File::open("/dev/urandom").and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes)).is_ok();
+    #[cfg(not(unix))]
+    let filled = false;
+    if !filled {
+        // Each `RandomState` starts from keys the system picked at random.
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in bytes.chunks_mut(8) {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u128(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |time| time.as_nanos()));
+            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+        }
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Without a way out at the first difference.
+fn same(left: &str, right: &str) -> bool {
+    left.len() == right.len() && left.bytes().zip(right.bytes()).fold(0u8, |difference, (a, b)| difference | (a ^ b)) == 0
+}
+
+/// The file that tells where to connect goes with the editor.
+pub(crate) fn forget() {
+    if let Some(file) = crate::storage::data_dir().map(|dir| dir.join("automation.json")) {
+        std::fs::remove_file(file).ok();
+    }
 }
 
 fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
@@ -235,8 +270,9 @@ fn input(_: &Value, _: &mut Window, _: &mut App) -> Result<Value, String> {
 impl Workspace {
     fn automate(&mut self, command: &Value, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
         match command.get("cmd").and_then(Value::as_str).unwrap_or("") {
-            "state" => Ok(self.automation_state(window, cx)),
-            "open" => {
+            // Whole buffers and any path: for a person's test rig, not for the setting.
+            "state" if cfg!(feature = "automation") => Ok(self.automation_state(window, cx)),
+            "open" if cfg!(feature = "automation") => {
                 self.open_path(field(command, "path")?.into(), window, cx);
                 Ok(Value::Null)
             }
@@ -296,5 +332,22 @@ impl Workspace {
             "addon_panels": self.addon_panels.iter().map(|entry| entry.panel.read(cx).add_on.manifest.id.clone()).collect::<Vec<_>>(),
             "window": { "width": f32::from(size.width), "height": f32::from(size.height), "scale": window.scale_factor() },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_is_long_and_never_the_same_twice() {
+        let (one, two) = (token(), token());
+        assert_eq!((one.len(), one.chars().all(|ch| ch.is_ascii_hexdigit())), (32, true));
+        assert_ne!(one, two);
+    }
+
+    #[test]
+    fn tokens_compare_whole() {
+        assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab") && !same("", "a"));
     }
 }

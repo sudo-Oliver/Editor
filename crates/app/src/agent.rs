@@ -144,7 +144,18 @@ impl Workspace {
         let root = self.root.clone().ok_or("No project is open.")?;
         let name = name.trim();
         let path = if Path::new(name).is_absolute() { PathBuf::from(name) } else { root.join(name) };
-        if path.components().any(|part| part == Component::ParentDir) || !path.starts_with(&root) {
+        let inside = path.strip_prefix(&root).map_err(|_| format!("{name} is not in the project."))?;
+        // Hidden folders hold git's config, the editor's own state, build output.
+        if inside.components().any(|part| matches!(part, Component::ParentDir) || matches!(part, Component::Normal(name) if name.to_string_lossy().starts_with('.'))) {
+            return Err(format!("{name} is not a file the agent may reach."));
+        }
+        let text = path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| matches!(extension, "tex" | "latex" | "typ" | "md" | "markdown" | "bib" | "sty" | "cls" | "bst"));
+        if !text {
+            return Err(format!("{name} is not a text file of the project (tex, typ, md, bib, sty, cls)."));
+        }
+        // A link must not lead out of the project.
+        let (real, real_root) = (path.canonicalize().map_err(|_| format!("{name} does not exist."))?, root.canonicalize().map_err(|error| error.to_string())?);
+        if !real.starts_with(&real_root) {
             return Err(format!("{name} is not in the project."));
         }
         Ok(path)
@@ -352,7 +363,7 @@ impl Workspace {
         };
         let language = Language::from_path(&path);
         guard(language, removed, &new)?;
-        let mut warnings = Vec::new();
+        let warnings: Vec<&str> = Vec::new();
         let scan = match language {
             Language::Latex => Some(citations::tex::scan(&new)),
             Language::Typst => Some(citations::typst::scan(&new)),
@@ -374,7 +385,7 @@ impl Workspace {
                     return Err(format!("Not in the bibliography: {}. Nothing changed. `cite_search` finds real keys; never invent one.", unknown.join(", ")));
                 }
             } else {
-                warnings.push("citations were not checked: the bibliography is still being read");
+                return Err("The bibliography is still being read, so the cite keys cannot be checked yet. Nothing changed. Try again in a moment.".to_string());
             }
         }
         let added = new.lines().count();

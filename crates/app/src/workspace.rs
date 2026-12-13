@@ -862,6 +862,8 @@ impl Workspace {
                 addon.panel.update(cx, |panel, _| panel.shut_down());
             }
             addons::remove_private_directory();
+            #[cfg(feature = "agent")]
+            automation::forget();
             async {}
         });
         let workspace_handle = cx.entity().downgrade();
