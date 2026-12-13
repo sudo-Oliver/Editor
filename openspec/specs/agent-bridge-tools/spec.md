@@ -6,7 +6,7 @@ The read and build tools an AI agent gets from `tools/editor-mcp` and the editor
 ## Requirements
 
 ### Requirement: The MCP server exposes a fixed tool list
-The MCP server `editor-mcp` SHALL speak MCP over stdio, send instructions at the handshake that tell the agent to map first, read by address, cite only keys `cite_search` returns and reply tersely, and offer the project tools workspace_map, read_unit, cite_search, find_text, context_pack, verify, patch_unit, build_diagnostics, build_and_diagnose, pdf_inspect, ui_navigate and project_action. The development tools (editor_launch, editor_quit, editor_log, editor_state, editor_type, editor_keys, editor_action, editor_actions, editor_click, editor_hover, editor_screenshot, editor_open) SHALL work only against a build with the feature `automation`. An unknown tool name SHALL be an error.
+The MCP server `editor-mcp` SHALL speak MCP over stdio and send working rules at the handshake. It SHALL offer the project tools workspace_map, read_unit, cite_search, find_text, context_pack, verify, patch_unit, agent_log, source_info, source_search, check_claims, similarity_check, review_list, review_context, paper_audit, build_diagnostics, build_and_diagnose, pdf_inspect, ui_navigate and project_action. Development tools SHALL work only against a build with the feature `automation`. An unknown tool name SHALL be an error.
 
 #### Scenario: Unknown tool
 - **WHEN** an agent calls a tool that does not exist
@@ -95,3 +95,17 @@ The development tool editor_launch SHALL by default start the editor with its ow
 #### Scenario: Default launch
 - **WHEN** editor_launch runs without `isolated` set to false
 - **THEN** settings and data go to a temporary folder
+
+### Requirement: Development tools need a development build
+The tools editor_launch, editor_quit, editor_log, editor_state, editor_type, editor_keys, editor_action, editor_actions, editor_click, editor_hover, editor_screenshot and editor_open SHALL answer an error against a build without the feature `automation`, so a released editor offers no typing, clicking or screenshots to an agent.
+
+#### Scenario: Release build
+- **WHEN** an agent calls editor_type against the released app
+- **THEN** the answer is an error and nothing is typed
+
+### Requirement: The handshake carries the working rules
+The instructions sent at the handshake SHALL tell the agent to map first, read by address, cite only keys `cite_search` returns, take facts about sources only from the library tools, give a reason and sources with every edit, attribute only what `check_claims` marks SUPPORTED, run `similarity_check` on new paragraphs and `paper_audit` before declaring a section finished, answer feedback only by proposing edits, and reply tersely.
+
+#### Scenario: Integrity rules at the handshake
+- **WHEN** an agent connects
+- **THEN** the instructions it receives name the library tools as the only source of facts about sources and require check_claims before attribution

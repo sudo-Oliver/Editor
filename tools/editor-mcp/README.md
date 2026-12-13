@@ -50,7 +50,15 @@ on Windows).
 | `find_text` | Ranked search of the text, by section. |
 | `context_pack` | Matching sections plus a one-line overview of the rest, within a character budget. |
 | `verify` | Checks quotes (are in the text), keys (are in the bibliography) and labels (are defined). |
-| `patch_unit` | Replace, append or insert at an address. `dry_run` checks only; `suggest` proposes the change in the review instead of applying it. |
+| `source_info` | One source from the person's library through the Zotero add-on: notes, highlights with page and comment, the entry's fields. Says so when no add-on answered. |
+| `source_search` | Full-text search of the library through the add-on, `key \| snippet`, with the scope searched. |
+| `check_claims` | Before attributing a sentence to a source: SUPPORTED (with the passage and page), WEAK or NOT FOUND in the library. |
+| `similarity_check` | Sentences that come close to a library source without quotation marks and citation, quotes without citation, and the scope searched. `exclude` leaves out keys such as the paper's own PDF. |
+| `review_list` | Feedback with ids: review comments and suggestions, todo notes (also commented out) and TODO/REVIEWER/PROF markers. |
+| `review_context` | One piece of feedback with the text it points at. |
+| `paper_audit` | Deterministic checks: claims without citation, acronyms, labels, bibliography gaps, numbers, leftovers, section budget. Each finding with file, line and exact text. |
+| `agent_log` | What the agent changed, when, why and on which sources (`.editor/agent-log.jsonl`). |
+| `patch_unit` | Replace, append or insert at an address. Needs `reason` and `sources` (and `answers` for feedback). `dry_run` checks only; `suggest` proposes the change in the review instead of applying it. |
 | `build_diagnostics` | Errors and warnings of the last build, one line each. |
 | `build_and_diagnose` | Builds, waits, answers `OK` or the error lines. |
 | `pdf_inspect` | One page of the built PDF: text, layout problems (`boxes`) or a small picture. |
@@ -78,6 +86,12 @@ Addresses:
   bibliography does not have.
 - With `suggest`, the file stays unchanged until the person accepts the change
   in the review.
+- Every applied or suggested edit needs a reason and existing sources and is
+  logged in the project's `.editor/agent-log.jsonl`; an edit that cannot be
+  logged is refused.
+- The agent cannot resolve or delete feedback; it answers with suggestions.
+- Facts about sources come from the person's own library only. Nothing here
+  searches the internet, and the checks say which scope they searched.
 - Turning the setting off closes the door again at once.
 
 ## Development tools
