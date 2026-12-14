@@ -189,6 +189,20 @@ pub fn clean(text: &str) -> String {
                     } else if let Some((_, letter)) = LETTERS.iter().find(|(command, _)| *command == name) {
                         out.push_str(letter);
                         chars.next_if_eq(&' ');
+                    } else if matches!(name.as_str(), "label" | "zlabel" | "index") {
+                        // A caption's `\label{fig:x}` is no words of it.
+                        while chars.next_if(|ch| ch.is_whitespace()).is_some() {}
+                        if chars.next_if_eq(&'{').is_some() {
+                            let mut depth = 0usize;
+                            for ch in chars.by_ref() {
+                                match ch {
+                                    '{' => depth += 1,
+                                    '}' if depth == 0 => break,
+                                    '}' => depth -= 1,
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                     // Any other command goes, and its argument stays as text.
                 } else {
@@ -305,5 +319,25 @@ mod tests {
         assert_eq!(line_col(text, 3), (1, 0));
         assert_eq!(line_col(text, 6), (1, 2));
         assert_eq!(line_col(text, 99), (2, 1));
+    }
+}
+
+#[cfg(test)]
+mod names_fuzz {
+    /// v0.1.0 crashed on a `ß` or an accent next to `and`: any field must parse.
+    #[test]
+    fn authors_never_panic() {
+        let parts = ["and", " ", "  ", "ä", "É", "{", "}", "\\'e", "\\\"o", ",", "AND", "ß", "日本", "-", ".", "von", "Ö.", "\u{301}", "and\u{a0}", "\t", "\n", "others", "~"];
+        let mut seed: u64 = 1;
+        for _ in 0..50_000 {
+            let mut s = String::new();
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            for _ in 0..((seed >> 40) % 12) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s.push_str(parts[(seed >> 33) as usize % parts.len()]);
+            }
+            let _ = super::authors(&s);
+            let _ = super::clean(&s);
+        }
     }
 }

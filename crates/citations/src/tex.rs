@@ -506,8 +506,10 @@ impl Scanner<'_> {
         let Some(range) = self.group(false) else {
             return;
         };
-        let caption = crate::text::clean(&self.text[range]);
+        let caption = crate::text::clean(&self.text[range.clone()]);
         let caption: String = caption.chars().take(120).collect();
+        // A caption often holds `\label`, `\cite` or `\ref`: scan on inside it.
+        self.pos = range.start;
         // `\captionof` inside a minipage counts for that minipage too.
         if of && let Some(frame) = self.envs.last_mut() {
             frame.caption.get_or_insert_with(|| caption.clone());
@@ -641,6 +643,16 @@ mod tests {
         let text = r"\ref{a} \eqref{b} \cref{c,d} \Cref{ e } \crefrange{f}{g} \autoref{h} \pageref{i} \nameref{j} \hyperref[k]{text} \vref{l} \zcref[S]{m, n} \ref{o,p}";
         let scan = scan(text);
         assert_eq!(names(&scan.refs), ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o,p"]);
+    }
+
+    #[test]
+    fn a_label_inside_a_caption_counts() {
+        let scan = scan("\\begin{figure}\n\\caption[Short \\cite{s}]{\\label{fig:frog}This frog, after \\cite{a} and Fig.~\\ref{fig:b}.}\n\\end{figure}");
+        let labels: Vec<(&str, &str, Option<&str>, bool)> =
+            scan.labels.iter().map(|label| (label.name.as_str(), label.env.as_str(), label.caption.as_deref(), label.before_caption)).collect();
+        assert_eq!(labels, [("fig:frog", "figure", Some("This frog, after a and Fig. fig:b."), false)]);
+        assert_eq!(names(&scan.cites), ["a"]);
+        assert_eq!(names(&scan.refs), ["fig:b"]);
     }
 
     #[test]
