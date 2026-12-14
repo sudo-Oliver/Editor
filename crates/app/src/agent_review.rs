@@ -440,12 +440,19 @@ impl Workspace {
             out.push_str(&format!("[{} more not shown; raise `limit` (max {LIST_LIMIT_MAX})]\n", shown.len() - limit));
         }
         out.push_str(&format!("{} open of {} in all; shown {} ({}). Read: {}.", open, items.len(), shown.len().min(limit), if all { "all" } else { "open only" }, sources.join("; ")));
+        // The agent's own suggestions that wait for the person: until they
+        // decide, patch_unit refuses that file.
+        let root = self.root.clone().unwrap_or_default();
+        for (path, waiting, blocks) in self.open_suggestions() {
+            let file = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
+            out.push_str(&format!("\nyour suggestion in {file}: {waiting} of {blocks} blocks wait for the person's decision; patch_unit refuses this file until then"));
+        }
         Ok(json!({ "text": out }))
     }
 
     fn review_context(&self, command: &Value, items: &[Item], cx: &Context<Self>) -> Result<Value, String> {
         let id = command.get("id").and_then(Value::as_str).ok_or("`id` is missing")?.trim();
-        let item = items.iter().find(|item| item.id == id).ok_or_else(|| format!("No feedback with the id {id}. `review` lists them."))?;
+        let item = items.iter().find(|item| item.id == id).ok_or_else(|| format!("No feedback with the id {id}. `review_list` lists them."))?;
         let mut out = format!("{}\n", item.line(2_000));
         if item.review {
             // The thread: what it answers, what answers it.

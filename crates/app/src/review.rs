@@ -235,6 +235,15 @@ impl Workspace {
         Ok(blocks)
     }
 
+    /// Suggestions of an agent still in review: file, open blocks, all blocks.
+    pub(super) fn open_suggestions(&self) -> Vec<(PathBuf, usize, usize)> {
+        self.proposals.iter().filter(|review| review.panel.is_none()).map(|review| (review.path.clone(), review.proposal.pending().count(), review.proposal.hunks.len())).collect()
+    }
+
+    pub(super) fn proposal_view(&self, index: usize) -> Entity<EditorView> {
+        self.proposals[index].view.clone()
+    }
+
     fn proposal_index(&self, path: &PathBuf) -> Option<usize> {
         self.proposals.iter().position(|review| &review.path == path)
     }

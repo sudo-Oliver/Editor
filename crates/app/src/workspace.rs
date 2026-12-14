@@ -4279,7 +4279,10 @@ impl Workspace {
     }
 
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(view) = self.active_view() {
+        // A review shows in place of the document and takes its keys (y, n, [, ]).
+        if let Some(view) = self.active_proposal(cx).map(|index| self.proposal_view(index)) {
+            window.focus(&view.read(cx).focus_handle(cx), cx);
+        } else if let Some(view) = self.active_view() {
             window.focus(&view.read(cx).focus_handle(cx), cx);
         } else if self.settings.vim_mode {
             window.focus(&self.tree_focus, cx);
