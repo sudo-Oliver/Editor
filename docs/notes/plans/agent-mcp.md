@@ -44,6 +44,37 @@ cite only keys `cite_search` returns, and reply tersely.
   the left bar (`TourAnchor::Settings`).
 - User documentation: `tools/editor-mcp/README.md`.
 
+- Sources and integrity: `source_info`, `source_search` (through the Zotero
+  add-on), `check_claims`, `similarity_check`; feedback: `review_list`,
+  `review_context`; `paper_audit` (mechanical checks); `agent_log`
+  (`.editor/agent-log.jsonl`, every patch with reason and sources).
+
+## Live test (2026-12-14)
+
+Every tool driven over stdio against a copy of `examples/overleaf-sample`.
+Fixed:
+
+- `editor_launch` isolated started a fresh install: the setup held the
+  project back and every agent tool said "No project is open". It now writes
+  an empty `settings.toml` (no setup, project open at once); `setup: true`
+  starts fresh.
+- `\label`, `\cite` and `\ref` inside `\caption{...}` were not scanned
+  (`citations::tex`): `verify` and `paper_audit` called such labels undefined,
+  the editor's own reference check too. The caption text drops the label name.
+- y / n / [ / ] did nothing in a review (agent suggestion or add-on
+  proposal): focus went to the hidden document, not the review view.
+- `review_list` names the agent's own open suggestions, so it knows when
+  `patch_unit` may touch that file again.
+- `git_checkpoint` worked only with the Git panel open (it reads the
+  repository only while shown), and with it open it panicked (saving updated
+  the workspace inside its own update). It now finds the repository itself;
+  the caller saves first.
+- `project_action` takes `action` (was `cmd`); errors name the real tools
+  (`workspace_map`, `cite_search`, `review_list`).
+
+Not tested live: `source_info`, `source_search` and full `check_claims` /
+`similarity_check` need the Zotero add-on with a library.
+
 ## Next
 
 - Summary cache keyed by hash and context tiers per section (off, summary,

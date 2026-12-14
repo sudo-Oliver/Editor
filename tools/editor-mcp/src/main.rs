@@ -78,6 +78,7 @@ fn tools() -> Vec<Value> {
                 "project": { "type": "string", "description": "Folder or file to open." },
                 "build": { "type": "boolean", "description": "Build it first with `cargo build -p app --features addons,automation`." },
                 "isolated": { "type": "boolean", "description": "Own settings and data in a temporary folder (default), so the user's Editor and its data stay untouched. false uses the user's." },
+                "setup": { "type": "boolean", "description": "Isolated only: start as a fresh install, with the setup, which holds the project back until it is done. Default: as an editor that ran before, the project open at once." },
                 "binary": { "type": "string", "description": "The editor program. Default: target/debug/editor of the repo this tool lives in." },
             }),
             &[],
@@ -254,8 +255,8 @@ fn tools() -> Vec<Value> {
         tool(
             "project_action",
             "A safe project action: save_all, git_checkpoint (commit of all changes, needs `message`, never pushes) or refresh_citations.",
-            json!({ "cmd": { "type": "string", "enum": ["save_all", "git_checkpoint", "refresh_citations"] }, "message": { "type": "string" } }),
-            &["cmd"],
+            json!({ "action": { "type": "string", "enum": ["save_all", "git_checkpoint", "refresh_citations"] }, "message": { "type": "string" } }),
+            &["action"],
         ),
         tool("editor_open", "Open a file or folder in the editor.", json!({ "path": { "type": "string" } }), &["path"]),
     ]
@@ -296,7 +297,7 @@ fn call(name: &str, arguments: Value) -> Value {
         "build_diagnostics" => json!({ "cmd": "diag" }),
         "build_and_diagnose" => json!({ "cmd": "build", "wait_seconds": arguments.get("wait_seconds") }),
         "ui_navigate" => json!({ "cmd": "navigate", "target": arguments.get("target"), "show_pdf": arguments.get("show_pdf") }),
-        "project_action" => json!({ "cmd": "project", "cmd_name": arguments.get("cmd"), "message": arguments.get("message") }),
+        "project_action" => json!({ "cmd": "project", "cmd_name": arguments.get("action").or_else(|| arguments.get("cmd")), "message": arguments.get("message") }),
         "find_text" => json!({ "cmd": "find", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "context_pack" => json!({ "cmd": "context", "query": arguments.get("query"), "budget_chars": arguments.get("budget_chars") }),
         "verify" => json!({ "cmd": "verify", "quotes": arguments.get("quotes"), "keys": arguments.get("keys"), "labels": arguments.get("labels"), "target": arguments.get("target") }),
@@ -419,7 +420,16 @@ fn launch(arguments: &Value) -> Value {
     // the installed Editor can keep running.
     if arguments.get("isolated").and_then(Value::as_bool).unwrap_or(true) {
         let home = std::env::temp_dir().join(format!("editor-automation-home-{}", std::process::id()));
-        std::fs::create_dir_all(&home).ok();
+        std::fs::create_dir_all(home.join("data")).ok();
+        // Settings on disk mean an editor that ran before: no setup, and a
+        // project given here opens at once. `setup: true` starts fresh.
+        let settings = home.join("data").join("settings.toml");
+        if arguments.get("setup").and_then(Value::as_bool).unwrap_or(false) {
+            std::fs::remove_dir_all(&home).ok();
+            std::fs::create_dir_all(&home).ok();
+        } else if !settings.exists() {
+            std::fs::write(&settings, "").ok();
+        }
         std::fs::write(home_marker(), home.to_string_lossy().as_bytes()).ok();
         command.env("EDITOR_HOME", &home);
     } else {

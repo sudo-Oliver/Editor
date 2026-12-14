@@ -287,7 +287,7 @@ impl Workspace {
         match kind {
             "bib" => {
                 let wanted = rest.trim();
-                let entry = self.citations.entries.iter().find(|entry| entry.key == wanted).ok_or_else(|| format!("No source with the key {wanted}. `cite` finds real keys."))?;
+                let entry = self.citations.entries.iter().find(|entry| entry.key == wanted).ok_or_else(|| format!("No source with the key {wanted}. `cite_search` finds real keys."))?;
                 let mut out = format!("bib:{} @{} {}\n", entry.key, entry.kind, self.relative_to_project(&entry.path));
                 for (name, value) in &entry.fields {
                     out.push_str(&format!("{name} = {}\n", value.trim()));
@@ -352,7 +352,7 @@ impl Workspace {
             let names: Vec<String> = found.iter().take(8).map(|(path, _, section)| format!("sec:{}#{}", self.relative_to_project(path), section.title)).collect();
             return Err(format!("{title} is ambiguous: {}", names.join(" | ")));
         }
-        found.pop().ok_or_else(|| format!("No section {title}. `map` lists them."))
+        found.pop().ok_or_else(|| format!("No section {title}. `workspace_map` lists them."))
     }
 
     /// Replaces, or adds before or after, one unit by its address
