@@ -99,6 +99,9 @@ impl Workspace {
             }
             "git_checkpoint" => {
                 let message = command.get("message").and_then(Value::as_str).map(str::trim).filter(|message| !message.is_empty()).ok_or("`message` is missing")?.to_string();
+                if !self.save_all(cx) {
+                    return Err("A file could not be saved; it waits for a decision in the editor. Nothing committed.".to_string());
+                }
                 self.git_panel.update(cx, |panel, cx| panel.checkpoint(message, cx))?;
                 "checkpoint commit started".to_string()
             }
@@ -106,6 +109,7 @@ impl Workspace {
                 self.schedule_citations(cx);
                 "citations refresh scheduled".to_string()
             }
+            "" => return Err(format!("`action` is missing; one of: {ALLOWED}.")),
             other => return Err(format!("`{other}` is not allowed; allowed: {ALLOWED}.")),
         };
         Ok(json!({ "text": text }))

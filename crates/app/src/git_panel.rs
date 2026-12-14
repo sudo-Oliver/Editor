@@ -473,17 +473,37 @@ impl GitPanel {
 
     /// An agent's checkpoint: saves, stages every change and commits it. Never pushes.
     #[cfg(feature = "agent")]
+    /// Commits every change. The caller saves first: this runs inside an
+    /// update of the workspace, which saving would update again.
     pub fn checkpoint(&mut self, message: String, cx: &mut Context<Self>) -> Result<(), String> {
-        if self.busy || self.repository().is_none() {
-            return Err("There is no git repository, or git is busy.".to_string());
+        if self.busy {
+            return Err("git is busy; try again in a moment.".to_string());
         }
-        if !self.save_documents(cx) {
-            return Err("A file could not be saved.".to_string());
-        }
-        self.run(cx, move |repository| {
-            repository.stage_all()?;
-            repository.commit(&message)
-        });
+        // The panel reads the repository only while it shows: an agent's
+        // checkpoint must work with it closed too.
+        let repository = match self.repository() {
+            Some(repository) => repository,
+            None => {
+                let root = self.root.clone().ok_or("No project is open.")?;
+                if self.program.is_none() {
+                    self.program = program();
+                }
+                let program = self.program.clone().ok_or("git is not installed. The Git panel sets it up.")?;
+                program.discover(&root)?.ok_or("The project is not a git repository. The Git panel makes it one.")?
+            }
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        self.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    repository.stage_all()?;
+                    repository.commit(&message)
+                })
+                .await;
+            this.update(cx, |this, cx| this.finish_action(result.map_err(GitError::from), cx)).ok();
+        }));
         Ok(())
     }
 
