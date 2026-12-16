@@ -94,6 +94,7 @@ mod agent;
 #[cfg(feature = "agent")]
 #[path = "agent_audit.rs"]
 mod agent_audit;
+#[cfg(all(feature = "agent", feature = "collab"))]
 #[path = "agent_review.rs"]
 mod agent_review;
 #[cfg(feature = "agent")]

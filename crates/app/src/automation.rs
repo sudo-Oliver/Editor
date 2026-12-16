@@ -353,8 +353,12 @@ impl Workspace {
             "context" => self.agent_context(command, cx),
             "verify" => self.agent_verify(command, cx),
             "audit" => self.agent_audit(command, cx),
+            #[cfg(feature = "collab")]
             "review" => self.agent_review(command, false, cx),
+            #[cfg(feature = "collab")]
             "review_context" => self.agent_review(command, true, cx),
+            #[cfg(not(feature = "collab"))]
+            "review" | "review_context" => Err("this build has no review (feature `collab`)".to_string()),
             "navigate" => self.agent_navigate(command, cx),
             "project" => self.agent_project_action(command, cx),
             other => Err(format!("unknown command `{other}`")),

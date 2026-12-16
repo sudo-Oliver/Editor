@@ -284,8 +284,6 @@ Everything is on `main`. Left aside on purpose:
   out on purpose.
 - Tag `archive/release-without-apple`: publishing from the Mac without a
   Developer ID, superseded by the release workflow.
-- Worktrees `Editor-perf2` and `Editor-zft` hold uncommitted agent work
-  that is not on `main` yet.
 
 ## Developing on Windows
 

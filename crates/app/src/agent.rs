@@ -60,6 +60,7 @@ fn fingerprint(source: &str) -> (usize, u64) {
     (source.len(), hasher.finish())
 }
 
+#[cfg(test)]
 pub(super) fn sections(path: &Path, source: &str) -> Vec<Section> {
     let language = Language::from_path(path);
     let (headings, _) = outline_of(language, source);
