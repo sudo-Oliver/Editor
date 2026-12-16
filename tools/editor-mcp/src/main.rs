@@ -27,6 +27,7 @@ patch_unit to edit by address: one Cmd+Z step, unsaved, refused if braces or cit
 cite_search before citing: only keys it returns exist. find_text or context_pack to locate what the paper says; verify quotes and keys before you state them. Never invent a key or a quote.\n\
 review_list shows feedback from supervisors and reviewers (review comments, suggestions, \\todo and TODO/REVIEWER markers) with ids; review_context id gives one with its text. Work it in by proposing suggestions with `answers` set to the comment id; never mark a comment resolved yourself, the person decides.\n\
 Facts about sources (what a work says, its notes, highlights, pages) come only from source_info <key>, source_search <query>, cite_search and read_unit bib:<key>; never from memory or a web search. workspace_map says which add-on serves the library and which cited keys are missing. If the library does not have it, say so; do not guess.\n\
+Read the source with source_text <key> <query> before quoting or attributing anything to it; quote only words it returns.\n\
 Integrity: attribute to a source only what check_claims marks SUPPORTED; run similarity_check on every new paragraph; a source's own words go in quotation marks with their citation.\n\
 build_diagnostics for errors, one line each. build_and_diagnose builds and waits. pdf_inspect to check a built page (text, boxes, image). ui_navigate shows the user a place; project_action saves or checkpoints. paper_audit before declaring a section finished. Reply tersely.";
 
@@ -145,6 +146,16 @@ fn tools() -> Vec<Value> {
             "source_info",
             "What the user's own library (the source add-on, such as Zotero) holds on one source: authors, year, title, abstract, notes, highlights with page, color and comment, and its actions. Takes a key from cite_search. Without an add-on it says so and gives only the bibliography entry. Never use the web for a source's facts.",
             json!({ "key": { "type": "string", "description": "A bibliography key." } }),
+            &["key"],
+        ),
+        tool(
+            "source_text",
+            "Read the text of one source in the user's library (the indexed full text of its PDF, through the source add-on). With a query: up to 5 passages around the best matches, each with its page when known. Without: the beginning of the text. Starts with a `scope:` line saying what was read. Without an add-on or text it says so: then do not quote or attribute.",
+            json!({
+                "key": { "type": "string", "description": "A bibliography key from cite_search." },
+                "query": { "type": "string", "description": "Words or a phrase to find; empty for the beginning." },
+                "around": { "type": "integer", "description": "Characters per passage: 1500 by default (at most 6000); for the beginning 4000 (at most 20000)." }
+            }),
             &["key"],
         ),
         tool(
@@ -289,8 +300,9 @@ fn call(name: &str, arguments: Value) -> Value {
         "review_list" => json!({ "cmd": "review", "status": arguments.get("status"), "limit": arguments.get("limit") }),
         "review_context" => json!({ "cmd": "review_context", "id": arguments.get("id") }),
         "source_info" => json!({ "cmd": "source_info", "key": arguments.get("key") }),
-        // Each source may take the add-on 3 s: a longer read timeout.
-        "check_claims" => json!({ "cmd": "claims", "claims": arguments.get("claims"), "wait_seconds": 150 }),
+        "source_text" => json!({ "cmd": "source_text", "key": arguments.get("key"), "query": arguments.get("query"), "around": arguments.get("around") }),
+        // Each source may take the add-on 3 s per question: a longer read timeout.
+        "check_claims" => json!({ "cmd": "claims", "claims": arguments.get("claims"), "wait_seconds": 250 }),
         "similarity_check" => json!({ "cmd": "similar", "text": arguments.get("text"), "target": arguments.get("target"), "exclude": arguments.get("exclude"), "wait_seconds": 150 }),
         "source_search" => json!({ "cmd": "source_search", "query": arguments.get("query"), "limit": arguments.get("limit") }),
         "build_diagnostics" => json!({ "cmd": "diag" }),

@@ -79,6 +79,8 @@ pub enum AddonPanelEvent {
     CitationHits { query: String, hits: Vec<addon_api::CitationHit> },
     /// Notes, highlights and links for a source.
     CitationInfo { key: String, sections: Vec<addon_api::InfoSection>, actions: Vec<addon_api::InfoAction> },
+    /// The text of a source, for an agent that asked.
+    SourceText { key: String, title: String, scope: String, passages: Vec<addon_api::SourcePassage> },
     /// The add-on offers other citations, so an open picker shows them.
     CitationsChanged,
 }
@@ -542,6 +544,11 @@ impl AddonPanel {
             ProcessEvent::Message(AddonMessage::CitationInfo { key, sections, actions }) => {
                 if self.add_on.manifest.permissions.contains(&Permission::Citations) {
                     cx.emit(AddonPanelEvent::CitationInfo { key, sections, actions });
+                }
+            }
+            ProcessEvent::Message(AddonMessage::SourceText { key, title, scope, passages }) => {
+                if self.add_on.manifest.permissions.contains(&Permission::Citations) {
+                    cx.emit(AddonPanelEvent::SourceText { key, title, scope, passages });
                 }
             }
             ProcessEvent::Message(AddonMessage::CitationHits { query, hits }) => {

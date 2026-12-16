@@ -106,6 +106,7 @@ fn listen(window: WindowHandle<Workspace>, cx: &mut App) -> Option<&'static Brid
                     Err(error) => Err(error),
                 },
                 Some("source_info" | "source_search") => super::agent_sources::answer(window, &command, cx).await,
+                Some("source_text") => super::agent_sources::answer_text(window, &command, cx).await,
                 Some("claims" | "similar") => super::agent_ground::answer(window, &command, cx).await,
                 _ => any.update(cx, |_, window, cx| input(&command, window, cx)),
             }

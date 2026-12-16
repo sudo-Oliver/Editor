@@ -15,7 +15,7 @@ pub const OLDEST_API_VERSION: u32 = 1;
 /// Add-ons check these rather than the version, so that they work on an
 /// editor that lacks one by doing without it.
 pub const FEATURES: &[&str] = &[
-    "markdown", "tree_edits", "notify", "events", "pdf", "bib", "insert", "files", "review", "outline", "status", "commands", "drag", "documents", "selection", "synctex", "fixes", "build_control", "git", "packages", "references", "word_count", "pdf_search", "edit_groups", "more_events", "external_access", "bib_write", "cite_query", "bib_sync", "new_file_menu", "cite_info", "open_pdf", "cite_marks", "open_url", "file_banner", "data_dir",
+    "markdown", "tree_edits", "notify", "events", "pdf", "bib", "insert", "files", "review", "outline", "status", "commands", "drag", "documents", "selection", "synctex", "fixes", "build_control", "git", "packages", "references", "word_count", "pdf_search", "edit_groups", "more_events", "external_access", "bib_write", "cite_query", "bib_sync", "new_file_menu", "cite_info", "open_pdf", "cite_marks", "open_url", "file_banner", "data_dir", "source_text",
 ];
 
 /// What an add-on may ask the editor for. Add-ons are not sandboxed, so this
@@ -501,6 +501,19 @@ pub enum AddonMessage {
         #[serde(default)]
         actions: Vec<InfoAction>,
     },
+    /// Answers `HostMessage::SourceText`: the indexed text of a source in
+    /// the user's library, whole passages for an agent to read. `scope` says
+    /// what was read, such as which attachment and how long its text is, or
+    /// why there is none; no passages means no text. Feature `source_text`.
+    SourceText {
+        key: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        scope: String,
+        #[serde(default)]
+        passages: Vec<SourcePassage>,
+    },
     /// A line above a file of the project while it is open, such as where a
     /// managed bibliography comes from, with buttons that send
     /// `HostMessage::BannerAction`. `None` removes it. Feature `file_banner`.
@@ -563,6 +576,8 @@ pub enum EventKind {
     CitationQuery,
     /// `HostMessage::CitationFocus`. Feature `cite_info`.
     CitationFocus,
+    /// `HostMessage::SourceText`. Feature `source_text`.
+    SourceText,
 }
 
 /// A source for `Request::SyncManagedBib`.
@@ -643,6 +658,18 @@ pub struct InfoAction {
     /// One of the editor's icons, such as `book`, `link` or `refresh`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub icon: String,
+}
+
+/// A piece of a source's text, for `AddonMessage::SourceText`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct SourcePassage {
+    pub text: String,
+    /// The page it starts on, as far as the text tells, else empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub page: String,
+    /// Where it starts in the whole text, in characters.
+    #[serde(default)]
+    pub offset: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -1359,6 +1386,24 @@ pub enum HostMessage {
     /// add-ons that subscribe to `citation_query`, and only for queries of
     /// three letters or more. Answer with `AddonMessage::CitationHits`.
     CitationQuery { query: String },
+    /// An agent reads the text of a source in the user's library, such as
+    /// the indexed text of its PDF. An empty `query` asks for the beginning,
+    /// up to `around` characters (at most 20000); else up to 5 passages of
+    /// about `around` characters (default 1500, at most 6000) around the
+    /// best matches. `doi` and `title` are what the project knows of `key`.
+    /// Only for add-ons that subscribe to `source_text`. Answer with
+    /// `AddonMessage::SourceText`.
+    SourceText {
+        key: String,
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        around: usize,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        doi: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+    },
     CitationPicked {
         key: String,
         /// The key the editor cited, when it differs from `key` because the
@@ -1547,6 +1592,29 @@ mod tests {
         assert_eq!(serde_json::to_string(&event).unwrap(), r#"{"message":"document_changed","path":"a.tex"}"#);
         assert_eq!(serde_json::to_string(&EventKind::BuildStart).unwrap(), r#""build_start""#);
         assert_eq!(serde_json::to_string(&Permission::ExternalAccess).unwrap(), r#""external_access""#);
+    }
+
+    #[test]
+    fn source_text_reads_as_written() {
+        let ask: HostMessage = serde_json::from_str(r#"{"message":"source_text","key":"hogan2021"}"#).unwrap();
+        assert_eq!(ask, HostMessage::SourceText { key: "hogan2021".into(), query: String::new(), around: 0, doi: String::new(), title: String::new() });
+        let ask = HostMessage::SourceText { key: "k".into(), query: "open world".into(), around: 1500, doi: "10.1/x".into(), title: String::new() };
+        let line = r#"{"message":"source_text","key":"k","query":"open world","around":1500,"doi":"10.1/x"}"#;
+        assert_eq!(serde_json::to_string(&ask).unwrap(), line);
+        assert_eq!(serde_json::from_str::<HostMessage>(line).unwrap(), ask);
+        let answer = AddonMessage::SourceText {
+            key: "k".into(),
+            title: "Knowledge Graphs".into(),
+            scope: "PDF text".into(),
+            passages: vec![SourcePassage { text: "the open world".into(), page: "12".into(), offset: 40 }, SourcePassage { text: "more".into(), page: String::new(), offset: 900 }],
+        };
+        let line = r#"{"message":"source_text","key":"k","title":"Knowledge Graphs","scope":"PDF text","passages":[{"text":"the open world","page":"12","offset":40},{"text":"more","offset":900}]}"#;
+        assert_eq!(serde_json::to_string(&answer).unwrap(), line);
+        assert_eq!(serde_json::from_str::<AddonMessage>(line).unwrap(), answer);
+        let bare: AddonMessage = serde_json::from_str(r#"{"message":"source_text","key":"k"}"#).unwrap();
+        assert_eq!(bare, AddonMessage::SourceText { key: "k".into(), title: String::new(), scope: String::new(), passages: Vec::new() });
+        assert_eq!(serde_json::to_string(&EventKind::SourceText).unwrap(), r#""source_text""#);
+        assert!(FEATURES.contains(&"source_text"));
     }
 
     #[test]

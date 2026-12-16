@@ -783,6 +783,9 @@ pub struct Workspace {
     /// Hits an agent waits for (`agent_sources.rs`).
     #[cfg(feature = "agent")]
     agent_hits: Option<agent_sources::Hits>,
+    /// The text of a source an agent waits for (`agent_sources.rs`).
+    #[cfg(feature = "agent")]
+    agent_text: Option<agent_sources::TextWait>,
     /// Tells add-ons which source the user looks at once the choice rests.
     citation_focus_task: Option<Task<()>>,
     /// The citation picker's rows, kept while the index, what add-ons offer,
@@ -1152,6 +1155,8 @@ impl Workspace {
             citation_info: HashMap::new(),
             #[cfg(feature = "agent")]
             agent_hits: None,
+            #[cfg(feature = "agent")]
+            agent_text: None,
             citation_focus_task: None,
             status_tone: None,
             file_banners: HashMap::new(),
@@ -2300,6 +2305,10 @@ impl Workspace {
                     }
                     cx.notify();
                 }
+                #[cfg(feature = "agent")]
+                AddonPanelEvent::SourceText { key, title, scope, passages } => this.agent_note_text(key, title, scope, passages),
+                #[cfg(not(feature = "agent"))]
+                AddonPanelEvent::SourceText { .. } => {}
                 AddonPanelEvent::CitationsChanged => this.reload_citation_rows(cx),
                 AddonPanelEvent::Stopped => {
                     this.file_banners.retain(|_, (owner, _)| *owner != panel);
