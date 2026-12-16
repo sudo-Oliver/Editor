@@ -35,7 +35,7 @@ Open for the next session on the Mac:
   or TinyTeX is there. Done names the TeX that compiled the test. Test by
   hand: Mac with `brew install --cask basictex`, Windows with MiKTeX.
 
-## Windows check of the work since v0.1.0 (branch `fix/windows-v0.2`, 2026-12-13)
+## Windows check of the work since v0.1.0 (on `main` since 2026-12-16)
 
 Everything on `main` since v0.1.0, plus `feat/presenter-screens` and
 `fix/zotero-host`, checked on a Windows 11 PC (i5-8350U, one 1366x768
@@ -110,7 +110,7 @@ Slides are core, plan in [plans/slides.md](plans/slides.md).
   for a deck (`Workspace::slide_dialect`, palette group "Slides"): a paper
   sees none of it. Live tests in the worktree `Editor-slidetest`.
 
-## Agent bridge (branch `feat/agent-mcp`, 2026-12-13)
+## Agent bridge (on `main` since 2026-12-16)
 
 AI tools such as Claude Code can work on the open project through the MCP
 server `tools/editor-mcp`. Opt-in: setting `agent_bridge`, off by default,
@@ -121,7 +121,6 @@ features). Tools: map, read by address, cite search, find, context pack,
 verify, patch (one undo step, unsaved, or suggest), build, pdf, navigate,
 project actions. Tour step `ai-tools`. User guide:
 `tools/editor-mcp/README.md`; plan: [plans/agent-mcp.md](plans/agent-mcp.md).
-Not merged into `main` yet; `agent/docs` holds the docs and tour step.
 
 ## Add-ons and Zotero (on `main` since 2026-12-04)
 
@@ -276,16 +275,17 @@ reviews with supervisors.
   stays behind Explorer.
 - The manual checklist is [../windows-test.md](../windows-test.md).
 
-## Branches not merged
+## Branches (2026-12-16)
 
-- `perf/reliability` (2026-12-08): crash and data-loss fixes plus the safe
-  parts of `perf/no-waiting`, redone on current `main`; status in
-  [plans/performance-audit.md](plans/performance-audit.md). Not merged yet.
-- `perf/no-waiting`: superseded by `perf/reliability`; what it has beyond
-  that (background save, stripped release, view caching) was left out on
-  purpose.
-- `chore/release-without-apple`: publishing from the Mac without a Developer
-  ID. Superseded by the release workflow, which builds unsigned on CI.
+Everything is on `main`. Left aside on purpose:
+
+- Tag `archive/perf-no-waiting`: what `perf/no-waiting` had beyond
+  `perf/reliability` (background save, stripped release, view caching), left
+  out on purpose.
+- Tag `archive/release-without-apple`: publishing from the Mac without a
+  Developer ID, superseded by the release workflow.
+- Worktrees `Editor-perf2` and `Editor-zft` hold uncommitted agent work
+  that is not on `main` yet.
 
 ## Developing on Windows
 
