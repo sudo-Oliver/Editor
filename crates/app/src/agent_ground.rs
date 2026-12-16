@@ -55,6 +55,8 @@ const MAX_CLAIMS: usize = 20;
 /// A quotation this long or longer needs a citation; shorter ones are terms.
 const QUOTE_WORDS: usize = 5;
 const PASSAGE_CHARS: usize = 200;
+/// Characters around each match when a claim is checked against the source's text.
+const TEXT_AROUND: usize = 1500;
 
 const STOP_EN: &[&str] = &[
     "a", "about", "above", "after", "again", "against", "all", "also", "am", "an", "and", "any", "are", "as", "at", "be", "because", "been", "before", "being", "below", "between", "both", "but", "by", "can", "could", "did", "do", "does", "doing", "down", "during", "each", "et", "al", "few", "for", "from", "further", "had", "has", "have", "having", "he", "her", "here", "hers", "him", "his", "how", "however", "i", "if", "in", "into", "is", "it", "its", "itself", "just", "may", "might", "more", "most", "much", "must", "my", "no", "nor", "not", "now", "of", "off", "on", "once", "one", "only", "or", "other", "our", "out", "over", "own", "same", "she", "should", "so", "some", "such", "than", "that", "the", "their", "them", "then", "there", "these", "they", "this", "those", "through", "thus", "to", "too", "under", "until", "up", "upon", "us", "use", "used", "using", "very", "was", "we", "were", "what", "when", "where", "which", "while", "who", "whom", "why", "will", "with", "within", "without", "would", "you", "your",
@@ -660,6 +662,28 @@ pub(super) async fn answer(window: WindowHandle<Workspace>, command: &Value, cx:
                 });
             }
         }
+        // (b2) the source's own text, read around the query, when the
+        // library's search showed no backing passage of it.
+        if !matches!(found.last(), Some(Verdict::Supported(_))) {
+            let query = match &quote {
+                Some(quote) => norm_words(quote).into_iter().take(10).collect::<Vec<_>>().join(" "),
+                None => search_words(&text, 4),
+            };
+            if !query.is_empty()
+                && let Some(answer) = super::agent_sources::source_text(window, &key, &query, TEXT_AROUND, cx).await?
+                && !answer.passages.is_empty()
+            {
+                library = true;
+                let mut places = Vec::new();
+                for passage in &answer.passages {
+                    if quote.is_some() {
+                        places.push(Passage { place: "the source's text".to_string(), page: passage.page.clone(), text: passage.text.clone() });
+                    }
+                    places.extend(passages(&passage.text).into_iter().map(|part| Passage { place: "the source's text".to_string(), page: passage.page.clone(), text: part }));
+                }
+                found.push(judge(&text, quote.as_deref(), &title, &places));
+            }
+        }
         // (c) the bibliography entry.
         if !found.iter().any(|verdict| matches!(verdict, Verdict::Supported(_))) {
             let mut places: Vec<Passage> = passages(&abstract_text).into_iter().map(|text| Passage { place: "abstract in the bib entry".to_string(), page: String::new(), text }).collect();
@@ -693,7 +717,7 @@ pub(super) async fn answer(window: WindowHandle<Workspace>, command: &Value, cx:
     }
     out.push(format!(
         "claims: {supported} supported, {weak} weak, {missing} not found, {unknown} unknown keys; searched: {}",
-        if library { "the user's library (notes, highlights, full text) and the bib entries" } else { "no source add-on answered, only the bib entries (abstract, title)" }
+        if library { "the user's library (notes, highlights, full text, the source's text) and the bib entries" } else { "no source add-on answered, only the bib entries (abstract, title)" }
     ));
     for key in &not_found {
         out.push(format!("NOT FOUND means: do not attribute this to {key}"));

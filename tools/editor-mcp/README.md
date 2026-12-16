@@ -51,6 +51,7 @@ on Windows).
 | `context_pack` | Matching sections plus a one-line overview of the rest, within a character budget. |
 | `verify` | Checks quotes (are in the text), keys (are in the bibliography) and labels (are defined). |
 | `source_info` | One source from the person's library through the Zotero add-on: notes, highlights with page and comment, the entry's fields. Says so when no add-on answered. |
+| `source_text` | The text of one source from the library (the indexed text of its PDF) through the add-on: passages around a query with their page, or the beginning, with the scope read. Says so when no add-on answered. |
 | `source_search` | Full-text search of the library through the add-on, `key \| snippet`, with the scope searched. |
 | `check_claims` | Before attributing a sentence to a source: SUPPORTED (with the passage and page), WEAK or NOT FOUND in the library. |
 | `similarity_check` | Sentences that come close to a library source without quotation marks and citation, quotes without citation, and the scope searched. `exclude` leaves out keys such as the paper's own PDF. |

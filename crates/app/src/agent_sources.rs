@@ -1,12 +1,13 @@
 //! What an agent knows of the sources the paper works with: the add-on's
 //! notes and highlights of one source, a search through the library's full
-//! text, and where the project's bibliographies stand. Part of the feature
+//! text, the text of one source itself, and where the project's
+//! bibliographies stand. Part of the feature
 //! `agent`. Nothing here runs unless the agent asks, and a wait polls only
 //! while it lasts.
 
 use std::{collections::HashSet, time::Duration};
 
-use addon_api::{CitationHit, EventKind, HostMessage, InfoAction, InfoSection};
+use addon_api::{CitationHit, EventKind, HostMessage, InfoAction, InfoSection, SourcePassage};
 use citations::index::IndexedEntry;
 use gpui::{AsyncApp, WindowHandle};
 use serde_json::{Value, json};
@@ -22,6 +23,26 @@ const ABSTRACT_CHARS: usize = 1_500;
 const SEARCH_LIMIT: usize = 10;
 const SEARCH_LIMIT_MAX: usize = 50;
 const NO_ADDON: &str = "no source add-on answered; only the bibliography entry is available";
+/// Characters around each match of `source_text`, and of its beginning.
+const AROUND: usize = 1500;
+const AROUND_MAX: usize = 6000;
+const BEGINNING: usize = 4000;
+const BEGINNING_MAX: usize = 20_000;
+const NO_TEXT: &str = "no source add-on answered: the source's text was not read. Do not quote or attribute from memory; say that the text is not available.";
+
+/// The text of a source an agent waits for, and the add-on's answer.
+pub(super) struct TextWait {
+    pub(super) key: String,
+    pub(super) answer: Option<TextAnswer>,
+}
+
+/// What an add-on sent for `HostMessage::SourceText`.
+#[derive(Clone)]
+pub(super) struct TextAnswer {
+    pub(super) title: String,
+    pub(super) scope: String,
+    pub(super) passages: Vec<SourcePassage>,
+}
 
 /// Hits an add-on sent for the query an agent waits on.
 pub(super) struct Hits {
@@ -37,6 +58,14 @@ impl Workspace {
         if let Some(waiting) = self.agent_hits.as_mut().filter(|waiting| waiting.query == query) {
             waiting.hits.extend(hits.iter().cloned());
             waiting.answered += 1;
+        }
+    }
+
+    /// Called when an add-on sends the text of a source: kept only while an
+    /// agent waits for that key, and the first answer wins.
+    pub(super) fn agent_note_text(&mut self, key: &str, title: &str, scope: &str, passages: &[SourcePassage]) {
+        if let Some(waiting) = self.agent_text.as_mut().filter(|waiting| waiting.key == key && waiting.answer.is_none()) {
+            waiting.answer = Some(TextAnswer { title: title.to_string(), scope: scope.to_string(), passages: passages.to_vec() });
         }
     }
 
@@ -101,9 +130,9 @@ pub(super) struct BibLine {
 pub(super) fn source_lines(serving: &[String], bibs: &[BibLine], missing: &[&str], ready: bool) -> String {
     let mut out = String::new();
     if serving.is_empty() {
-        out.push_str("source add-on: none running (source_info and source_search see only the bibliography)\n");
+        out.push_str("source add-on: none running (source_info and source_search see only the bibliography, source_text has no text)\n");
     } else {
-        out.push_str(&format!("source add-on: running ({}); source_info and source_search reach its library\n", serving.join(", ")));
+        out.push_str(&format!("source add-on: running ({}); source_info, source_search and source_text reach its library\n", serving.join(", ")));
     }
     for bib in bibs {
         let kept = if bib.managed { "managed by an add-on, edit in its library" } else { "your own file" };
@@ -210,6 +239,77 @@ pub(super) fn bib_search(entries: &[IndexedEntry], query: &str, limit: usize) ->
         .take(limit)
         .map(|entry| format!("{} | {}", entry.key, entry.title))
         .collect()
+}
+
+/// What the agent gets for the text of a source. Pure.
+pub(super) fn format_text(key: &str, entry: Option<&IndexedEntry>, query: &str, answer: Option<&TextAnswer>) -> String {
+    let Some(answer) = answer else {
+        return format!("{}\n{NO_TEXT}", headline(key, entry));
+    };
+    let mut out = match entry {
+        Some(_) => headline(key, entry),
+        None if !answer.title.is_empty() => format!("{key} | {}", answer.title),
+        None => headline(key, None),
+    };
+    out.push('\n');
+    out.push_str(&format!("scope: {}\n", if answer.scope.is_empty() { "the source add-on's text of this source" } else { answer.scope.as_str() }));
+    if answer.passages.is_empty() {
+        out.push_str(if query.is_empty() { "no text of this source in the library" } else { "no passage of this source holds the query" });
+        return out;
+    }
+    for (index, passage) in answer.passages.iter().enumerate() {
+        let page = if passage.page.is_empty() { String::new() } else { format!(" p.{}", passage.page) };
+        out.push_str(&format!("[{}]{page} @{}\n{}\n", index + 1, passage.offset, passage.text.trim()));
+    }
+    out.trim_end().to_string()
+}
+
+/// Asks the add-ons for the text of a source and waits up to `WAIT`;
+/// `None` when none answered.
+pub(super) async fn source_text(window: WindowHandle<Workspace>, key: &str, query: &str, around: usize, cx: &mut AsyncApp) -> gpui::Result<Option<TextAnswer>> {
+    let sleeping = window.update(cx, |workspace, _, cx| {
+        for entry in &workspace.addon_panels {
+            entry.panel.update(cx, |panel, cx| panel.wake_for_citations(cx));
+        }
+        !workspace.addon_panels.is_empty()
+    })?;
+    let mut waited = Duration::ZERO;
+    while sleeping && waited < WAIT && !window.read_with(cx, |workspace, cx| !workspace.agent_panels_wanting(EventKind::SourceText, cx).is_empty())? {
+        cx.background_executor().timer(POLL).await;
+        waited += POLL;
+    }
+    let asked = window.update(cx, |workspace, _, cx| {
+        let panels = workspace.agent_panels_wanting(EventKind::SourceText, cx);
+        if panels.is_empty() {
+            return false;
+        }
+        workspace.agent_text = Some(TextWait { key: key.to_string(), answer: None });
+        let (doi, title) = workspace.citations.entry(key).map(|entry| (entry.doi.clone(), entry.title.clone())).unwrap_or_default();
+        for panel in &panels {
+            panel.read(cx).send_event(HostMessage::SourceText { key: key.to_string(), query: query.to_string(), around, doi: doi.clone(), title: title.clone() });
+        }
+        true
+    })?;
+    waited = Duration::ZERO;
+    while asked && waited < WAIT && !window.read_with(cx, |workspace, _| workspace.agent_text.as_ref().is_some_and(|waiting| waiting.answer.is_some()))? {
+        cx.background_executor().timer(POLL).await;
+        waited += POLL;
+    }
+    window.update(cx, |workspace, _, _| workspace.agent_text.take().and_then(|waiting| waiting.answer))
+}
+
+/// `{"cmd":"source_text","key":k,"query":q,"around":n}`.
+pub(super) async fn answer_text(window: WindowHandle<Workspace>, command: &Value, cx: &mut AsyncApp) -> gpui::Result<Result<Value, String>> {
+    let key = command.get("key").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    if key.is_empty() {
+        return Ok(Err("`key` is missing".to_string()));
+    }
+    let query = command.get("query").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    let (default, max) = if query.is_empty() { (BEGINNING, BEGINNING_MAX) } else { (AROUND, AROUND_MAX) };
+    let around = command.get("around").and_then(Value::as_u64).map_or(default, |around| (around as usize).clamp(200, max));
+    let answer = source_text(window, &key, &query, around, cx).await?;
+    let text = window.read_with(cx, |workspace, _| format_text(&key, workspace.citations.entry(&key), &query, answer.as_ref()))?;
+    Ok(Ok(json!({ "text": text })))
 }
 
 /// `{"cmd":"source_info","key":k}` and `{"cmd":"source_search","query":q,"limit":n}`.
@@ -325,12 +425,28 @@ mod tests {
     }
 
     #[test]
+    fn text_shows_scope_pages_and_never_invents() {
+        let answer = TextAnswer {
+            title: "Knowledge Graphs".into(),
+            scope: "Zotero full text of the PDF, 9000 chars, 12 pages".into(),
+            passages: vec![SourcePassage { text: " the open world assumption ".into(), page: "4".into(), offset: 1200 }, SourcePassage { text: "later".into(), page: String::new(), offset: 7000 }],
+        };
+        assert_eq!(
+            format_text("kahn11", Some(&entry()), "open world", Some(&answer)),
+            "kahn11 | Kahneman (2011) | Thinking, Fast and Slow\nscope: Zotero full text of the PDF, 9000 chars, 12 pages\n[1] p.4 @1200\nthe open world assumption\n[2] @7000\nlater"
+        );
+        let none = TextAnswer { title: String::new(), scope: "no indexed text".into(), passages: Vec::new() };
+        assert!(format_text("kahn11", None, "", Some(&none)).ends_with("scope: no indexed text\nno text of this source in the library"));
+        assert!(format_text("kahn11", Some(&entry()), "x", None).ends_with(NO_TEXT));
+    }
+
+    #[test]
     fn the_map_lines_tell_who_keeps_what() {
         let bibs = [BibLine { file: "zotero.bib".into(), managed: true, entries: 10, cited: 4 }];
         let out = source_lines(&["editor-zotero".to_string()], &bibs, &["gone"], true);
         assert_eq!(
             out,
-            "source add-on: running (editor-zotero); source_info and source_search reach its library\nbib zotero.bib: managed by an add-on, edit in its library; 10 entries, 4 cited in the text, 6 in the library only\ncited but missing from the bibliography: gone\n"
+            "source add-on: running (editor-zotero); source_info, source_search and source_text reach its library\nbib zotero.bib: managed by an add-on, edit in its library; 10 entries, 4 cited in the text, 6 in the library only\ncited but missing from the bibliography: gone\n"
         );
         assert!(source_lines(&[], &[], &[], true).starts_with("source add-on: none running"));
     }

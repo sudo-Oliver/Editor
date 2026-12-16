@@ -40,6 +40,12 @@ cite only keys `cite_search` returns, and reply tersely.
   `ui_navigate` and `project_action` (`agent_nav.rs`: save_all,
   git_checkpoint without push, refresh_citations).
 - The bridge is confined to the project's text files.
+- `source_text` (`agent_sources.rs`): the indexed text of one source from
+  the library through the add-on (`HostMessage::SourceText`, feature and
+  event `source_text`): the beginning, or up to 5 passages around a query,
+  with page when the text marks pages and a `scope:` line. Without an
+  answer it says so. `check_claims` reads it for a claim the notes,
+  highlights and full-text search left unbacked.
 - A What's new tour step, id `ai-tools`, anchored to the Settings button of
   the left bar (`TourAnchor::Settings`).
 - User documentation: `tools/editor-mcp/README.md`.
