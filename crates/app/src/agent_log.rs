@@ -176,7 +176,7 @@ mod tests {
         assert_eq!(recent(root.path(), 10, Some("m.tex")).lines().count(), 1);
         assert_eq!(recent(root.path(), 1, None).lines().count(), 1);
         let path = log_path(root.path());
-        std::fs::OpenOptions::new().append(true).open(&path).unwrap().set_len(MAX_BYTES).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(MAX_BYTES).unwrap();
         assert!(append(root.path(), "{}").unwrap_err().contains("full"));
     }
 }
