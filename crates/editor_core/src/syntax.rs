@@ -935,6 +935,12 @@ impl Syntax {
         &self.outline.symbols
     }
 
+    /// The text version the last finished parse read: when it is the
+    /// document's version, `headings` are those of the current text.
+    pub fn applied_version(&self) -> u64 {
+        self.applied_version
+    }
+
     /// Counts finished parses, which tells when `headings` may have changed.
     pub fn applied_results(&self) -> u64 {
         self.applied_results
@@ -1523,4 +1529,3 @@ mod tests {
         assert!(!syntax.apply(old, &[]));
     }
 }
-

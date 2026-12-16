@@ -561,6 +561,10 @@ pub struct Workspace {
     /// `relative_to_project` per path: it resolves links on disk, and add-ons
     /// ask on every frame. Cleared with `main_cache`.
     relative_cache: RefCell<HashMap<PathBuf, String>>,
+    /// The sections of each file an agent read, by a fingerprint of its
+    /// text. Filled only when an agent asks, cleared with the project.
+    #[cfg(feature = "agent")]
+    agent_sections: RefCell<HashMap<PathBuf, agent::SectionsEntry>>,
     collapsed: HashSet<PathBuf>,
     documents: Vec<OpenDocument>,
     active: Option<usize>,
@@ -997,6 +1001,8 @@ impl Workspace {
             main_cache: RefCell::default(),
             doc_facts: RefCell::default(),
             relative_cache: RefCell::default(),
+            #[cfg(feature = "agent")]
+            agent_sections: RefCell::default(),
             collapsed: HashSet::new(),
             documents: Vec::new(),
             active: None,
@@ -1316,6 +1322,8 @@ impl Workspace {
         self.tree_input = None;
         self.root = None;
         self.forget_main();
+        #[cfg(feature = "agent")]
+        self.agent_sections.get_mut().clear();
         self.git_branch = None;
         self.git_panel.update(cx, |panel, cx| panel.set_root(None, cx));
         self.addon_project_closed(cx);
@@ -1356,6 +1364,8 @@ impl Workspace {
             self.addon_project_closed(cx);
         }
         self.root = Some(root.clone());
+        #[cfg(feature = "agent")]
+        self.agent_sections.get_mut().clear();
         self.citations = Arc::default();
         self.citations_ready = false;
         self.citation_cache = Arc::default();

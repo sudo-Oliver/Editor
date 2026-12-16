@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::{
     Workspace,
-    agent::{sections, within},
+    agent::within,
 };
 use super::collab_session::ReviewSnapshot;
 
@@ -468,7 +468,7 @@ impl Workspace {
         let source = self.agent_text(&path, cx)?;
         let lines: Vec<&str> = source.lines().collect();
         let (first, last) = (item.first.clamp(1, lines.len().max(1)), item.last.clamp(1, lines.len().max(1)));
-        let section = sections(&path, &source).into_iter().filter(|section| section.start < first && first <= section.end).max_by_key(|section| section.start);
+        let section = self.agent_sections(&path, &source, cx).iter().cloned().filter(|section| section.start < first && first <= section.end).max_by_key(|section| section.start);
         let (from, to, address) = match section {
             Some(section) => {
                 let body: usize = lines.get(section.start..section.end.min(lines.len())).unwrap_or(&[]).iter().map(|line| line.len() + 1).sum();
