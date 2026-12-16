@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::{
     Workspace,
-    agent::{Section, sections},
+    agent::Section,
     agent_context::{cut, plain},
 };
 
@@ -1507,7 +1507,7 @@ impl Workspace {
             };
             let file = self.relative_to_project(&path);
             let language = Language::from_path(&path);
-            for Section { title, level, start, end, .. } in sections(&path, &text) {
+            for Section { title, level, start, end, .. } in self.agent_sections(&path, &text, cx).iter().cloned() {
                 spans.push(Span { file: file.clone(), title, level, start, end });
             }
             let kind = match language {

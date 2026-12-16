@@ -9,13 +9,14 @@
 //! the agent asks.
 
 use std::{
-    collections::HashSet,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
 use build::{Severity, find_main};
-use editor_core::{HeadingKind, Language, outline_of};
+use editor_core::{Heading, HeadingKind, Language, outline_of};
 use gpui::App;
 use serde_json::{Value, json};
 
@@ -40,6 +41,7 @@ fn text(body: String) -> Result<Value, String> {
 
 /// A section of a file: the heading's line to the line before the next
 /// heading of the same or a higher rank, both from 0, `end` not included.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Section {
     pub(super) title: String,
     pub(super) level: usize,
@@ -47,11 +49,45 @@ pub(super) struct Section {
     pub(super) end: usize,
 }
 
+/// The sections of a file as last found, with the fingerprint of its text.
+pub(super) type SectionsEntry = ((usize, u64), Arc<[Section]>);
+
+/// A cheap stand-in for a text: its length and a hash of its bytes.
+fn fingerprint(source: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    (source.len(), hasher.finish())
+}
+
 pub(super) fn sections(path: &Path, source: &str) -> Vec<Section> {
     let language = Language::from_path(path);
     let (headings, _) = outline_of(language, source);
+    sections_from(&headings, language, source.lines().count())
+}
+
+/// The sections of `source` from `cache`, else from `parsed` (the
+/// headings of an up-to-date parse of it) or a parse of its own, kept.
+fn cached_sections(cache: &RefCell<HashMap<PathBuf, SectionsEntry>>, path: &Path, source: &str, parsed: Option<&[Heading]>) -> Arc<[Section]> {
+    let print = fingerprint(source);
+    if let Some((seen, found)) = cache.borrow().get(path)
+        && *seen == print
+    {
+        return found.clone();
+    }
+    let language = Language::from_path(path);
     let lines = source.lines().count();
-    let items: Vec<_> = outline::outline(&headings, language).into_iter().filter(|item| item.kind == HeadingKind::Section).collect();
+    let found: Arc<[Section]> = match parsed {
+        Some(headings) => sections_from(headings, language, lines).into(),
+        None => sections_from(&outline_of(language, source).0, language, lines).into(),
+    };
+    cache.borrow_mut().insert(path.to_path_buf(), (print, found.clone()));
+    found
+}
+
+/// The sections that `headings`, parsed from a text of `lines` lines, make.
+fn sections_from(headings: &[Heading], language: Language, lines: usize) -> Vec<Section> {
+    let items: Vec<_> = outline::outline(headings, language).into_iter().filter(|item| item.kind == HeadingKind::Section).collect();
     items
         .iter()
         .enumerate()
@@ -138,7 +174,7 @@ fn read_capped(path: &Path) -> Result<String, String> {
 }
 
 /// The sections of one file as units that borrow the file's text.
-fn units_of(path: &Path, relative: &str, source: Arc<str>, units: &mut Vec<Unit>) {
+fn units_of(relative: &str, source: Arc<str>, found: &[Section], units: &mut Vec<Unit>) {
     // Where each line starts, and the end of the text after the last.
     let mut starts: Vec<usize> = Vec::new();
     let mut at = 0;
@@ -148,7 +184,6 @@ fn units_of(path: &Path, relative: &str, source: Arc<str>, units: &mut Vec<Unit>
     }
     let count = starts.len();
     starts.push(source.len());
-    let found = sections(path, &source);
     for (position, section) in found.iter().enumerate() {
         let end = found.get(position + 1).map_or(count, |next| next.start).max(section.start + 1).min(count.max(section.start + 1));
         let from = starts.get(section.start).copied().unwrap_or(source.len());
@@ -177,6 +212,18 @@ fn guard(language: Language, old: &str, new: &str) -> Result<(), String> {
 }
 
 impl Workspace {
+    /// The sections of `source`, the text of `path` as `agent_text` gave it.
+    /// An open document whose parse is up to date lends its headings; any
+    /// other text is parsed once and kept until it changes.
+    pub(super) fn agent_sections(&self, path: &Path, source: &str, cx: &App) -> Arc<[Section]> {
+        let language = Language::from_path(path);
+        let parsed = self.document_at(path, cx).map(|index| &self.documents[index].view.read(cx).state).filter(|state| {
+            let syntax = state.syntax();
+            syntax.has_tree() && syntax.applied_version() == state.version() && state.language() == language && *state.buffer().rope() == source
+        });
+        cached_sections(&self.agent_sections, path, source, parsed.map(|state| state.syntax().headings()))
+    }
+
     /// The text of a file as the editor has it, unsaved changes included.
     /// A file on disk over `FILE_CAP` bytes, or one that is not UTF-8 text,
     /// is refused with a reason.
@@ -338,7 +385,7 @@ impl Workspace {
             let Ok(source) = self.agent_text(&path, cx) else {
                 continue;
             };
-            for section in sections(&path, &source) {
+            for section in self.agent_sections(&path, &source, cx).iter().cloned() {
                 let name = section.title.to_lowercase();
                 if name == wanted {
                     exact.push((path.clone(), source.clone(), section));
@@ -527,7 +574,8 @@ impl Workspace {
             let Ok(source) = self.agent_text(&path, cx) else {
                 continue;
             };
-            units_of(&path, &self.relative_to_project(&path), Arc::from(source), &mut units);
+            let found = self.agent_sections(&path, &source, cx);
+            units_of(&self.relative_to_project(&path), Arc::from(source), &found, &mut units);
         }
         units
     }
@@ -682,7 +730,7 @@ mod tests {
     fn units_borrow_the_text_of_their_sections() {
         let source = "\\section{A}\ntext\n\\subsection{B}\nmore\n\\section{C}\nend\n";
         let mut units = Vec::new();
-        units_of(Path::new("a.tex"), "a.tex", Arc::from(source), &mut units);
+        units_of("a.tex", Arc::from(source), &sections(Path::new("a.tex"), source), &mut units);
         let seen: Vec<_> = units.iter().map(|unit| (unit.address.as_str(), unit.first_line, unit.last_line, unit.text())).collect();
         assert_eq!(seen, [("sec:a.tex#A", 1, 2, "\\section{A}\ntext"), ("sec:a.tex#B", 3, 4, "\\subsection{B}\nmore"), ("sec:a.tex#C", 5, 6, "\\section{C}\nend")]);
     }
@@ -700,5 +748,81 @@ mod tests {
         assert!(read_capped(&big).unwrap_err().contains("larger than 8 MiB"));
         assert!(read_capped(&dir).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+
+    fn synthetic() -> String {
+        let mut source = String::from("\\documentclass{article}\n\\begin{document}\n");
+        let paragraph = "Lorem ipsum dolor sit amet, \\emph{consectetur} adipiscing elit, sed do eiusmod $x^2 + y$ tempor incididunt ut labore~\\cite{key}.\n";
+        for section in 0..2000 {
+            source.push_str(&format!("\\section{{Section {section}}}\n"));
+            if section % 4 == 1 {
+                source.push_str("\\subsection{Part}\n");
+            }
+            while source.len() < (section + 1) * 2600 {
+                source.push_str(paragraph);
+            }
+        }
+        source.push_str("\\end{document}\n");
+        source
+    }
+
+    fn units(source: &str, found: &[Section]) -> Vec<(String, usize, usize, String)> {
+        let mut units = Vec::new();
+        units_of("big.tex", Arc::from(source), found, &mut units);
+        units.iter().map(|unit| (unit.address.clone(), unit.first_line, unit.last_line, unit.text().to_string())).collect()
+    }
+
+    #[test]
+    fn the_cache_and_an_open_parse_give_the_same_units() {
+        let source = synthetic();
+        let path = Path::new("big.tex");
+        let plain = units(&source, &sections(path, &source));
+        let cache = RefCell::default();
+        let first = units(&source, &cached_sections(&cache, path, &source, None));
+        let again = units(&source, &cached_sections(&cache, path, &source, None));
+        let (headings, _) = outline_of(Language::Latex, &source);
+        let open = units(&source, &cached_sections(&RefCell::default(), path, &source, Some(&headings)));
+        assert!(plain.len() > 2000);
+        assert!(plain == first && plain == again && plain == open);
+        // A changed text is parsed again, not served from the cache.
+        let changed = source.replacen("\\section{Section 7}", "\\section{Seven}", 1);
+        let fresh = units(&changed, &cached_sections(&cache, path, &changed, None));
+        assert!(fresh == units(&changed, &sections(path, &changed)) && fresh != plain);
+    }
+
+    #[test]
+    #[ignore]
+    fn time_sections() {
+        let source = synthetic();
+        let path = Path::new("big.tex");
+        for round in 0..2 {
+            let start = std::time::Instant::now();
+            let text: Arc<str> = Arc::from(source.clone());
+            let found = sections(path, &text);
+            let mut units = Vec::new();
+            units_of("big.tex", text, &found, &mut units);
+            eprintln!("uncached {round}: {} units in {:?}", units.len(), start.elapsed());
+        }
+        let cache = RefCell::default();
+        let mut last = Vec::new();
+        for round in 0..3 {
+            let start = std::time::Instant::now();
+            let text: Arc<str> = Arc::from(source.clone());
+            let found = cached_sections(&cache, path, &text, None);
+            let mut units = Vec::new();
+            units_of("big.tex", text, &found, &mut units);
+            eprintln!("round {round}: {} bytes, {} units in {:?}", source.len(), units.len(), start.elapsed());
+            last = units;
+        }
+        let start = std::time::Instant::now();
+        let (headings, _) = outline_of(Language::Latex, &source);
+        let parsed = start.elapsed();
+        let found = sections_from(&headings, Language::Latex, source.lines().count());
+        eprintln!("outline_of {parsed:?}, sections_from {:?}, {} sections, {} units", start.elapsed() - parsed, found.len(), last.len());
     }
 }
