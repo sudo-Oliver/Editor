@@ -5,7 +5,7 @@
 <h1 align="center">Editor</h1>
 
 <p align="center">
-  A native, local alternative to Overleaf for LaTeX, Typst and Markdown.<br>
+  A native, local editor for LaTeX, Typst and Markdown.<br>
   The editor, the compilers and the PDF preview all run on your own computer.
 </p>
 

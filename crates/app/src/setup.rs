@@ -382,7 +382,7 @@ impl SetupView {
         vec![
             img(crate::assets::LOGO).size(px(64.)).flex_none().into_any_element(),
             title("Welcome to Editor"),
-            paragraph(if cfg!(windows) { "Write LaTeX or Typst on the left and see the PDF on the right, like on Overleaf. Everything runs on your PC, also without internet." } else { "Write LaTeX or Typst on the left and see the PDF on the right, like on Overleaf. Everything runs on your Mac, also without internet." }),
+            paragraph(if cfg!(windows) { "Write LaTeX or Typst on the left and see the PDF on the right. Everything runs on your PC, also without internet." } else { "Write LaTeX or Typst on the left and see the PDF on the right. Everything runs on your Mac, also without internet." }),
             paragraph(if cfg!(windows) { "The setup asks what you write and installs exactly what that needs, nothing else. You need nothing on your PC beforehand." } else { "The setup asks what you write and installs exactly what that needs, nothing else. You need nothing on your Mac beforehand." }),
             div()
                 .flex()
@@ -485,7 +485,7 @@ impl SetupView {
                     "setup-latex",
                     "file-tex",
                     "LaTeX",
-                    "What Overleaf uses, and what Claude writes when you ask for a paper, a thesis or slides.",
+                    "The standard that most journals, universities and templates expect, and what Claude writes when you ask for a paper, a thesis or slides.",
                     self.latex || latex_badge.is_some(),
                     latex_badge,
                     cx,
@@ -795,7 +795,7 @@ impl SetupView {
         let failed = tools.iter().any(|tool| self.toolchain.read(cx).errors.contains_key(tool));
         let mut elements = vec![
             title(if busy { "Installing" } else { "Install what you need" }),
-            paragraph(if cfg!(windows) { "Your text becomes a PDF through a program called a compiler. Overleaf runs it on its servers. Here it runs on your PC, so it is installed once." } else { "Your text becomes a PDF through a program called a compiler. Overleaf runs it on its servers. Here it runs on your Mac, so it is installed once." }),
+            paragraph(if cfg!(windows) { "Your text becomes a PDF through a program called a compiler. It runs here on your PC, so it is installed once." } else { "Your text becomes a PDF through a program called a compiler. It runs here on your Mac, so it is installed once." }),
             div()
                 .flex()
                 .flex_col()

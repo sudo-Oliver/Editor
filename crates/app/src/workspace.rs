@@ -960,7 +960,7 @@ impl Workspace {
             GitPanelEvent::ShowCommit { title, patch } => this.show_commit(title, patch, window, cx),
         });
         let settings_path = settings::default_path();
-        let mut settings = settings_path.as_deref().map(Settings::load).unwrap_or_default();
+        let (mut settings, settings_problem) = settings_path.as_deref().map(Settings::load_reporting).unwrap_or_default();
         // Homebrew is only the way for people who have it. Anyone else installs
         // into the app's folder, unless they choose to get Homebrew in the setup.
         let use_homebrew = settings.use_homebrew && toolchain::homebrew().is_some();
@@ -1185,6 +1185,9 @@ impl Workspace {
         workspace.reload_addons(cx);
         workspace.reload_keymap(cx);
         workspace.reload_vimrc(cx);
+        if let Some(problem) = settings_problem {
+            workspace.set_status(problem, cx);
+        }
         if settings_migrated {
             workspace.save_settings(cx);
         }
