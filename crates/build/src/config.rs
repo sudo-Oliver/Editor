@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::engine::Needs;
 use crate::tools::find_tool;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -30,17 +31,23 @@ impl Engine {
     }
 
     /// Picks the engine from the file type. LaTeX prefers an installed TeX
-    /// distribution and falls back to Tectonic.
+    /// distribution and falls back to Tectonic; a document that needs LuaTeX
+    /// or XeTeX, such as one with `fontspec`, gets LuaLaTeX.
     pub fn for_path(path: &Path) -> Option<Self> {
         match path.extension()?.to_str()? {
             "typ" => Some(Engine::Typst),
             "md" | "markdown" => Some(Engine::Pandoc),
             "tex" | "latex" => {
-                if find_tool("latexmk").is_some() || find_tool("pdflatex").is_some() {
-                    Some(Engine::PdfLatex)
-                } else {
-                    Some(Engine::Tectonic)
-                }
+                let lualatex = || find_tool("lualatex").is_some();
+                let pdflatex = || find_tool("latexmk").is_some() || find_tool("pdflatex").is_some();
+                Some(match crate::engine::needs(path) {
+                    // Tectonic is XeTeX, which runs fontspec but no Lua.
+                    Some(Needs::Lua) => Engine::LuaLatex,
+                    Some(Needs::Unicode) if lualatex() => Engine::LuaLatex,
+                    Some(Needs::Unicode) => Engine::Tectonic,
+                    _ if pdflatex() => Engine::PdfLatex,
+                    _ => Engine::Tectonic,
+                })
             }
             _ => None,
         }
