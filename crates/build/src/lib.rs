@@ -2,6 +2,7 @@
 
 mod blg;
 mod config;
+mod engine;
 mod explain;
 mod fontmap;
 mod frame;
