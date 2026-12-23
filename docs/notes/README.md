@@ -66,6 +66,54 @@ features. The release is the user's own step: never tag or publish.
   beside TeX Live, Zotero with real items (From Zotero link, full text,
   Show in Zotero, Open PDF).
 
+## Windows VM check (branch `fix/windows-paste`, 2026-12-23)
+
+Windows 11 ARM64 in UTM on the M2 Mac, the x64 build under emulation,
+driven through `automation` (tools in `~/VMs/win11/tools`). Not for numbers:
+emulation and software rendering are slower than a real PC.
+
+- Fixed: paste or Enter after a line ending in a multibyte character
+  panicked (`line_ending`, v0.1.0 crash); the PDF column left the editor no
+  room on small screens; the presenter header hid End presentation at 1024
+  px; two users or test homes shared one single-instance pipe; uninstalling a
+  running add-on failed on the file lock; epstopdf's shell escape note was a
+  warning; cite keys for Greek, Cyrillic, Serbian and Turkish names, HTML in
+  titles, `anon` only for a bare year; full-text hits in the picker came
+  without details; a commit with no git name failed with git's own text (now
+  the computer's user name, git settings untouched); Zotero add-on details
+  while Zotero runs (local API fallback, editor-zotero `fix/bulletproof`).
+- Checked: catalog install, picker in many scripts, From Zotero, full text,
+  Open PDF, Show in Zotero, uninstall while running; slides, talk keys on a
+  German keyboard, countdown, laser, Esc, handout save dialog, sleep held
+  during a talk; fresh setup (Typst, TeX Live); Typst deck with CJK; vim with
+  AltGr; Markdown preview with tables and math; SyncTeX from the PDF in a
+  folder with an umlaut and a space; git init, stage, commit; live session
+  with the Mac guest (edits, suggestion, comment); MiKTeX first on the
+  `PATH` still builds with TeX Live.
+- Installer (Inno Setup, built in the VM as 0.1.99 over v0.1.0): update
+  keeps settings and projects, Explorer double-click opens the project
+  (Windows asks once when MiKTeX also claims `.tex`), uninstall removes
+  registry, PATH and files. Fixed: uninstalling while Editor ran left
+  `editor.exe` behind and the app running; the uninstaller now asks to close
+  it (silent: aborts cleanly). Editor quits on WM_CLOSE, so setup's Restart
+  Manager can close it on a real PC; in the ARM VM `XtaCache` holds the exe.
+- Robustness tests (`tests/robustness.rs` in build, citations, editor_core):
+  every parser on text cut anywhere and with any script or control
+  character put anywhere, and random editing with vim, undo, remote edits
+  and reloads. Found and fixed: `\verb` at a line end crashed the citation
+  scan (a background panic ends the app; in v0.1.0 too); a lone `\r` made
+  offsets lie past the line (paste now turns it into a line break); a vim
+  visual selection crashed after an edit from elsewhere shortened the text.
+  A file changed on disk (git pull, a linked `.bib` in sync, an agent) left
+  the cursor at its old byte offset, and a redo after it threw it to the
+  top; cursors now move with the text.
+- Speed (Mac M2, release, 8000 lines, 400 headings, 5000 sources): a key
+  took 11.8 ms, 9 ms of it the outline, laid out and painted whole in every
+  frame; now only rows near the view are built (2.8 ms). The `\cite` picker:
+  12.8 ms per key, mostly `str::find` setting up a searcher per field, and
+  all 200 rows laid out; now 3.9 to 5 ms. Idle: 0.8 % of a core, 175 MB.
+- Left for a real PC: two screens.
+
 ## What's new after an update (2026-12-07)
 
 The tour (`tour.rs`) doubles as the news: each step has a stable `id`, and
