@@ -938,6 +938,9 @@ impl Vim {
     ) {
         self.reset_pending();
         let buffer = state.buffer();
+        // A visual anchor kept from before an edit that came from elsewhere
+        // (a session guest, a reload, an agent) may lie past the text now.
+        let range = buffer.clip(range.start.min(range.end))..buffer.clip(range.start.max(range.end));
         if linewise {
             let first = buffer.offset_to_line(range.start);
             let last = buffer.offset_to_line(range.end);
@@ -1192,8 +1195,11 @@ impl Vim {
     /// The text range of the selection, and whether it covers whole lines.
     fn visual_range(&self, state: &EditorState) -> (Range<usize>, bool) {
         let buffer = state.buffer();
-        let start = self.visual_anchor.min(self.visual_cursor);
-        let end = self.visual_anchor.max(self.visual_cursor);
+        // Both ends as the text is now: an edit from elsewhere may have
+        // shortened it since visual mode began.
+        let (anchor, cursor) = (buffer.clip(self.visual_anchor), buffer.clip(self.visual_cursor));
+        let start = anchor.min(cursor);
+        let end = anchor.max(cursor);
         if self.mode == Mode::VisualLine {
             let first = buffer.offset_to_line(start);
             let last = buffer.offset_to_line(end);
@@ -1205,15 +1211,16 @@ impl Vim {
 
     fn sync_visual(&self, state: &mut EditorState) {
         let buffer = state.buffer();
+        let (anchor, cursor) = (buffer.clip(self.visual_anchor), buffer.clip(self.visual_cursor));
         let selection = if self.mode == Mode::VisualLine {
-            let first = buffer.offset_to_line(self.visual_anchor.min(self.visual_cursor));
-            let last = buffer.offset_to_line(self.visual_anchor.max(self.visual_cursor));
+            let first = buffer.offset_to_line(anchor.min(cursor));
+            let last = buffer.offset_to_line(anchor.max(cursor));
             let end = if last + 1 < buffer.line_count() { buffer.line_start(last + 1) } else { buffer.line_end(last) };
             Selection::new(buffer.line_start(first), end)
-        } else if self.visual_cursor >= self.visual_anchor {
-            Selection::new(self.visual_anchor, buffer.next_boundary(self.visual_cursor))
+        } else if cursor >= anchor {
+            Selection::new(anchor, buffer.next_boundary(cursor))
         } else {
-            Selection::new(buffer.next_boundary(self.visual_anchor), self.visual_cursor)
+            Selection::new(buffer.next_boundary(anchor), cursor)
         };
         state.set_selections(vec![selection]);
     }
@@ -1683,6 +1690,26 @@ fn quote_object(buffer: &Buffer, cursor: usize, quote: char, around: bool) -> Op
 mod tests {
     use super::*;
     use crate::syntax::Language;
+
+    #[test]
+    fn a_visual_selection_survives_text_shortened_from_elsewhere() {
+        for keys in ["d", "y", "p", "c", ">", "x", "~"] {
+            for mode in ["v", "V"] {
+                let mut state = EditorState::new("Grüße aus der Ferne\nzweite Zeile\n", Language::Plain);
+                let mut vim = Vim::default();
+                let input = Input { clipboard: Some("neu".into()), half_page: 5 };
+                for key in format!("{mode}G$").chars() {
+                    vim.key(Key::Char(key), &mut state, &input);
+                }
+                // A session guest or a reload leaves only a few characters.
+                state.reload("äb");
+                for key in keys.chars() {
+                    vim.key(Key::Char(key), &mut state, &input);
+                }
+                let _ = vim.cursor(&state);
+            }
+        }
+    }
 
     struct Fixture {
         vim: Vim,
