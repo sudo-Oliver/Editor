@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2024"
 license = "LicenseRef-PolyForm-Strict-1.0.0"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies]
 # GPUI is pre-1.0, so it stays pinned to the exact commit of Zed tag v1.26.2.

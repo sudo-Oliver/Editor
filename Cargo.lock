@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "addon_api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -241,7 +241,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "addon_api",
  "build",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "build"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "citations",
  "libc",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "citations"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "tempfile",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "collab"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "data-encoding",
  "editor_core",
@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "editor_core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "codebook-tree-sitter-latex",
  "codebook-tree-sitter-typst",
@@ -2413,7 +2413,7 @@ checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
 name = "git"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tempfile",
 ]
@@ -5271,7 +5271,7 @@ dependencies = [
 
 [[package]]
 name = "pdf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pdfium-render",
  "tempfile",
@@ -7089,7 +7089,7 @@ dependencies = [
 
 [[package]]
 name = "synctex"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "tempfile",
