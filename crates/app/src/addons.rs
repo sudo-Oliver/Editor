@@ -190,7 +190,7 @@ pub fn install_from(source: &Path, directory: &Path) -> Result<Manifest, String>
         return Err(describe(error));
     }
     if target.exists() {
-        fs::remove_dir_all(&target).map_err(describe)?;
+        remove_when_free(&target).map_err(describe)?;
     }
     fs::rename(&staging, &target).map_err(describe)?;
     Ok(manifest)
@@ -298,7 +298,7 @@ pub fn remove(add_on: &Installed, data: bool) -> Result<(), String> {
 
 pub fn remove_in(add_on: &Installed, data: Option<&Path>) -> Result<(), String> {
     let describe = |error: std::io::Error| format!("Cannot remove {}: {error}", add_on.manifest.name);
-    fs::remove_dir_all(&add_on.directory).map_err(describe)?;
+    remove_when_free(&add_on.directory).map_err(describe)?;
     let Some(data) = data else {
         return Ok(());
     };
@@ -306,9 +306,28 @@ pub fn remove_in(add_on: &Installed, data: Option<&Path>) -> Result<(), String> 
         crate::secrets::delete(KEYCHAIN_SERVICE, &format!("{}/{key}", add_on.manifest.id))?;
     }
     if data.exists() {
-        fs::remove_dir_all(data).map_err(describe)?;
+        remove_when_free(data).map_err(describe)?;
     }
     Ok(())
+}
+
+/// Removes a folder whose program may still be ending. Windows refuses to
+/// delete a running program's file, and an add-on that was just asked to stop
+/// gets up to two [`EXIT_GRACE`]s, so a refusal is tried again until then.
+fn remove_when_free(path: &Path) -> std::io::Result<()> {
+    let patience = Instant::now() + EXIT_GRACE * 3;
+    loop {
+        match fs::remove_dir_all(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(32) => {
+                if Instant::now() >= patience {
+                    return Err(error);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// A path from an add-on, as a file inside the project. Links that lead out and

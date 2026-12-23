@@ -322,11 +322,15 @@ impl TalkWindow {
             .bg(rgba(BACKGROUND))
             .text_color(rgba(TEXT))
             .child(
+                // On a small screen the buttons go to a second row rather
+                // than past the edge, where End presentation could not be reached.
                 div()
                     .flex()
                     .flex_none()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(24.))
+                    .gap_x(px(24.))
+                    .gap_y(px(8.))
                     .text_size(px(24.))
                     .child(format!("{hour:02}:{minute:02}"))
                     .child(div().text_color(rgba(MUTED)).child(format!(
@@ -345,6 +349,7 @@ impl TalkWindow {
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .gap(px(8.))
                             .text_size(px(14.))
                             .child(button("countdown-shorter", "-5 min").on_click(cx.listener(|this, _, _, cx| {

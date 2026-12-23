@@ -141,6 +141,45 @@ const SYMBOL_COLUMNS: f32 = 11.0;
 const TABLE_GRID: usize = 8;
 const PREVIEW_TOOLBAR_HEIGHT: f32 = 32.0;
 const MIN_PANE_WIDTH: f32 = 160.0;
+
+/// What the bar over the PDF has room for in a column that wide; what goes
+/// first has another way in: scrolling, a click on the zoom, F5, the theme.
+struct PdfBarFits {
+    page_buttons: bool,
+    zoom_buttons: bool,
+    extras: bool,
+    labels: bool,
+    zoom_label: bool,
+}
+
+impl PdfBarFits {
+    fn new(width: Pixels) -> Self {
+        Self {
+            page_buttons: width >= px(560.),
+            zoom_buttons: width >= px(500.),
+            extras: width >= px(440.),
+            zoom_label: width >= px(410.),
+            labels: width >= px(340.),
+        }
+    }
+}
+
+/// Whether the toolbar of an editor column `width` wide has room for the
+/// format buttons (bold to link) and for the insert buttons after them.
+fn toolbar_fits(width: Pixels) -> (bool, bool) {
+    (width >= px(240.), width >= px(380.))
+}
+
+/// The width of the PDF column in a window `width` wide: half the room beside
+/// the rail and the file panel, or the width the user dragged it to, never so
+/// wide that the editor gets less than `MIN_PANE_WIDTH`. A fixed default left
+/// the editor a sliver on a small or scaled screen, as Windows laptops have.
+fn preview_fit(width: Pixels, file_panel: Option<Pixels>, dragged: Option<Pixels>) -> Pixels {
+    let beside = file_panel.map_or(px(0.), |panel| panel + px(DIVIDER_WIDTH));
+    let room = (width - px(RAIL_WIDTH) - beside - px(DIVIDER_WIDTH)).max(px(0.));
+    let wanted = dragged.unwrap_or(room / 2.);
+    wanted.min(room - px(MIN_PANE_WIDTH)).max(px(MIN_PANE_WIDTH))
+}
 /// Changes on disk come in bursts; one refresh takes them all.
 const WATCH_SETTLE: Duration = Duration::from_millis(250);
 /// The rows of the file tree: room to breathe, and one step of indent per level.
@@ -659,7 +698,15 @@ pub struct Workspace {
     show_logs: bool,
     show_outline: bool,
     file_panel_width: Pixels,
-    preview_width: Pixels,
+    /// The width the user dragged the PDF column to; `None` shares the room
+    /// beside the file panel evenly with the editor.
+    preview_width: Option<Pixels>,
+    /// The width the PDF column has in this frame: the one above, fitted to
+    /// the window so that the editor keeps `MIN_PANE_WIDTH`.
+    preview_shown: Pixels,
+    /// The width of the editor column in this frame, so that the toolbar
+    /// leaves out what does not fit instead of spilling over the panels.
+    editor_shown: Pixels,
     outline_height: Pixels,
     dragging: Option<Divider>,
     open_menu: Option<Menu>,
@@ -1075,7 +1122,9 @@ impl Workspace {
             show_logs: false,
             show_outline: true,
             file_panel_width: px(217.5),
-            preview_width: px(612.5),
+            preview_width: None,
+            preview_shown: px(612.5),
+            editor_shown: px(600.),
             outline_height: px(320.),
             dragging: None,
             open_menu: None,
@@ -6251,6 +6300,9 @@ impl Workspace {
             picker.items = rows.matches_with(&picker.query, &picker.cited, hits);
         }
         picker.selected = selected.and_then(|label| picker.items.iter().position(|item| item.label == label)).unwrap_or(0);
+        // A row that came with the hits is chosen now: its notes, highlights
+        // and actions are asked for as for any other.
+        self.focus_citation_row(cx);
         cx.notify();
     }
 
@@ -6771,7 +6823,7 @@ impl Workspace {
             Divider::Preview => {
                 let max = viewport.width - px(RAIL_WIDTH + MIN_PANE_WIDTH);
                 self.preview_width =
-                    (viewport.width - event.position.x - px(DIVIDER_WIDTH)).clamp(px(MIN_PANE_WIDTH), max);
+                    Some((viewport.width - event.position.x - px(DIVIDER_WIDTH)).clamp(px(MIN_PANE_WIDTH), max));
             }
             Divider::Outline => {
                 let max = viewport.height - px(TOP_BAR_HEIGHT + 80.);
@@ -7646,7 +7698,33 @@ impl Workspace {
             }
         }
         let spine = || div().absolute().top_0().bottom_0().left(px(OUTLINE_SPINE - 0.5)).w(px(1.)).bg(theme::color(palette.divider));
-        let rows = visible.iter().map(|&(index, item)| {
+        // Only the rows on screen, and a screen above and below, are built:
+        // a book has hundreds of headings, and each row is laid out and
+        // painted in every frame. Every other row is an empty box of the
+        // height it had, so that positions and the scroll range stay.
+        let viewport = self.outline_scroll.bounds();
+        let offset = self.outline_scroll.offset().y;
+        let near = |position: usize| match self.outline_scroll.bounds_for_item(position) {
+            Some(row) if viewport.size.height > px(0.) => {
+                let margin = viewport.size.height;
+                row.bottom() + offset > viewport.top() - margin && row.top() + offset < viewport.bottom() + margin
+            }
+            _ => position < 60,
+        };
+        let estimate = |item: &OutlineItem| -> Pixels {
+            if pictures && item.kind == editor_core::HeadingKind::Slide {
+                px(12. + picture_width * 9. / 16. + 3. + 16.)
+            } else if item.depth == 0 {
+                px(44.)
+            } else {
+                px(12. + OUTLINE_LINE)
+            }
+        };
+        let rows = visible.iter().enumerate().map(|(position, &(index, item))| {
+            if !near(position) {
+                let height = self.outline_scroll.bounds_for_item(position).map_or_else(|| estimate(item), |row| row.size.height);
+                return div().w_full().flex_none().h(height).into_any_element();
+            }
             let line = item.line;
             let page = slide_pages.get(&index).copied();
             let label = outline::marker_element(item, theme::color(palette.ui_muted));
@@ -8343,7 +8421,9 @@ impl Workspace {
         let separator = || div().w(px(1.)).h(px(14.)).mx(px(6.)).bg(theme::color(theme::palette().divider));
         let palette = theme::palette();
         let language = self.active_language(cx);
-        let formats = matches!(language, Some(Language::Latex | Language::Typst | Language::Markdown));
+        // What does not fit goes, the insert buttons first: the Insert menu has them too.
+        let (fits_formats, fits_inserts) = toolbar_fits(self.editor_shown);
+        let formats = fits_formats && matches!(language, Some(Language::Latex | Language::Typst | Language::Markdown));
         // Markdown takes LaTeX math between dollars, as Pandoc reads it.
         let markup = formats;
         // A capsule floating on the editor's paper rather than a bar across it;
@@ -8401,7 +8481,7 @@ impl Workspace {
                     Self::icon("link", 16., theme::palette().ui_text),
                 ))
             })
-            .when_some(language.filter(|_| markup), |element, language| {
+            .when_some(language.filter(|_| markup && fits_inserts), |element, language| {
                 element
                     .child(separator())
                     .child(self.popup_button("symbols", "sigma", Menu::Symbols, cx, move |this, cx| {
@@ -8427,6 +8507,7 @@ impl Workspace {
             .items_center()
             .h(px(TOOLBAR_ROW_HEIGHT))
             .px(px(12.))
+            .overflow_hidden()
             .bg(theme::color(palette.bg))
             .child(capsule)
     }
@@ -8713,6 +8794,9 @@ impl Workspace {
         };
         let zoom_label = format!("{}%", pdf.zoom_percent());
         let slide_view = pdf.is_slide_view();
+        // The bar sits over the PDF column, or over the editor's when the PDF is a tab or alone.
+        let room = if self.layout == PaneLayout::Split && !self.pdf_tab_shown { self.preview_shown } else { self.editor_shown };
+        let fits = PdfBarFits::new(room);
         div()
             .flex()
             .flex_none()
@@ -8721,6 +8805,7 @@ impl Workspace {
             .gap(px(8.))
             .h(px(PREVIEW_TOOLBAR_HEIGHT))
             .px(px(8.))
+            .overflow_hidden()
             .bg(theme::color(theme::palette().panel))
             .child(
                 div()
@@ -8815,19 +8900,22 @@ impl Workspace {
                     .flex_none()
                     .items_center()
                     .gap(px(2.))
-                    .child(self.icon_button("page-prev", "chevron-up", cx, |this, _, cx| {
-                        this.pdf.update(cx, |view, cx| {
-                            let page = view.current_page().saturating_sub(1);
-                            view.go_to_page(page, cx);
-                        });
-                    }))
-                    .child(self.icon_button("page-next", "chevron-down", cx, |this, _, cx| {
-                        this.pdf.update(cx, |view, cx| {
-                            let page = view.current_page() + 1;
-                            view.go_to_page(page, cx);
-                        });
-                    }))
-                    .child(div().px(px(4.)).child(page_label))
+                    .when(fits.page_buttons, |element| {
+                        element
+                            .child(self.icon_button("page-prev", "chevron-up", cx, |this, _, cx| {
+                                this.pdf.update(cx, |view, cx| {
+                                    let page = view.current_page().saturating_sub(1);
+                                    view.go_to_page(page, cx);
+                                });
+                            }))
+                            .child(self.icon_button("page-next", "chevron-down", cx, |this, _, cx| {
+                                this.pdf.update(cx, |view, cx| {
+                                    let page = view.current_page() + 1;
+                                    view.go_to_page(page, cx);
+                                });
+                            }))
+                    })
+                    .when(fits.labels, |element| element.child(div().px(px(4.)).child(page_label)))
                     // A deck shows one slide at a time, or scrolls like a paper.
                     .when(self.pdf_is_deck, |element| {
                         element.child(
@@ -8838,9 +8926,11 @@ impl Workspace {
                         )
                     })
                     // Any PDF can be presented: a deck, a paper, a thesis.
-                    .child(self.icon_button("present", "play", cx, |this, window, cx| this.start_presentation(window, cx)))
+                    .when(fits.extras, |element| {
+                        element.child(self.icon_button("present", "play", cx, |this, window, cx| this.start_presentation(window, cx)))
+                    })
                     // A slide always fits the panel.
-                    .when(!slide_view, |element| {
+                    .when(!slide_view && fits.zoom_buttons, |element| {
                         element
                             .child(self.icon_button("zoom-out", "minus", cx, |this, _, cx| {
                                 this.pdf.update(cx, |view, cx| view.zoom_by(1. / ZOOM_STEP, cx));
@@ -8849,7 +8939,7 @@ impl Workspace {
                                 this.pdf.update(cx, |view, cx| view.zoom_by(ZOOM_STEP, cx));
                             }))
                     })
-                    .child(
+                    .when(fits.zoom_label, |element| element.child(
                         div()
                             .id("zoom-fit")
                             .px(px(4.))
@@ -8858,7 +8948,7 @@ impl Workspace {
                                 this.pdf.update(cx, |view, cx| view.set_fit_width(cx));
                             }))
                             .child(zoom_label),
-                    )
+                    ))
                     .child(
                         div()
                             .rounded(px(4.))
@@ -8867,9 +8957,11 @@ impl Workspace {
                                 this.toggle_auto_scroll(window, cx);
                             })),
                     )
-                    .child(self.icon_button("invert", "contrast", cx, |this, _, cx| {
-                        this.pdf.update(cx, |view, cx| view.toggle_invert(cx));
-                    }))
+                    .when(fits.extras, |element| {
+                        element.child(self.icon_button("invert", "contrast", cx, |this, _, cx| {
+                            this.pdf.update(cx, |view, cx| view.toggle_invert(cx));
+                        }))
+                    })
                     .child(self.icon_button("reveal-pdf", "download", cx, |this, _, cx| {
                         match this.last_pdf.clone() {
                             Some(path) => cx.reveal_path(&path),
@@ -10508,6 +10600,15 @@ impl Workspace {
     }
 
     fn render_picker(&self, picker: &Picker, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = self.picker_scroll.bounds();
+        let offset = self.picker_scroll.offset().y;
+        let picker_near = |position: usize| match self.picker_scroll.bounds_for_item(position) {
+            Some(row) if viewport.size.height > px(0.) => {
+                let margin = viewport.size.height;
+                row.bottom() + offset > viewport.top() - margin && row.top() + offset < viewport.bottom() + margin
+            }
+            _ => position < 30,
+        };
         let title = match picker.kind {
             PickerKind::Files => "Find file",
             PickerKind::Text => "Find text",
@@ -10619,6 +10720,12 @@ impl Workspace {
                                 element.child(div().p(px(12.)).text_color(theme::color(theme::palette().ui_muted)).child(empty))
                             })
                             .children(picker.items.iter().enumerate().map(|(index, item)| {
+                                // As in the outline: only rows near the view are
+                                // built, the others keep their height empty.
+                                if index != picker.selected && !picker_near(index) {
+                                    let height = self.picker_scroll.bounds_for_item(index).map_or_else(|| px(if item.summary.is_some() { 52. } else { 32. }), |row| row.size.height);
+                                    return div().w_full().flex_none().h(height).into_any_element();
+                                }
                                 let location = match item.position {
                                     Some((line, _)) => format!("{}:{}", item.label, line + 1),
                                     None => item.label.clone(),
@@ -10915,7 +11022,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .when(alone, |element| element.flex_1().min_w_0())
-            .when(!alone, |element| element.flex_none().w(self.preview_width))
+            .when(!alone, |element| element.flex_none().w(self.preview_shown))
             .h_full()
             .bg(theme::color(theme::palette().panel))
             .child(self.render_preview_toolbar(cx))
@@ -11073,6 +11180,12 @@ impl Render for Workspace {
         let show_preview = !focus && matches!(self.layout, PaneLayout::Split | PaneLayout::PdfOnly);
         let show_editor = focus || self.layout != PaneLayout::PdfOnly;
         let show_file_panel = self.show_file_panel;
+        let file_panel = (show_file_panel && !focus).then_some(self.file_panel_width);
+        let viewport_width = window.viewport_size().width;
+        self.preview_shown = preview_fit(viewport_width, file_panel, self.preview_width);
+        let beside = file_panel.map_or(px(0.), |panel| panel + px(DIVIDER_WIDTH));
+        let preview = if show_preview && self.layout == PaneLayout::Split { self.preview_shown + px(DIVIDER_WIDTH) } else { px(0.) };
+        self.editor_shown = (viewport_width - px(RAIL_WIDTH) - beside - preview).max(px(0.));
         // Git runs only while its panel shows.
         let git_visible = show_file_panel && self.left_panel == LeftPanel::Git;
         self.git_panel.update(cx, |panel, cx| panel.set_visible(git_visible, cx));
@@ -11395,6 +11508,22 @@ fn save_failed(error: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pdf_column_leaves_the_editor_room_on_small_screens() {
+        let panel = Some(px(217.5));
+        // A wide Mac window: about the old fixed 612.5.
+        assert_eq!(preview_fit(px(1512.), panel, None), px(620.25));
+        // A 1366 laptop at 125 %: both halves stay usable.
+        let shown = preview_fit(px(1093.), panel, None);
+        assert_eq!(shown, px(410.75));
+        // A dragged width keeps, until the window gets too small for it.
+        assert_eq!(preview_fit(px(1512.), panel, Some(px(500.))), px(500.));
+        assert_eq!(preview_fit(px(1024.), panel, Some(px(700.))), px(1024. - 40. - 224.5 - 7. - 160.));
+        // Too small for both: each keeps its minimum, nothing goes negative.
+        assert_eq!(preview_fit(px(300.), panel, None), px(MIN_PANE_WIDTH));
+        assert_eq!(preview_fit(px(1024.), None, None), px(488.5));
+    }
 
     #[cfg(windows)]
     #[test]
