@@ -304,7 +304,9 @@ mod keys {
                     _ => MouseButton::Left,
                 };
                 let click_count = command.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
-                let modifiers = Modifiers { platform: command.get("cmd_key").and_then(Value::as_bool).unwrap_or(false), ..Modifiers::default() };
+                // Cmd on the Mac, Ctrl elsewhere, as `secondary` reads it.
+                let secondary = command.get("cmd_key").and_then(Value::as_bool).unwrap_or(false);
+                let modifiers = Modifiers { platform: secondary && cfg!(target_os = "macos"), control: secondary && !cfg!(target_os = "macos"), ..Modifiers::default() };
                 window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
                 window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false }), cx);
                 window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);

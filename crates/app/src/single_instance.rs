@@ -18,8 +18,24 @@ pub fn forward(_path: Option<&std::path::Path>) -> bool {
 #[cfg(not(windows))]
 pub fn serve(_opened: tokio::sync::mpsc::UnboundedSender<std::path::PathBuf>) {}
 
+/// The user's name for the pipe and mutex names. Each character other than an
+/// ASCII letter or digit becomes its code, so that names in other scripts
+/// (`李明`, `王芳`) stay apart instead of all becoming the same empty name.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn instance_name(user: &str, home: Option<&std::ffi::OsStr>) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut name: String = user.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch.to_string() } else { format!("_{:x}", ch as u32) }).collect();
+    if let Some(home) = home {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        home.hash(&mut hasher);
+        name.push_str(&format!("-{:016x}", hasher.finish()));
+    }
+    name
+}
+
 #[cfg(windows)]
 mod imp {
+    use super::instance_name;
     use std::{
         ffi::OsStr,
         fs::File,
@@ -46,8 +62,11 @@ mod imp {
     const PATIENCE: Duration = Duration::from_secs(5);
 
     /// One editor per user, so that two people on one PC each have their own.
+    /// An editor with its own `EDITOR_HOME`, as a test instance, is one more.
     fn user() -> String {
-        std::env::var("USERNAME").unwrap_or_default().chars().filter(char::is_ascii_alphanumeric).collect()
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let home = std::env::var_os("EDITOR_HOME").filter(|home| !home.is_empty());
+        instance_name(&user, home.as_deref())
     }
 
     fn pipe_name() -> String {
@@ -165,5 +184,28 @@ mod imp {
             }
             line.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::instance_name;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn users_in_any_script_get_their_own_editor() {
+        assert_eq!(instance_name("olli", None), "olli");
+        assert_ne!(instance_name("李明", None), instance_name("王芳", None));
+        assert_ne!(instance_name("Jürgen", None), instance_name("Jrgen", None));
+        assert!(!instance_name("Мария", None).is_empty());
+        assert!(instance_name("Anna Østergård", None).chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'));
+    }
+
+    #[test]
+    fn a_test_home_is_an_editor_of_its_own() {
+        let test = instance_name("olli", Some(OsStr::new(r"C:\t\home")));
+        assert_ne!(test, instance_name("olli", None));
+        assert_eq!(test, instance_name("olli", Some(OsStr::new(r"C:\t\home"))));
+        assert_ne!(test, instance_name("olli", Some(OsStr::new(r"C:\t\other"))));
     }
 }

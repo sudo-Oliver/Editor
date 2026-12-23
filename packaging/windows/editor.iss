@@ -104,3 +104,51 @@ begin
     end;
   end;
 end;
+
+// The uninstaller, unlike setup, closes no running program: Editor would keep
+// running with half its files gone. Asks to close it first, so that nothing
+// unsaved is lost.
+function EditorRunning(): Boolean;
+var
+  Locator, Service, Processes, Process: Variant;
+  Index: Integer;
+  Exe: string;
+begin
+  Result := False;
+  Exe := Uppercase(ExpandConstant('{app}\editor.exe'));
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Service := Locator.ConnectServer('.', 'root\CIMV2');
+    Processes := Service.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name = ''editor.exe''');
+    for Index := 0 to Processes.Count - 1 do
+    begin
+      Process := Processes.ItemIndex(Index);
+      if not VarIsNull(Process.ExecutablePath) and (Uppercase(Process.ExecutablePath) = Exe) then
+      begin
+        Result := True;
+        exit;
+      end;
+    end;
+  except
+    Log('Cannot list the running programs: ' + GetExceptionMessage);
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  while EditorRunning() do
+  begin
+    if UninstallSilent() then
+    begin
+      Log('Editor is running: not uninstalling.');
+      Result := False;
+      exit;
+    end;
+    if MsgBox('Editor is still open. Save your work, close Editor, then choose Retry.', mbError, MB_RETRYCANCEL) <> IDRETRY then
+    begin
+      Result := False;
+      exit;
+    end;
+  end;
+end;

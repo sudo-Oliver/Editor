@@ -90,9 +90,21 @@ impl Repository {
     }
 
     pub fn commit(&self, message: &str) -> Result<(), String> {
-        let mut child = self
-            .command()
-            .args(["commit", "-F", "-"])
+        let mut command = self.command();
+        command.args(["commit", "-F", "-"]);
+        // Someone who never set up git, nor signed in to GitHub here, has no
+        // name for git yet, and git would only say to type a command. The
+        // commit then carries the computer's user name; nothing is written
+        // into the user's git settings.
+        let user = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default();
+        let (name, email) = stand_in_identity(&user);
+        if self.run(["config", "--get", "user.name"]).is_err() {
+            command.env("GIT_AUTHOR_NAME", &name).env("GIT_COMMITTER_NAME", &name);
+        }
+        if self.run(["config", "--get", "user.email"]).is_err() {
+            command.env("GIT_AUTHOR_EMAIL", &email).env("GIT_COMMITTER_EMAIL", &email);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|error| format!("Cannot start git: {error}"))?;
@@ -182,6 +194,15 @@ fn check_branch_name(name: &str) -> Result<(), String> {
 
 
 /// The user's home folder, where `git config --global` runs.
+/// The name and address a commit carries when git knows none: the user
+/// name of this computer, and an address that cannot reach anyone.
+fn stand_in_identity(user: &str) -> (String, String) {
+    let name = Some(user.trim()).filter(|name| !name.is_empty()).unwrap_or("Editor user").to_string();
+    let local: String = name.chars().map(|ch| if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') { ch.to_ascii_lowercase() } else { '-' }).collect();
+    let local = local.trim_matches('-');
+    (name.clone(), format!("{}@localhost", if local.is_empty() { "user" } else { local }))
+}
+
 fn home() -> Option<std::path::PathBuf> {
     let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(name).filter(|home| !home.is_empty()).map(std::path::PathBuf::from)
@@ -195,6 +216,24 @@ mod tests {
 
     use super::*;
     use crate::test_support::{configure, git, program, repository};
+
+    #[test]
+    fn a_commit_without_a_name_for_git_carries_the_computer_user() {
+        assert_eq!(stand_in_identity("olli"), ("olli".to_string(), "olli@localhost".to_string()));
+        assert_eq!(stand_in_identity("Anna Berg").1, "anna-berg@localhost");
+        assert_eq!(stand_in_identity("李明"), ("李明".to_string(), "user@localhost".to_string()));
+        assert_eq!(stand_in_identity(" "), ("Editor user".to_string(), "editor-user@localhost".to_string()));
+    }
+
+    #[test]
+    fn a_name_the_repository_has_stays() {
+        let directory = tempdir().unwrap();
+        let repository = repository(directory.path());
+        write(directory.path(), "a.tex", "x");
+        repository.stage_all().unwrap();
+        repository.commit("First").unwrap();
+        assert_eq!(git(directory.path(), &["log", "-1", "--format=%an <%ae>"]).trim(), "Ada <ada@example.com>");
+    }
 
     fn write(directory: &Path, name: &str, text: &str) {
         fs::write(directory.join(name), text).unwrap();

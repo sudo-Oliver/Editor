@@ -679,7 +679,9 @@ impl EditorState {
     /// The pasted text takes the line endings of the file, since the Windows
     /// clipboard has `\r\n` and a file mixing both shows up in every diff.
     pub fn paste(&mut self, text: &str) {
-        let unix = text.replace("\r\n", "\n");
+        // A lone `\r` ends a paragraph in what Word and older programs put on
+        // the clipboard: it is a line break here too.
+        let unix = text.replace("\r\n", "\n").replace('\r', "\n");
         let line = self.selections.iter().next().map_or(0, |selection| self.buffer.offset_to_line(selection.start()));
         if line_ending(&self.buffer, line) == "\r\n" && unix.contains('\n') {
             return self.paste_lines(&unix.replace('\n', "\r\n"), "\r\n");
@@ -898,15 +900,31 @@ impl EditorState {
     /// Takes the text from disk. The undo history stays usable, and only what
     /// differs goes through it, so that a small change stays small.
     pub fn reload(&mut self, text: &str) {
-        let selections = self.selections.to_vec_primary_last();
         let current = self.buffer.to_string();
         let changed = changed_middle(&current, text);
+        // Cursors stay on their text: after the change they move with it,
+        // inside it they go to its start.
+        let shift = |offset: usize| {
+            if offset <= changed.start {
+                offset
+            } else if offset >= changed.end {
+                offset + text.len() - current.len()
+            } else {
+                changed.start
+            }
+        };
+        let selections: Vec<Selection> = self
+            .selections
+            .to_vec_primary_last()
+            .into_iter()
+            .map(|selection| Selection { anchor: shift(selection.anchor), head: shift(selection.head), goal_x: selection.goal_x })
+            .collect();
         self.commit(
             vec![Edit {
                 range: changed.clone(),
                 text: text[changed.start..text.len() - (current.len() - changed.end)].to_string(),
             }],
-            SelectionSet::single(Selection::cursor(0)),
+            SelectionSet::from_vec(selections.clone()),
             GroupKind::Other,
         );
         let selections = self.clip_selections(selections);
@@ -1379,7 +1397,8 @@ fn plan_newline(buffer: &Buffer, language: Language, selection: &Selection) -> P
 fn line_ending(buffer: &Buffer, line: usize) -> &'static str {
     let ends_crlf = |line: usize| {
         let end = buffer.line_start(line + 1);
-        end >= 2 && line + 1 < buffer.line_count() && buffer.slice(end - 2..end) == "\r\n"
+        // Bytes, not a slice: the byte before `\n` may sit inside a character such as `ü`.
+        end >= 2 && line + 1 < buffer.line_count() && buffer.byte_at(end - 2) == b'\r' && buffer.byte_at(end - 1) == b'\n'
     };
     if ends_crlf(line) || (line > 0 && line + 1 == buffer.line_count() && ends_crlf(line - 1)) { "\r\n" } else { "\n" }
 }
@@ -1472,6 +1491,31 @@ mod tests {
             state.undo();
             assert_eq!(state.buffer().to_string(), old);
         }
+    }
+
+    #[test]
+    fn a_reload_keeps_the_cursor_on_its_text() {
+        let cursor = |state: &EditorState| state.selections().primary().head;
+        let mut state = EditorState::new("eins\nzwei\ndrei\n", Language::Plain);
+        // On "drei", while lines are added above it from elsewhere.
+        state.set_selections(vec![Selection::cursor(10)]);
+        state.reload("null\neins\nzwei\ndrei\n");
+        assert_eq!(&state.buffer().to_string()[cursor(&state)..], "drei\n");
+        // Text after the cursor changes, the cursor stays.
+        state.reload("null\neins\nzwei\ndrei\nvier\n");
+        assert_eq!(&state.buffer().to_string()[cursor(&state)..], "drei\nvier\n");
+        // Lines above go away.
+        state.reload("zwei\ndrei\nvier\n");
+        assert_eq!(&state.buffer().to_string()[cursor(&state)..], "drei\nvier\n");
+        // Its own line goes: it goes where the change was.
+        state.reload("zwei\nvier\n");
+        assert_eq!(cursor(&state), 5);
+        // Undo and redo of a reload do not throw it to the top.
+        state.set_selections(vec![Selection::cursor(8)]);
+        state.reload("eins\nzwei\nvier\n");
+        state.undo();
+        state.redo();
+        assert_eq!(&state.buffer().to_string()[cursor(&state)..], "r\n");
     }
 
     fn state(text: &str) -> EditorState {
@@ -1855,6 +1899,16 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_carriage_return_pastes_as_a_line_break() {
+        let mut state = state_at("", &[0]);
+        state.paste("Absatz eins\rAbsatz zwei\r");
+        assert_eq!(state.buffer().to_string(), "Absatz eins\nAbsatz zwei\n");
+        let mut state = state_at("x\r\n", &[0]);
+        state.paste("a\rb");
+        assert_eq!(state.buffer().to_string(), "a\r\nbx\r\n");
+    }
+
+    #[test]
     fn paste_takes_the_line_endings_of_the_file() {
         let mut state = state_at("a\nb", &[1]);
         state.paste("x\r\ny");
@@ -1866,6 +1920,89 @@ mod tests {
         let mut state = state_at("a\nb", &[1, 3]);
         state.paste("x\r\ny");
         assert_eq!(state.buffer().to_string(), "ax\nby");
+    }
+
+    #[test]
+    fn paste_and_enter_after_a_line_ending_in_an_umlaut() {
+        // The line ending check once sliced the two bytes before `\n`, inside `ü`.
+        let mut state = state_at("Gr\u{fc}\nx", &[6]);
+        state.paste("a\nb");
+        assert_eq!(state.buffer().to_string(), "Gr\u{fc}\nxa\nb");
+        let mut state = state_at("Fu\u{df}\n\u{201c}\n", &[9]);
+        state.newline();
+        assert_eq!(state.buffer().to_string(), "Fu\u{df}\n\u{201c}\n\n");
+        let mut state = state_at("Gr\u{fc}\r\nx", &[7]);
+        state.paste("a\nb");
+        assert_eq!(state.buffer().to_string(), "Gr\u{fc}\r\nxa\r\nb");
+    }
+
+    #[test]
+    fn lines_in_any_script_take_a_paste_and_enter() {
+        // Two, three and four byte characters and combining marks end the line.
+        let ends = ["\u{e9}", "\u{df}", "\u{43f}", "\u{5e9}", "\u{645}", "\u{915}\u{94d}", "\u{e01}", "\u{4e2d}", "\u{3042}", "\u{d55c}", "\u{201c}", "\u{2022}", "e\u{301}", "\u{1f600}", "\u{1f469}\u{200d}\u{1f4bb}", "\u{20bb7}"];
+        for end in ends {
+            for ending in ["\n", "\r\n"] {
+                let text = format!("a{end}{ending}b{end}");
+                for offset in (0..=text.len()).filter(|&offset| text.is_char_boundary(offset)) {
+                    let mut state = state_at(&text, &[offset]);
+                    state.paste("x\r\ny");
+                    state.newline();
+                    let result = state.buffer().to_string();
+                    assert!(!result.contains("\r\n") || ending == "\r\n", "{end:?} {ending:?} at {offset}: {result:?}");
+                    while state.undo() {}
+                    assert_eq!(state.buffer().to_string(), text);
+                }
+            }
+        }
+    }
+
+    /// What browsers, Word and PDF viewers put on the clipboard: lists copied
+    /// from a web editor, odd line breaks, spaces and characters.
+    const ODD_CLIPBOARDS: &[&str] = &[
+        "\\begin{itemize}\r\n  \\item Eins\r\n  \\item Zwei\r\n\\end{itemize}\r\n",
+        "\\begin{itemize}\n\t\\item Eins\n\t\\item Zwei\n\\end{itemize}",
+        "\u{2022} Eins\r\n\u{2022} Zwei\r\n\u{2022}\u{a0}Drei",
+        "\u{25e6} a\r\r\nb\r\r\n",
+        "a\rb\rc",
+        "\r",
+        "\r\n",
+        "\r\r",
+        "x\u{2028}y\u{2029}z\u{85}w",
+        "\u{200b}\u{200d}\u{feff}\u{2013}\u{201e}quoted\u{201c}",
+        "e\u{301}\u{1f469}\u{200d}\u{1f4bb} \u{1f600}",
+        "a\0b\u{7}\u{1b}[0m\u{8}",
+        "\t\t\\item\u{a0}\u{a0}nested\r\n",
+    ];
+
+    #[test]
+    fn odd_clipboards_paste_without_a_panic() {
+        for &clip in ODD_CLIPBOARDS {
+            for text in ["", "a\nb\n", "a\r\nb\r\n", "\\begin{itemize}\n\\item x\n\\end{itemize}\n", "\u{e4}\u{f6}\u{fc}\n"] {
+                for offsets in [vec![0], vec![text.len()], vec![0, text.len()]] {
+                    let offsets: Vec<usize> = offsets.into_iter().filter(|&o| text.is_char_boundary(o)).collect();
+                    let mut state = state_at(text, &offsets);
+                    state.paste(clip);
+                    let pasted = state.buffer().to_string();
+                    if let Some(job) = state.start_parse() {
+                        state.finish_parse(job.run());
+                    }
+                    for line in 0..state.buffer().line_count() {
+                        let _ = state.buffer().line_start(line);
+                    }
+                    for _ in 0..pasted.len() + 2 {
+                        state.backspace();
+                    }
+                    state.paste(clip);
+                    state.newline();
+                    state.type_text("x");
+                    state.select_all();
+                    state.paste(clip);
+                    while state.undo() {}
+                    assert_eq!(state.buffer().to_string(), text, "undo after {clip:?} into {text:?}");
+                    while state.redo() {}
+                }
+            }
+        }
     }
 
     #[test]

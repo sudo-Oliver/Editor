@@ -349,7 +349,9 @@ impl Scanner<'_> {
         if self.peek() == Some(b'*') {
             self.pos += 1;
         }
-        let Some(delimiter) = self.peek() else {
+        // `\verb` at the end of a line, as while it is typed, has no
+        // delimiter; nor has one that is not ASCII. Neither is verbatim.
+        let Some(delimiter) = self.peek().filter(|byte| byte.is_ascii() && !byte.is_ascii_whitespace()) else {
             return;
         };
         let end = self.line_end(self.pos);
@@ -611,6 +613,15 @@ mod tests {
         let d = &scan.cites[3];
         assert_eq!((&text[d.range.clone()], d.command.as_str()), ("d", "citep"));
         assert!(super::scan(r"\nocite{*}").cite_all);
+    }
+
+    #[test]
+    fn a_verb_still_being_typed_hides_nothing() {
+        for text in ["\\verb\n\\cite{a}", "\\verb", "\\verb*", "\\verb \\cite{a}", "\\verbä\\cite{a}ä"] {
+            let scan = scan(text);
+            assert!(names(&scan.cites).len() <= 1, "{text}");
+        }
+        assert_eq!(names(&scan("\\verb\n\\cite{a}").cites), ["a"]);
     }
 
     #[test]

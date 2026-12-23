@@ -169,6 +169,12 @@ pub fn parse_latex_log(log: &str, cwd: &Path) -> Vec<Diagnostic> {
         }
         if line.contains("Warning: ") && (line.starts_with("LaTeX ") || line.starts_with("Package ") || line.starts_with("Class ")) {
             let message = line.split_once("Warning: ").map_or(line, |(_, message)| message);
+            // The editor turns shell escape off on purpose, so that a project
+            // cannot run programs; epstopdf says so in every document with
+            // graphics, and the writer can do nothing about it.
+            if line.starts_with("Package epstopdf ") && message.starts_with("Shell escape feature is not enabled") {
+                continue;
+            }
             let number = number_after(line, "on input line ");
             diagnostics.push(Diagnostic {
                 file: number.and(current_file(&files)).map(|file| resolve(cwd, file)),
@@ -340,6 +346,13 @@ mod tests {
 
     fn cwd() -> &'static Path {
         Path::new("/project")
+    }
+
+    #[test]
+    fn the_shell_escape_the_editor_turns_off_is_no_warning() {
+        let log = "Package epstopdf Warning: Shell escape feature is not enabled.\nLaTeX Font Warning: Some font shapes were not available, defaults substituted.\n";
+        let messages: Vec<String> = parse_latex_log(log, cwd()).into_iter().map(|diagnostic| diagnostic.message).collect();
+        assert_eq!(messages, ["Some font shapes were not available, defaults substituted"]);
     }
 
     #[test]

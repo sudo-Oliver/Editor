@@ -40,9 +40,33 @@ impl Parts {
         let author = split_names(names).first().map(|name| letters(&fold(&without_von(&last_name(name))))).unwrap_or_default();
         let year: String = clean(year).chars().filter(char::is_ascii_digit).take(4).collect();
         let year = if year.len() == 4 { year } else { String::new() };
-        let word = clean(title).split(|ch: char| !ch.is_alphanumeric()).map(|word| letters(&fold(word))).find(|word| !word.is_empty() && !SMALL_WORDS.contains(&word.as_str())).unwrap_or_default();
+        let word = without_markup(&clean(title)).split(|ch: char| !ch.is_alphanumeric()).map(|word| letters(&fold(word))).find(|word| !word.is_empty() && !SMALL_WORDS.contains(&word.as_str())).unwrap_or_default();
         Self { author, year, word }
     }
+}
+
+/// A title without the markup Zotero keeps in it, such as `<i>Review</i>` or
+/// `<span class="nocase">`: tags start with a letter or `/` and close soon.
+fn without_markup(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut rest = title;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let tag = after.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '/');
+        match after.find('>').filter(|close| tag && *close <= 60) {
+            Some(close) => {
+                out.push(' ');
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('<');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `Beethoven` from `van Beethoven`: keys sort by the name people look for.
@@ -53,21 +77,121 @@ fn without_von(last: &str) -> String {
 }
 
 /// Lowercase ASCII letters and digits only, as every BibTeX accepts in a key.
+/// Greek and Cyrillic are spelled in Latin letters, as names in those scripts
+/// are in references (`Παπαδόπουλος` as `papadopoulos`, `Чайковский` as
+/// `chaykovskiy`); scripts without a plain letter-by-letter spelling drop out.
 fn letters(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    let mut chars = text.chars().flat_map(char::to_lowercase).peekable();
+    while let Some(ch) = chars.next() {
+        // The Greek pairs that stand for one sound.
+        if let Some(pair) = chars.peek().and_then(|next| greek_pair(ch, *next)) {
+            chars.next();
+            out.push_str(pair);
+            continue;
+        }
         match ch {
             'ø' => out.push('o'),
             'æ' => out.push_str("ae"),
             'œ' => out.push_str("oe"),
             'ł' => out.push('l'),
-            'ð' => out.push('d'),
+            'ð' | 'đ' => out.push('d'),
             'þ' => out.push_str("th"),
-            ch if ch.is_ascii_alphanumeric() => out.push(ch.to_ascii_lowercase()),
-            _ => {}
+            'ı' => out.push('i'),
+            'ħ' => out.push('h'),
+            ch if ch.is_ascii_alphanumeric() => out.push(ch),
+            ch => out.push_str(greek(ch).or_else(|| cyrillic(ch)).unwrap_or("")),
         }
     }
     out
+}
+
+/// `ου` as `ou`, `αυ` and `ευ` as `av` and `ev`, accents or not, and `γγ` as `ng`.
+fn greek_pair(first: char, second: char) -> Option<&'static str> {
+    let upsilon = matches!(second, 'υ' | 'ύ');
+    match first {
+        'γ' if second == 'γ' => Some("ng"),
+        'ο' | 'ό' if upsilon => Some("ou"),
+        'α' | 'ά' if upsilon => Some("av"),
+        'ε' | 'έ' if upsilon => Some("ev"),
+        _ => None,
+    }
+}
+
+/// A lowercase Greek letter, also with its accents, in Latin letters.
+fn greek(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        'α' | 'ά' => "a",
+        'β' => "v",
+        'γ' => "g",
+        'δ' => "d",
+        'ε' | 'έ' => "e",
+        'ζ' => "z",
+        'η' | 'ή' | 'ι' | 'ί' | 'ϊ' | 'ΐ' => "i",
+        'θ' => "th",
+        'κ' => "k",
+        'λ' => "l",
+        'μ' => "m",
+        'ν' => "n",
+        'ξ' => "x",
+        'ο' | 'ό' | 'ω' | 'ώ' => "o",
+        'π' => "p",
+        'ρ' => "r",
+        'σ' | 'ς' => "s",
+        'τ' => "t",
+        'υ' | 'ύ' | 'ϋ' | 'ΰ' => "y",
+        'φ' => "f",
+        'χ' => "ch",
+        'ψ' => "ps",
+        _ => return None,
+    })
+}
+
+/// A lowercase Cyrillic letter in Latin letters: Russian, Ukrainian,
+/// Belarusian, Bulgarian, Serbian and Macedonian.
+fn cyrillic(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        'а' => "a",
+        'б' => "b",
+        'в' => "v",
+        'г' | 'ґ' => "g",
+        'д' => "d",
+        'е' | 'ё' | 'э' => "e",
+        'є' => "ye",
+        'ж' => "zh",
+        'з' => "z",
+        'и' | 'і' => "i",
+        'ї' => "yi",
+        'й' | 'ы' => "y",
+        'ј' => "j",
+        'к' => "k",
+        'л' => "l",
+        'љ' => "lj",
+        'м' => "m",
+        'н' => "n",
+        'њ' => "nj",
+        'о' => "o",
+        'п' => "p",
+        'р' => "r",
+        'с' => "s",
+        'т' => "t",
+        'у' | 'ў' => "u",
+        'ф' => "f",
+        'х' => "kh",
+        'ц' => "ts",
+        'ч' => "ch",
+        'ш' => "sh",
+        'щ' => "shch",
+        'ъ' | 'ь' => "",
+        'ю' => "yu",
+        'я' => "ya",
+        'ђ' => "dj",
+        'ћ' => "c",
+        'џ' | 'ѕ' => "dz",
+        'ѓ' => "gj",
+        'ќ' => "kj",
+        _ => return None,
+    })
 }
 
 /// A value without the braces or quotes around it.
@@ -82,12 +206,16 @@ fn capitalized(text: &str) -> String {
 }
 
 /// The key the schema makes from `parts`, with `a`, `b`, … added while
-/// `taken` says it is in use. `{Author}` and `{Word}` start uppercase.
+/// `taken` says it is in use. `{Author}` and `{Word}` start uppercase. When
+/// neither the name nor the title gives letters, as in Chinese or Arabic
+/// script, the author is `anon`, as BibTeX calls a work without one, so that a
+/// key is never a bare year.
 pub fn make(schema: &str, parts: &Parts, taken: impl Fn(&str) -> bool) -> String {
+    let author = if parts.author.is_empty() && parts.word.is_empty() { "anon".to_string() } else { parts.author.clone() };
     let mut base = schema.to_string();
     for (placeholder, value) in [
-        ("{author}", parts.author.clone()),
-        ("{Author}", capitalized(&parts.author)),
+        ("{author}", author.clone()),
+        ("{Author}", capitalized(&author)),
         ("{year}", parts.year.clone()),
         ("{word}", parts.word.clone()),
         ("{Word}", capitalized(&parts.word)),
@@ -147,6 +275,28 @@ mod tests {
         let parts = parts("@collection{x, editor = {Øster, Kai}, title = {Essays}}");
         assert_eq!(make("{Author}{year}{Word}", &parts, |_| false), "OsterEssays");
         assert_eq!(make(DEFAULT_SCHEMA, &Parts::default(), |_| false), "anon");
+    }
+
+    #[test]
+    fn names_in_any_script_make_a_key_with_letters() {
+        let key = |names: &str, title: &str| make(DEFAULT_SCHEMA, &Parts::from_fields(names, "2021", title), |_| false);
+        assert_eq!(key("Παπαδόπουλος, Γιώργος", "Σύντομη εισαγωγή στη θεωρία αριθμών"), "papadopoulos2021syntomi");
+        assert_eq!(key("Ευαγγελίου, Μαρία", "Αυτόματη μετάφραση"), "evangeliou2021avtomati");
+        assert_eq!(key("Чайковский, Пётр", "Щедрость"), "chaykovskiy2021shchedrost");
+        assert_eq!(key("Шевченко, Тарас", "Їжак і є"), "shevchenko2021yizhak");
+        assert_eq!(key("Đorđević, Ana", "Ђурђевдан"), "dordevic2021djurdjevdan");
+        assert_eq!(key("Yılmaz, Ayşe", "Işık"), "yilmaz2021isik");
+        assert_eq!(key("山田, 太郎", "深層学習による文書解析"), "anon2021");
+        assert_eq!(key("محمد, علي", "مقدمة"), "anon2021");
+        assert_eq!(key("", "Theory"), "2021theory");
+        assert_eq!(key("", "深層学習"), "anon2021");
+        assert_eq!(key("Alavi, Maryam", "<i>Review</i>: Knowledge Management"), "alavi2021review");
+        assert_eq!(key("Kim, Bo", "<span class=\"nocase\">mRNA</span> vaccines"), "kim2021mrna");
+        assert_eq!(key("Kim, Bo", "When x < y and y > z"), "kim2021when");
+        assert_eq!(make("{year}{word}", &Parts::from_fields("山田", "2021", "Theory"), |_| false), "2021theory");
+        for key in [key("Παπαδόπουλος", "Σ"), key("Чайковский", "Щ"), key("김민준", "한국어")] {
+            assert!(key.chars().all(|ch| ch.is_ascii_alphanumeric()), "{key}");
+        }
     }
 
     #[test]

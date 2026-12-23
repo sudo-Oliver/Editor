@@ -57,11 +57,13 @@ impl Buffer {
         }
         let start = self.rope.line_to_byte(line);
         let mut end = self.rope.line_to_byte(line + 1);
+        // Only `\n` and `\r\n` end a line. A lone `\r` is text of the line,
+        // or offsets after it would lie past the line's end.
         if end > start && self.byte_at(end - 1) == b'\n' {
             end -= 1;
-        }
-        if end > start && self.byte_at(end - 1) == b'\r' {
-            end -= 1;
+            if end > start && self.byte_at(end - 1) == b'\r' {
+                end -= 1;
+            }
         }
         end
     }
@@ -266,6 +268,20 @@ fn char_kind(ch: char) -> CharKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lone_carriage_return_is_text_of_its_line() {
+        let buffer = Buffer::new("a\r\nb\rc\r");
+        assert_eq!(buffer.line_text(0), "a");
+        assert_eq!(buffer.line_text(1), "b\rc\r");
+        for offset in 0..=buffer.len() {
+            let (line, column) = buffer.offset_to_point(offset);
+            assert!(column <= buffer.line_text(line).len(), "{offset}");
+            buffer.word_range(offset);
+            buffer.previous_word_start(offset);
+            buffer.next_word_end(offset);
+        }
+    }
 
     #[test]
     fn no_position_lies_inside_a_windows_line_ending() {
