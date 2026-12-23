@@ -812,10 +812,30 @@ fn in_order(wanted: &[u8], text: &[u8]) -> bool {
     true
 }
 
+/// Where `wanted` starts in `text`, as `str::find` says it. `str::find` sets
+/// up a searcher for every call, which costs more than the search itself for
+/// a short query in a short field, and the picker asks this for every field
+/// of every source at every keystroke. A UTF-8 needle never starts inside a
+/// character, so the offsets are the same.
+fn find(wanted: &[u8], text: &[u8]) -> Option<usize> {
+    let Some((&first, rest)) = wanted.split_first() else {
+        return Some(0);
+    };
+    let mut from = 0;
+    while let Some(skip) = text.get(from..)?.iter().position(|byte| *byte == first) {
+        let at = from + skip;
+        if text[at + 1..].starts_with(rest) {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
 /// How well a folded field holds a folded token: whole and at a word start
 /// best, then anywhere, then as letters in order.
 fn field_score(token: &str, field: &str) -> Option<i64> {
-    if let Some(at) = field.find(token) {
+    if let Some(at) = find(token.as_bytes(), field.as_bytes()) {
         let word_start = at == 0 || !field.as_bytes()[at - 1].is_ascii_alphanumeric();
         let whole = field.len() == token.len();
         return Some(1000 + if word_start { 500 } else { 0 } + if whole { 300 } else { 0 } - at.min(200) as i64);
@@ -835,6 +855,17 @@ pub fn uses(scan: &Scan) -> impl Iterator<Item = &Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_quick_find_says_what_str_find_says() {
+        let fields = ["", "a", "müller jürgen", "παπαδόπουλος", "数据 model", "aaab", "abab", "x\u{301}y", "jürgen müller-lüdenscheidt"];
+        let tokens = ["", "a", "ü", "müller", "παπα", "δό", "数据", "据", "ab", "aab", "b", "\u{301}", "lüd", "zz", "jürgen müller"];
+        for field in fields {
+            for token in tokens {
+                assert_eq!(find(token.as_bytes(), field.as_bytes()), field.find(token), "{token:?} in {field:?}");
+            }
+        }
+    }
 
     struct Project {
         dir: tempfile::TempDir,
