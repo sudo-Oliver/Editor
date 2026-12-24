@@ -10,7 +10,9 @@ No new features. The one goal before the first release (v0.1.0) is a
 Windows version that works perfectly and matches the Mac app. Work happens
 on the Windows PC from now on; test with [../windows-test.md](../windows-test.md).
 
-v0.1.0 shipped without add-ons. Since 2026-12-13 the `addons` cargo feature
+v0.1.0 shipped without add-ons. v0.2.0 (2026-12-24) ships add-ons, the
+Zotero add-on in the catalog, slides and presenting, and the Windows fixes;
+0.1.0 finds it through the update bar (dmg, setup.exe or `brew upgrade`). Since 2026-12-13 the `addons` cargo feature
 of `crates/app` is on by default, so the next release has the Add-ons panel,
 the catalog and the Zotero add-on.
 
