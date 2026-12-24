@@ -112,7 +112,7 @@ function EditorRunning(): Boolean;
 var
   Locator, Service, Processes, Process: Variant;
   Index: Integer;
-  Exe: string;
+  Exe, Path: string;
 begin
   Result := False;
   Exe := Uppercase(ExpandConstant('{app}\editor.exe'));
@@ -123,7 +123,10 @@ begin
     for Index := 0 to Processes.Count - 1 do
     begin
       Process := Processes.ItemIndex(Index);
-      if not VarIsNull(Process.ExecutablePath) and (Uppercase(Process.ExecutablePath) = Exe) then
+      Path := '';
+      if not VarIsNull(Process.ExecutablePath) then
+        Path := Process.ExecutablePath;
+      if Uppercase(Path) = Exe then
       begin
         Result := True;
         exit;
